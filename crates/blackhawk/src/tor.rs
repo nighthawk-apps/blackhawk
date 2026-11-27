@@ -371,7 +371,7 @@ async fn handle_socks_conn(
             let _ = inbound
                 .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            return Err(format!("Tor connect to {host}:{port} failed: {e}"));
+            return Err(format!("Tor connect failed: {e}"));
         }
     };
 

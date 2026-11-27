@@ -106,19 +106,30 @@ pub(super) fn register_dm_contact_with_ratchet(
     let my_sk = crypto_box::SecretKey::from(*secret_zero);
     let their_pk = crypto_box::PublicKey::from_slice(their_public).map_err(|e| e.to_string())?;
     let my_pk = my_sk.public_key();
+    let ratchet_persisted = current_datastore_path().is_some_and(|dir| {
+        crate::ratchet::ratchet_state_path(&dir, &secret_zero, &their_arr).exists()
+    });
+    let mut contacts = DM_CONTACTS.write().map_err(|e| e.to_string())?;
+    // Preserve active RatchetSession and auto-upgrade flag when re-registering the same contact keys.
+    if let Some(existing) = contacts.get(clean_nick) {
+        if *existing.my_secret == *secret_zero && existing.their_public == their_arr {
+            if ratchet_capable || ratchet_persisted {
+                existing.ratchet_capable.store(true, Ordering::Release);
+            }
+            secret_zero.zeroize();
+            return Ok(());
+        }
+    }
     let boxes = DmContactBoxes {
         my_secret: Zeroizing::new(*secret_zero),
         their_public: their_arr,
         saltbox: crypto_box::ChaChaBox::new(&their_pk, &my_sk),
         self_saltbox: crypto_box::ChaChaBox::new(&my_pk, &my_sk),
-        ratchet_capable: AtomicBool::new(ratchet_capable),
+        ratchet_capable: AtomicBool::new(ratchet_capable || ratchet_persisted),
         ratchet: Mutex::new(None),
     };
     secret_zero.zeroize();
-    DM_CONTACTS
-        .write()
-        .map_err(|e| e.to_string())?
-        .insert(clean_nick.to_string(), boxes);
+    contacts.insert(clean_nick.to_string(), boxes);
     Ok(())
 }
 
@@ -145,7 +156,8 @@ pub fn register_dm_contact_ex(
     their_public: Vec<u8>,
     ratchet_capable: bool,
 ) -> Result<(), crate::DarkfiWalletNativeError> {
-    let result = register_dm_contact_with_ratchet(&nick, &my_secret, &their_public, ratchet_capable);
+    let result =
+        register_dm_contact_with_ratchet(&nick, &my_secret, &their_public, ratchet_capable);
     my_secret.zeroize();
     result.map_err(|e| {
         tracing::warn!(target: "darkirc", "register_dm_contact_ex skipped: {e}");
@@ -156,7 +168,9 @@ pub fn register_dm_contact_ex(
 /// Unregister a DM contact from memory (zeroizing stored secret on drop).
 pub fn unregister_dm_contact(nick: String) {
     if let Ok(mut contacts) = DM_CONTACTS.write() {
-        contacts.remove(&nick);
+        if let Some(removed) = contacts.remove(&nick) {
+            crate::ratchet::remove_contact_echo(&removed.my_secret, &removed.their_public);
+        }
     }
 }
 
@@ -168,6 +182,7 @@ pub fn clear_dm_contacts() {
     if let Ok(mut self_nick) = LAST_SELF_NICK.lock() {
         self_nick.zeroize();
     }
+    crate::ratchet::clear_outgoing_echo_cache();
 }
 
 pub(super) fn load_dm_contacts_from_datastore(dir: &std::path::Path) {
@@ -301,15 +316,25 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
                     Err(_) => continue,
                 };
                 if let Some(d) = dir.as_deref() {
-                    let _ = crate::ratchet::save_ratchet_session(
+                    if let Err(e) = crate::ratchet::save_ratchet_session(
                         d,
                         &contact.my_secret,
                         &contact.their_public,
                         sess,
-                    );
+                    ) {
+                        tracing::warn!(target: "darkirc", "failed to persist inbound ratchet state: {e}");
+                    }
                 }
                 String::from_utf8_lossy(&pt).into_owned()
             }
+        } else if contact.ratchet_capable.load(Ordering::Acquire)
+            || current_datastore_path().is_some_and(|d| {
+                crate::ratchet::ratchet_state_path(&d, &contact.my_secret, &contact.their_public)
+                    .exists()
+            })
+        {
+            // Prevent downgrade to static saltbox once Double Ratchet is active for this contact.
+            continue;
         } else {
             outer_text
         };
@@ -364,10 +389,18 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<(), String> {
             "DM contact is not registered; refusing plaintext channel/nick on the wire".into(),
         );
     };
-    privmsg.channel = irc2::crypto::saltbox::encrypt(&contact.saltbox, &[0x00; MAX_NICK_LEN]);
-    privmsg.nick = irc2::crypto::saltbox::encrypt(&contact.self_saltbox, &[0x00; MAX_NICK_LEN]);
     let dir = current_datastore_path();
-    let payload_for_saltbox = if contact.ratchet_capable.load(Ordering::Acquire) {
+    let ratchet_enabled = contact.ratchet_capable.load(Ordering::Acquire)
+        || dir.as_deref().is_some_and(|d| {
+            let exists =
+                crate::ratchet::ratchet_state_path(d, &contact.my_secret, &contact.their_public)
+                    .exists();
+            if exists {
+                contact.ratchet_capable.store(true, Ordering::Release);
+            }
+            exists
+        });
+    let payload_for_saltbox = if ratchet_enabled {
         let mut guard = contact
             .ratchet
             .lock()
@@ -383,15 +416,17 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<(), String> {
         let sess = guard
             .as_mut()
             .ok_or_else(|| "ratchet session missing".to_string())?;
-        let nhdr_wire = sess.encrypt(privmsg.msg.as_bytes())?;
+        let mut next_sess = sess.clone();
+        let nhdr_wire = next_sess.encrypt(privmsg.msg.as_bytes())?;
         if let Some(d) = dir.as_deref() {
-            let _ = crate::ratchet::save_ratchet_session(
+            crate::ratchet::save_ratchet_session(
                 d,
                 &contact.my_secret,
                 &contact.their_public,
-                sess,
-            );
+                &next_sess,
+            )?;
         }
+        *sess = next_sess;
         crate::ratchet::store_outgoing_echo(
             dir.as_deref(),
             &contact.my_secret,
@@ -403,7 +438,8 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<(), String> {
     } else {
         privmsg.msg.clone()
     };
+    privmsg.channel = irc2::crypto::saltbox::encrypt(&contact.saltbox, &[0x00; MAX_NICK_LEN]);
+    privmsg.nick = irc2::crypto::saltbox::encrypt(&contact.self_saltbox, &[0x00; MAX_NICK_LEN]);
     privmsg.msg = irc2::crypto::saltbox::encrypt(&contact.saltbox, payload_for_saltbox.as_bytes());
     Ok(())
 }
-

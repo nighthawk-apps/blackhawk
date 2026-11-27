@@ -426,18 +426,33 @@ pub struct ParsedLightwalletEndpoint {
     pub socks5_proxy: Option<(String, u16)>,
 }
 
+/// True when the URL authority contains `@` userinfo (which can spoof host checks).
+pub(crate) fn url_has_userinfo(url: &str) -> bool {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
 /// Extract host (unbracketed for IPv6 literals like `[::1]:9067`) from a URL.
 pub(crate) fn extract_host_from_url(url: &str) -> &str {
-    let rest = url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("tcp+tls://")
-        .trim_start_matches("tcp://");
-    if let Some(v6) = rest.strip_prefix('[') {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(v6) = host_port.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
-        rest.split(['/', ':']).next().unwrap_or("")
+        host_port.split(':').next().unwrap_or("")
     }
 }
 
@@ -543,11 +558,11 @@ pub fn normalize_lightwallet_url(url: &str) -> String {
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    // 10.0.2.2 is the Android emulator alias for the host's loopback.
-    matches!(
-        host,
-        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "10.0.2.2"
-    )
+    #[cfg(any(test, debug_assertions, feature = "localnet"))]
+    if host == "10.0.2.2" {
+        return true;
+    }
+    matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost")
 }
 
 /// Retries `probe` across `delays_ms` until it returns `Ok(true)`.

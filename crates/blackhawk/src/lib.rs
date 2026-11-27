@@ -43,7 +43,7 @@ fn install_panic_hook_once() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
+        let _prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // Log location only — never dump panic payload that may contain secrets.
             let loc = info
@@ -52,7 +52,6 @@ fn install_panic_hook_once() {
                 .unwrap_or_else(|| "unknown".into());
             eprintln!("blackhawk panic at {loc}");
             tracing::error!(target: "blackhawk", "panic at {loc}");
-            prev(info);
         }));
     });
 }
@@ -156,7 +155,7 @@ pub fn send_chat_message(
     ))
 }
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Event emitted when a chain reorganization is detected.
 /// Exposed to mobile UI via UniFFI for user notification.
@@ -570,22 +569,25 @@ pub struct DrkDaoProposalDetail {
     pub has_plaintext_data: bool,
 }
 
-static EXECUTOR: OnceLock<Arc<Executor<'static>>> = OnceLock::new();
+static EXECUTOR: std::sync::Mutex<Option<Arc<Executor<'static>>>> = std::sync::Mutex::new(None);
 
-pub fn shared_executor() -> Arc<Executor<'static>> {
-    EXECUTOR
-        .get_or_init(|| {
-            let ex = Arc::new(Executor::new());
-            let run_ex = ex.clone();
-            std::thread::Builder::new()
-                .name("blackhawk-smol".into())
-                .spawn(move || {
-                    smol::block_on(run_ex.run(futures::future::pending::<()>()));
-                })
-                .expect("spawn smol executor thread");
-            ex
+pub fn try_shared_executor() -> Result<Arc<Executor<'static>>, String> {
+    let mut guard = EXECUTOR
+        .lock()
+        .map_err(|_| "shared executor mutex poisoned".to_string())?;
+    if let Some(ex) = guard.as_ref() {
+        return Ok(ex.clone());
+    }
+    let ex = Arc::new(Executor::new());
+    let run_ex = ex.clone();
+    std::thread::Builder::new()
+        .name("blackhawk-smol".into())
+        .spawn(move || {
+            smol::block_on(run_ex.run(futures::future::pending::<()>()));
         })
-        .clone()
+        .map_err(|e| format!("spawn smol executor thread: {e}"))?;
+    *guard = Some(ex.clone());
+    Ok(ex)
 }
 
 pub fn set_network_storage_dir(path: String) {
@@ -790,8 +792,11 @@ fn validate_bootstrap(config: &DrkBootstrapConfig) -> ResultWallet<()> {
             return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
         }
     }
-    // S8: remote HTTPS lightwallet requires a TLS pin (same loopback check as client).
+    // S8: reject userinfo smuggling and enforce TLS pin for remote HTTPS endpoints.
     {
+        if crate::lightwallet_client::url_has_userinfo(&config.lightwallet_server_url) {
+            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+        }
         let parsed =
             crate::lightwallet_client::parse_lightwallet_endpoint(&config.lightwallet_server_url);
         let grpc = &parsed.grpc_url;
@@ -805,6 +810,22 @@ fn validate_bootstrap(config: &DrkBootstrapConfig) -> ResultWallet<()> {
             if !crate::lightwallet_client::is_loopback_host(host) && !has_pin {
                 return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
             }
+        }
+    }
+    if let Some(rpc_url) = config
+        .darkfid_rpc_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if crate::lightwallet_client::url_has_userinfo(rpc_url) {
+            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+        }
+        let host = crate::lightwallet_client::extract_host_from_url(rpc_url);
+        if !crate::lightwallet_client::is_loopback_host(host)
+            && (config.use_tor || config.use_nym || crate::transport_manager::direct_disabled())
+        {
+            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
         }
     }
     Ok(())
@@ -901,6 +922,16 @@ impl DarkfiWalletHandle {
         // stays direct, so a local server must not block wallet open on bootstrap.
         // Nym wins when both are requested.
         let remote_lwd = !lightwallet_url_is_loopback(&config.lightwallet_server_url);
+        if remote_lwd
+            && !config.use_nym
+            && !config.use_tor
+            && crate::transport_manager::direct_disabled()
+        {
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+                "direct connection is permanently disabled in settings; enable Nym or Tor"
+                    .to_string(),
+            ));
+        }
         let route = if remote_lwd && config.use_nym {
             sync::RouteGate::Nym
         } else if remote_lwd && config.use_tor {
@@ -943,7 +974,7 @@ impl DarkfiWalletHandle {
             crate::lightwallet_client::set_default_socks5_proxy(None);
         }
 
-        let ex = shared_executor();
+        let ex = try_shared_executor().map_err(DarkfiWalletNativeError::native)?;
         // Seeding dials lightwalletd. Before the tunnel is up it would only time
         // out and leave a fresh wallet scanning from genesis, so the sync thread
         // runs it after its route wait instead.
@@ -974,8 +1005,14 @@ impl DarkfiWalletHandle {
             }
         }
         crate::zkas_cache::set_disk_cache_dir(std::path::PathBuf::from(&config.cache_path));
-        let sync_thread =
-            sync::start_background_sync(drk.clone(), ex, sync_engine.clone(), route, deferred_seed);
+        let sync_thread = sync::start_background_sync(
+            drk.clone(),
+            ex,
+            sync_engine.clone(),
+            route,
+            deferred_seed,
+        )
+        .map_err(DarkfiWalletNativeError::native)?;
         crate::mesh::set_lwd_splice(Some(std::sync::Arc::new({
             let sync_engine = sync_engine.clone();
             move |method: &str, body: &[u8]| {
@@ -1529,6 +1566,8 @@ impl Drop for DarkfiWalletHandle {
             let _ = handle.join();
         }
         crate::sync::clear_payment_meta_key();
+        crate::sync::clear_detection_key_cache();
+        crate::transactions::clear_sent_session_cache();
         self.cache_key.zeroize();
     }
 }
@@ -1536,10 +1575,13 @@ impl Drop for DarkfiWalletHandle {
 /// Generates a new 22-word DarkFi mnemonic phrase (English).
 pub fn generate_darkfi_mnemonic() -> Vec<String> {
     let mnemonic_engine = mnemonic::DarkfiMnemonic::default();
-    let phrase = mnemonic_engine
-        .make_seed(None, None)
-        .expect("generate seed");
-    phrase.split_whitespace().map(|s| s.to_string()).collect()
+    match mnemonic_engine.make_seed(None, None) {
+        Ok(phrase) => phrase.split_whitespace().map(|s| s.to_string()).collect(),
+        Err(e) => {
+            tracing::error!("generate_darkfi_mnemonic failed: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Generates a new 12-word BIP-39 mnemonic for Chat Identity.
@@ -1552,26 +1594,42 @@ pub fn generate_bip39_chat_mnemonic() -> Vec<String> {
 }
 
 /// Validates a DarkFi mnemonic phrase.
-pub fn validate_darkfi_mnemonic(phrase: Vec<String>) -> bool {
+pub fn validate_darkfi_mnemonic(mut phrase: Vec<String>) -> bool {
+    use zeroize::Zeroize;
     if phrase.len() != 22 {
+        for w in &mut phrase {
+            w.zeroize();
+        }
         return false;
     }
-    let phrase_str = phrase.join(" ");
-    mnemonic::is_valid_darkfi_seed(&phrase_str)
+    let mut phrase_str = zeroize::Zeroizing::new(phrase.join(" "));
+    for w in &mut phrase {
+        w.zeroize();
+    }
+    let valid = mnemonic::is_valid_darkfi_seed(&phrase_str);
+    phrase_str.zeroize();
+    valid
 }
 
 /// Decodes 12-word phrase to entropy bytes if valid.
-pub fn decode_chat_entropy(phrase: Vec<String>) -> Option<Vec<u8>> {
+pub fn decode_chat_entropy(mut phrase: Vec<String>) -> Option<Vec<u8>> {
     use bip39::Mnemonic;
+    use zeroize::Zeroize;
     if phrase.len() != 12 {
+        for w in &mut phrase {
+            w.zeroize();
+        }
         return None;
     }
-    let phrase_str = phrase.join(" ");
-    if let Ok(mnemonic) = Mnemonic::parse(&phrase_str) {
-        Some(mnemonic.to_entropy().to_vec())
-    } else {
-        None
+    let mut phrase_str = zeroize::Zeroizing::new(phrase.join(" "));
+    for w in &mut phrase {
+        w.zeroize();
     }
+    let out = Mnemonic::parse(&*phrase_str)
+        .ok()
+        .map(|mnemonic| mnemonic.to_entropy().to_vec());
+    phrase_str.zeroize();
+    out
 }
 
 /// ChaChaBox DM keypair (base58-encoded secret + public keys).
@@ -2020,5 +2078,21 @@ mod tests {
         assert_error(DarkfiWalletNativeError::TransactionBuildFailed("x".into()));
         assert_error(DarkfiWalletNativeError::OmrDetectionFailed("x".into()));
         assert_error(DarkfiWalletNativeError::TrialDecryptFailed("x".into()));
+    }
+
+    #[test]
+    fn direct_disabled_refuses_clearnet_wallet_open() {
+        transport_set_direct_disabled(true);
+        let mut cfg = sample_config();
+        cfg.lightwallet_server_url = "https://lw.darkfi.xyz:9067".into();
+        cfg.lightwallet_tls_pin_sha256 = Some(vec![0u8; 32]);
+        cfg.use_tor = false;
+        cfg.use_nym = false;
+        let res = DarkfiWalletHandle::new(cfg);
+        transport_set_direct_disabled(false);
+        assert!(matches!(
+            res,
+            Err(DarkfiWalletNativeError::NativeDrkUnavailable(_))
+        ));
     }
 }

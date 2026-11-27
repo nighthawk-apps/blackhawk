@@ -574,7 +574,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nh-dao-compact-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ex = crate::shared_executor();
+        let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
             let drk = Drk::new(
                 darkfi_sdk::crypto::keypair::Network::Testnet,

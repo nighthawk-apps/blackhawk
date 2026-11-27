@@ -155,11 +155,8 @@ pub async fn prefetch_contract_zkas(
     else {
         return Ok(());
     };
-    let lw_url = crate::lightwallet_client::normalize_lightwallet_url(url);
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lw_url,
-        lightwallet_tls_pin,
-    );
+    let client =
+        crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(url, lightwallet_tls_pin);
     let warmed = crate::zkas_cache::warm_zkas_cache(&client, contract_ids).await?;
     if warmed == 0 {
         let missing = contract_ids.iter().any(|id| {
@@ -250,6 +247,13 @@ pub async fn build_transfer(
 ) -> Result<Vec<u8>, String> {
     let recipient = Address::from_str(recipient_address.trim())
         .map_err(|e| format!("recipient address: {e}"))?;
+    if recipient.network() != drk.network {
+        return Err(format!(
+            "recipient address network ({:?}) does not match wallet network ({:?})",
+            recipient.network(),
+            drk.network
+        ));
+    }
     let token_input = token_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -377,9 +381,8 @@ pub(crate) async fn resolve_outgoing_omr_clue(
             "UnifOMR clue requires a lightwallet URL (GetCluePublicKey); no PerfOMR fallback"
                 .to_string()
         })?;
-    let lw_url = crate::lightwallet_client::normalize_lightwallet_url(lw_url);
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lw_url,
+        lw_url,
         lightwallet_tls_pin,
     );
 
@@ -534,9 +537,8 @@ pub async fn broadcast_transfer(
             "UnifOMR broadcast requires lightwalletd SendTransaction (no darkfid fallback)"
                 .to_string()
         })?;
-    let lw_url = crate::lightwallet_client::normalize_lightwallet_url(lw_url);
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lw_url,
+        lw_url,
         lightwallet_tls_pin,
     );
 
@@ -580,6 +582,11 @@ pub async fn broadcast_transfer(
             ));
         }
     };
+    if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
+        return Err(
+            "lightwalletd returned a mismatched transaction hash on SendTransaction".to_string(),
+        );
+    }
     let _ = drk
         .put_tx_history_record(&tx, "PendingBroadcast", None)
         .await;
@@ -634,7 +641,7 @@ pub async fn broadcast_transfer(
 /// gas simulation and do not run Halo2 proving during fee preview, so callers
 /// must label this as the fixed scheduled fee rather than a measured gas fee.
 pub async fn estimate_transfer_fee(
-    _drk: &Drk,
+    drk: &Drk,
     recipient_address: &str,
     amount: &str,
     token_id: Option<&str>,
@@ -642,8 +649,15 @@ pub async fn estimate_transfer_fee(
     lightwallet_server_url: Option<&str>,
     lightwallet_tls_pin: Option<[u8; 32]>,
 ) -> Result<i64, String> {
-    let _ = Address::from_str(recipient_address.trim())
+    let recipient = Address::from_str(recipient_address.trim())
         .map_err(|e| format!("invalid recipient address: {e}"))?;
+    if recipient.network() != drk.network {
+        return Err(format!(
+            "recipient address network ({:?}) does not match wallet network ({:?})",
+            recipient.network(),
+            drk.network
+        ));
+    }
     darkfi::util::parse::decode_base10(amount.trim(), 8, false)
         .map_err(|e| format!("invalid amount: {e}"))?;
     crate::memo::parse_payment_memo(payment_memo)?;

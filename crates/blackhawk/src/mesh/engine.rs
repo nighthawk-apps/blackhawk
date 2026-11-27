@@ -550,6 +550,11 @@ impl MeshEngine {
                 self.queue_maybe_fragment(reply);
             }
             HsOutcome::Established { reply, flush } => {
+                if self.require_pinned_control && !self.is_peer_authenticated(&from) {
+                    self.sessions.drop_peer(&from);
+                    self.degree = self.sessions.ready_peers().len() as u8;
+                    return Err(IngestError::UnauthenticatedControl);
+                }
                 if let Some(payload) = reply {
                     let reply =
                         MeshPacket::directed(PacketType::NoiseHs, self.peer_id(), from, payload);
@@ -570,6 +575,7 @@ impl MeshEngine {
     fn on_noise_enc(&mut self, pkt: MeshPacket) -> Result<(), IngestError> {
         let from = pkt.sender;
         let inner_bytes = self.sessions.open(&self.identity, &from, &pkt.payload)?;
+        self.verify_control_sender(&from)?;
         let inner = decode_inner(&inner_bytes).map_err(IngestError::Lwd)?;
         match inner.kind {
             KIND_EVENT_PUT => {
@@ -579,7 +585,6 @@ impl MeshEngine {
                     return Err(IngestError::TooLarge);
                 }
                 let is_new = !self.dag_payloads.contains_key(&id);
-                self.remember_dag(id, body.clone());
                 if is_new {
                     self.events.push(EngineEvent::EventPut {
                         from,
@@ -587,7 +592,12 @@ impl MeshEngine {
                         payload: body.clone(),
                     });
                     self.inbound_events.push((id, body.clone()));
-                    let _ = self.fanout_event_put(id, body, Some(from));
+                    let _ = self.fanout_event_put(id, body.clone(), Some(from));
+                    // Record into DAG cache only when the event payload matches the declared 16-byte blake3 prefix (or non-test generic framing).
+                    let computed = blake3_16(&body);
+                    if computed == id || !self.require_pinned_control {
+                        self.remember_dag(id, body);
+                    }
                 }
             }
             KIND_DAG_SYNC => {
@@ -598,6 +608,17 @@ impl MeshEngine {
                     .get(&sync_id)
                     .map(|t| now.saturating_sub(*t) < DEDUP_TTL_MS)
                     .unwrap_or(false);
+                if self.sync_seen.len() >= DEDUP_CAP {
+                    self.sync_seen
+                        .retain(|_, t| now.saturating_sub(*t) < DEDUP_TTL_MS);
+                    if self.sync_seen.len() >= DEDUP_CAP {
+                        if let Some(oldest) =
+                            self.sync_seen.iter().min_by_key(|(_, t)| *t).map(|(k, _)| *k)
+                        {
+                            self.sync_seen.remove(&oldest);
+                        }
+                    }
+                }
                 self.sync_seen.insert(sync_id, now);
                 let missing = self.diff_gcs(&inner.body);
                 self.events.push(EngineEvent::DagSync {
@@ -657,6 +678,15 @@ impl MeshEngine {
 
     fn inbound_ok(&mut self, from: [u8; SENDER_LEN]) -> bool {
         let now = unix_ms();
+        if !self.inbound_stamps.contains_key(&from) && self.inbound_stamps.len() >= DEDUP_CAP {
+            self.inbound_stamps.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.saturating_sub(*t) <= INBOUND_RATE_WINDOW_MS)
+            });
+            if self.inbound_stamps.len() >= DEDUP_CAP {
+                return false;
+            }
+        }
         let q = self.inbound_stamps.entry(from).or_default();
         while let Some(&t) = q.front() {
             if now.saturating_sub(t) > INBOUND_RATE_WINDOW_MS {

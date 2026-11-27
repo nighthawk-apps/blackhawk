@@ -311,6 +311,17 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
     NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
     tracing::info!("nym SOCKS proxy ready on 127.0.0.1:{socks_port}");
 
+    struct TunnelCleanupGuard;
+    impl Drop for TunnelCleanupGuard {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = TUNNEL.try_lock() {
+                drop(slot.tunnel.take());
+            }
+            clear_dns_cache();
+        }
+    }
+    let _tunnel_guard = TunnelCleanupGuard;
+
     while !NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
         if NYM_STATE.load(Ordering::SeqCst) == NYM_FAILED {
             let mut slot = TUNNEL.lock().await;
@@ -652,7 +663,7 @@ async fn resolve_over_nym(tunnel: &Tunnel, host: &str) -> Result<Option<IpAddr>,
         Ok(None) => Ok(None),
         Err(e) => {
             // Do not fail hard if A already succeeded with NXDomain/NODATA and AAAA had a resolver hiccup.
-            tracing::debug!("mixnet AAAA fallback for {host} failed: {e}");
+            tracing::debug!("mixnet AAAA fallback failed: {e}");
             Ok(None)
         }
     }

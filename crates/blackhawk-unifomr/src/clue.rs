@@ -139,9 +139,12 @@ impl RlweSecretKey {
     }
 
     pub fn decrypt_error(&self, ct: &RlweCiphertext) -> Vec<i64> {
+        if ct.a.len() != CLUE_N || ct.b.len() != CLUE_N {
+            return Vec::new();
+        }
         let as_ = poly_mul_mod(&ct.a, &self.coeffs);
         (0..CLUE_N)
-            .map(|i| center_lift(ct.b[i]) - center_lift(as_[i]))
+            .map(|i| center_lift(mod_q(center_lift(ct.b[i]) - center_lift(as_[i]))))
             .collect()
     }
 }
@@ -237,11 +240,19 @@ pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
     let mut b = Vec::with_capacity(n);
     let mut off = 4usize;
     for _ in 0..n {
-        a.push(read_u64_le(bytes, off)?);
+        let v = read_u64_le(bytes, off)?;
+        if v >= CLUE_Q {
+            return Err("pk coeff out of range".into());
+        }
+        a.push(v);
         off += 8;
     }
     for _ in 0..n {
-        b.push(read_u64_le(bytes, off)?);
+        let v = read_u64_le(bytes, off)?;
+        if v >= CLUE_Q {
+            return Err("pk coeff out of range".into());
+        }
+        b.push(v);
         off += 8;
     }
     Ok(RlweCiphertext { a, b })
@@ -349,11 +360,19 @@ pub fn deserialize_public_key(bytes: &[u8]) -> Result<RlwePublicKey, String> {
     let mut b = Vec::with_capacity(n);
     let mut off = 4usize;
     for _ in 0..n {
-        a.push(read_u64_le(bytes, off)?);
+        let v = read_u64_le(bytes, off)?;
+        if v >= CLUE_Q {
+            return Err("pk coeff out of range".into());
+        }
+        a.push(v);
         off += 8;
     }
     for _ in 0..n {
-        b.push(read_u64_le(bytes, off)?);
+        let v = read_u64_le(bytes, off)?;
+        if v >= CLUE_Q {
+            return Err("pk coeff out of range".into());
+        }
+        b.push(v);
         off += 8;
     }
     Ok(RlwePublicKey { a, b })

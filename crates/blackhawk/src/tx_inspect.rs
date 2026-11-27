@@ -70,7 +70,8 @@ fn dao_function_label(code: u8) -> String {
 pub async fn net_value_atomic(drk: &Drk, tx: &Transaction, tx_hash: &str) -> Result<i64, String> {
     let received = sum_own_drk_outputs(drk, tx).await?;
     let spent = sum_coins_spent_in_tx(drk, tx_hash).await?;
-    let net = received as i64 - spent as i64;
+    let net = (i128::from(received) - i128::from(spent))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     Ok(net)
 }
 
@@ -124,7 +125,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nh-tx-inspect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ex = crate::shared_executor();
+        let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
             let drk = Drk::new(
                 darkfi_sdk::crypto::keypair::Network::Testnet,

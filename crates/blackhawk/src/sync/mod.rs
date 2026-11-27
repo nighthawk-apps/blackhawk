@@ -248,7 +248,7 @@ pub fn start_background_sync(
     sync_engine: Arc<SyncEngine>,
     route: RouteGate,
     deferred_seed: Option<crate::bootstrap::LwdSeedPlan>,
-) -> std::thread::JoinHandle<()> {
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("darkfi-wallet-sync".into())
         .spawn(move || {
@@ -266,8 +266,15 @@ pub fn start_background_sync(
                 }
                 sync_engine.set_status(LightSyncStatus::Connecting);
                 if let Some(plan) = deferred_seed {
-                    let guard = drk.write().await;
-                    crate::bootstrap::seed_from_lightwalletd(&guard, &plan).await;
+                    let seed_fut = async {
+                        let guard = drk.write().await;
+                        crate::bootstrap::seed_from_lightwalletd(&guard, &plan).await;
+                    };
+                    smol::future::or(seed_fut, wait_until_stopped(&sync_engine)).await;
+                    if sync_engine.is_stopped() {
+                        checkpoint_wallet(&drk).await;
+                        return;
+                    }
                 }
                 let client = sync_engine.lightwallet_client();
                 let probe_result = smol::future::or(
@@ -417,7 +424,7 @@ pub fn start_background_sync(
                 checkpoint_wallet(&drk).await;
             })
         })
-        .expect("spawn darkfi-wallet-sync")
+        .map_err(|e| format!("spawn darkfi-wallet-sync: {e}"))
 }
 
 pub(super) async fn checkpoint_wallet(drk: &DrkPtr) {

@@ -112,17 +112,20 @@ impl UnifOmrClient {
         for _ in 0..chunk_count {
             let mut bits: Vec<Vec<u64>> = Vec::with_capacity(CLUE_PLAINTEXT_BITS);
             for _ in 0..CLUE_PLAINTEXT_BITS {
-                if off + 4 > digest.len() {
+                if off.checked_add(4).is_none_or(|e| e > digest.len()) {
                     return Err("truncated digest ct len".into());
                 }
                 let len = read_u32_le(digest, off)? as usize;
                 off += 4;
-                if off + len > digest.len() {
+                let Some(end) = off.checked_add(len) else {
+                    return Err("digest ct len overflow".into());
+                };
+                if end > digest.len() {
                     return Err("truncated digest ct".into());
                 }
-                let ct = Ciphertext::from_bytes(&digest[off..off + len], &self.params)
+                let ct = Ciphertext::from_bytes(&digest[off..end], &self.params)
                     .map_err(|e| format!("digest ct: {e:?}"))?;
-                off += len;
+                off = end;
                 let pt = self
                     .det_sk
                     .try_decrypt(&ct)
@@ -230,18 +233,21 @@ pub fn parse_detection_key(
     let mut cts = Vec::with_capacity(n);
     let mut off = 5usize;
     for _ in 0..n {
-        if off + 4 > key.len() {
+        if off.checked_add(4).is_none_or(|e| e > key.len()) {
             return Err("truncated det key".into());
         }
         let len = read_u32_le(key, off)? as usize;
         off += 4;
-        if off + len > key.len() {
+        let Some(end) = off.checked_add(len) else {
+            return Err("det key ct len overflow".into());
+        };
+        if end > key.len() {
             return Err("truncated det key ct".into());
         }
-        let ct = Ciphertext::from_bytes(&key[off..off + len], params)
+        let ct = Ciphertext::from_bytes(&key[off..end], params)
             .map_err(|e| format!("det key ct: {e:?}"))?;
         check_fresh_ciphertext(&ct, params).map_err(|e| format!("det key ct: {e}"))?;
-        off += len;
+        off = end;
         cts.push(ct);
     }
     if off != key.len() {

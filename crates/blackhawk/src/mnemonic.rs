@@ -239,9 +239,8 @@ impl DarkfiMnemonic {
 
         let bpw = (self.wordlist.len() as f64).log2();
         let adj_num_bits = ((num_bits as f64 / bpw).ceil() * bpw) as u32;
-
-        let threshold_exp = (num_bits as f64 - bpw) as u32;
-        let threshold = BigUint::from(2u32).pow(threshold_exp);
+        let words_pow = (adj_num_bits / (bpw.round() as u32)).saturating_sub(1);
+        let threshold = BigUint::from(self.wordlist.len()).pow(words_pow);
         let max_entropy = BigUint::from(2u32).pow(adj_num_bits);
 
         let mut rng_instance = OsRng;

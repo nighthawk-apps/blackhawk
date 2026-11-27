@@ -32,7 +32,7 @@ fn words(phrase: &str) -> Vec<String> {
 async fn open_wallet() -> Result<DrkWalletPtr, String> {
     let dir = env_dir();
     let phrase = std::fs::read_to_string(dir.join("mnemonic.txt")).map_err(|e| e.to_string())?;
-    let ex = blackhawk::shared_executor();
+    let ex = blackhawk::try_shared_executor()?;
     let config = DrkBootstrapConfig {
         network: "localnet".into(),
         mnemonic: words(phrase.trim()),

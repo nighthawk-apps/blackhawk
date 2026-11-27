@@ -168,39 +168,42 @@ pub async fn download_and_apply_checkpoint(
     // Step 1: Verify snapshot integrity.
     checkpoint.verify_integrity()?;
 
-    // Step 2: Verify state_root against GetTreeState at the checkpoint height.
-    match client.get_authenticated_tree_state(checkpoint.height).await {
-        Ok(tree_state) => {
-            if !tree_state.block_hash.is_empty()
-                && !checkpoint.block_hash.is_empty()
-                && tree_state.block_hash != checkpoint.block_hash
-            {
-                return Err(format!(
-                    "Checkpoint block_hash mismatch at height {}",
-                    checkpoint.height
-                ));
-            }
-            if !tree_state.state_root.is_empty()
-                && !checkpoint.state_root.is_empty()
-                && tree_state.state_root != checkpoint.state_root
-            {
-                return Err(format!(
-                    "Checkpoint state_root mismatch at height {}: tree_state={}, checkpoint={}",
-                    checkpoint.height,
-                    hex_encode(&tree_state.state_root),
-                    hex_encode(&checkpoint.state_root),
-                ));
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "wallet-checkpoint",
-                "GetTreeState verification skipped (server error: {e}); proceeding with snapshot_hash only"
-            );
-        }
+    // Step 2: Fail closed on state_root verification against GetTreeState.
+    let tree_state = client
+        .get_authenticated_tree_state(checkpoint.height)
+        .await
+        .map_err(|e| format!("GetTreeState verification failed for checkpoint {}: {e}", checkpoint.height))?;
+    if tree_state.state_root.len() != 32 || checkpoint.state_root.len() != 32 {
+        return Err(format!(
+            "Checkpoint {} missing 32-byte state_root",
+            checkpoint.height
+        ));
+    }
+    if !tree_state.block_hash.is_empty()
+        && !checkpoint.block_hash.is_empty()
+        && tree_state.block_hash != checkpoint.block_hash
+    {
+        return Err(format!(
+            "Checkpoint block_hash mismatch at height {}",
+            checkpoint.height
+        ));
+    }
+    if tree_state.state_root != checkpoint.state_root {
+        return Err(format!(
+            "Checkpoint state_root mismatch at height {}: tree_state={}, checkpoint={}",
+            checkpoint.height,
+            hex_encode(&tree_state.state_root),
+            hex_encode(&checkpoint.state_root),
+        ));
+    }
+    if blake3::hash(&checkpoint.tree_data).as_bytes() != checkpoint.state_root.as_slice() {
+        return Err(format!(
+            "Checkpoint tree_data hash mismatch against state_root at height {}",
+            checkpoint.height
+        ));
     }
 
-    // Step 3: Deserialize and install Money Merkle tree.
+    // Step 3: Deserialize and install Money Merkle tree + optional nullifier index.
     let tree: darkfi_sdk::crypto::MerkleTree =
         darkfi_serial::deserialize_async(&checkpoint.tree_data)
             .await
@@ -209,6 +212,45 @@ pub async fn download_and_apply_checkpoint(
     drk.cache
         .insert_merkle_trees(&[(drk::money::KVDB_MERKLE_TREES_MONEY, &tree)])
         .map_err(|e| format!("Failed to persist checkpoint tree: {e}"))?;
+
+    if !checkpoint.nullifier_index.is_empty() {
+        let (chunks, rem) = checkpoint.nullifier_index.as_chunks::<32>();
+        if !rem.is_empty() {
+            return Err("Invalid checkpoint nullifier_index length".into());
+        }
+        let mut nfs = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let nf: darkfi_money_contract::model::nullifier::Nullifier =
+                darkfi_serial::deserialize_async(chunk)
+                    .await
+                    .map_err(|e| format!("Invalid checkpoint nullifier: {e}"))?;
+            nfs.push(nf);
+        }
+        if !nfs.is_empty() {
+            let overlay = drk::cache::CacheOverlay::new(&drk.cache)
+                .map_err(|e| format!("Checkpoint SMT overlay: {e}"))?;
+            let store =
+                drk::cache::CacheSmtStorage::new(overlay, drk::cache::KVDB_MONEY_SMT_TREE);
+            let mut smt = drk::cache::CacheSmt::new(
+                store,
+                darkfi_sdk::crypto::smt::PoseidonFp::new(),
+                &darkfi_sdk::crypto::smt::EMPTY_NODES_FP,
+            );
+            drk.smt_insert(&mut smt, &nfs)
+                .map_err(|e| format!("Checkpoint SMT insert: {e}"))?;
+            let diff = smt
+                .store
+                .overlay
+                .0
+                .diff(&[])
+                .map_err(|e| format!("Checkpoint SMT diff: {e}"))?;
+            smt.store
+                .overlay
+                .0
+                .apply_diff(&diff)
+                .map_err(|e| format!("Checkpoint SMT apply: {e}"))?;
+        }
+    }
 
     // Step 4: Keep the birthday block inside the next trial-decrypt window
     // when the snapshot already includes it. An older snapshot keeps its

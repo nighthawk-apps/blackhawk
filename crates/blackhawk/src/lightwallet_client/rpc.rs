@@ -197,8 +197,13 @@ impl LightwalletClient {
         via_socks: bool,
         require_https_over_socks: bool,
     ) -> Result<(), String> {
-        let is_https = endpoint.starts_with("https://");
-        let is_http = endpoint.starts_with("http://");
+        if crate::lightwallet_client::validation::url_has_userinfo(endpoint) {
+            return Err("Refusing lightwallet endpoint URL with userinfo ('@')".into());
+        }
+        let parsed_url = url::Url::parse(endpoint)
+            .map_err(|e| format!("Invalid lightwallet endpoint URL: {e}"))?;
+        let is_https = parsed_url.scheme().eq_ignore_ascii_case("https");
+        let is_http = parsed_url.scheme().eq_ignore_ascii_case("http");
         if !is_http && !is_https {
             return Err(format!(
                 "Unsupported lightwallet endpoint scheme: {endpoint}"
@@ -206,6 +211,12 @@ impl LightwalletClient {
         }
         let host = extract_host_from_url(endpoint);
         let loopback = is_loopback_host(host);
+        if !loopback && !via_socks && crate::transport_manager::direct_disabled() {
+            return Err(
+                "Direct lightwallet connections are permanently disabled; configure Nym, Tor, or SOCKS5"
+                    .into(),
+            );
+        }
         if is_http && !loopback {
             if via_socks && require_https_over_socks {
                 return Err(
@@ -264,6 +275,15 @@ impl LightwalletClient {
             ));
         }
         let clean_host = host.trim_matches(['[', ']']);
+        if !is_loopback_host(clean_host)
+            && socks5_proxy.is_none()
+            && crate::transport_manager::direct_disabled()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "direct connections are disabled; configure Nym, Tor, or SOCKS5",
+            ));
+        }
         if let Some((proxy_host, proxy_port)) = socks5_proxy {
             let proxy = (proxy_host.as_str(), *proxy_port);
             let dest = (clean_host, port);
@@ -1826,12 +1846,14 @@ impl LightwalletClient {
             };
             let ts = resp.into_inner();
 
-            if !ts.state_root.is_empty() && !ts.tree_data.is_empty() {
-                let computed_hash = blake3::hash(&ts.tree_data);
-                if ts.state_root.len() == 32 && computed_hash.as_bytes() != ts.state_root.as_slice()
-                {
-                    return Err(format!("TreeState state_root mismatch at height {height}"));
-                }
+            if ts.tree_data.is_empty() || ts.state_root.len() != 32 {
+                return Err(format!(
+                    "TreeState missing valid 32-byte state_root at height {height}"
+                ));
+            }
+            let computed_hash = blake3::hash(&ts.tree_data);
+            if computed_hash.as_bytes() != ts.state_root.as_slice() {
+                return Err(format!("TreeState state_root mismatch at height {height}"));
             }
 
             Ok(AuthenticatedTreeState {

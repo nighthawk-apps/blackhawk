@@ -77,9 +77,8 @@ pub fn packing_degree() -> Result<usize, OmrError> {
 }
 
 pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
-    let slice = bytes
-        .get(off..off + 2)
-        .ok_or_else(|| "truncated u16".to_string())?;
+    let end = off.checked_add(2).ok_or_else(|| "offset overflow".to_string())?;
+    let slice = bytes.get(off..end).ok_or_else(|| "truncated u16".to_string())?;
     let arr: [u8; 2] = slice
         .try_into()
         .map_err(|_| "invalid u16 slice".to_string())?;
@@ -87,9 +86,8 @@ pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
 }
 
 pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
-    let slice = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| "truncated u32".to_string())?;
+    let end = off.checked_add(4).ok_or_else(|| "offset overflow".to_string())?;
+    let slice = bytes.get(off..end).ok_or_else(|| "truncated u32".to_string())?;
     let arr: [u8; 4] = slice
         .try_into()
         .map_err(|_| "invalid u32 slice".to_string())?;
@@ -97,9 +95,8 @@ pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
 }
 
 pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, String> {
-    let slice = bytes
-        .get(off..off + 8)
-        .ok_or_else(|| "truncated u64".to_string())?;
+    let end = off.checked_add(8).ok_or_else(|| "offset overflow".to_string())?;
+    let slice = bytes.get(off..end).ok_or_else(|| "truncated u64".to_string())?;
     let arr: [u8; 8] = slice
         .try_into()
         .map_err(|_| "invalid u64 slice".to_string())?;

@@ -34,7 +34,9 @@ pub(super) fn payment_meta_key() -> Option<[u8; 32]> {
 }
 
 pub(super) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    crate::block_cache::wrap_cache_blob(payment_meta_key().as_ref(), plaintext)
+    let key = payment_meta_key()
+        .ok_or_else(|| "payment metadata encryption key unavailable".to_string())?;
+    crate::block_cache::wrap_cache_blob(Some(&key), plaintext)
 }
 
 pub(super) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -596,7 +598,7 @@ pub(crate) async fn rewind_wallet_after_reorg(
     drk.wallet
         .exec_sql(
             &format!(
-                "UPDATE {coins_table} SET is_spent = 0, spent_height = NULL WHERE spent_height > ?1"
+                "UPDATE {coins_table} SET is_spent = 0, spent_height = NULL, spent_tx_hash = NULL WHERE spent_height > ?1"
             ),
             vec![drk::walletdb::Value::from(i64::from(rollback_height))],
         )
@@ -612,8 +614,21 @@ pub(crate) async fn rewind_wallet_after_reorg(
     if !reset_ok {
         tracing::warn!(
             target: "wallet-sync",
-            "reset_to_height failed (no inverse diffs); next sync will rebuild the Money tree to {rollback_height}"
+            "reset_to_height failed (no inverse diffs); clearing Merkle/SMT state to rebuild to {rollback_height}"
         );
+        if let Ok(tree) = drk.cache.kvdb.open_tree_default(drk::cache::KVDB_MONEY_SMT_TREE) {
+            let _ = tree.clear();
+        }
+        for tree_name in [
+            drk::dao::KVDB_MERKLE_TREES_DAO_DAOS,
+            drk::dao::KVDB_MERKLE_TREES_DAO_PROPOSALS,
+        ] {
+            if let Ok(name) = std::str::from_utf8(tree_name) {
+                if let Ok(tree) = drk.cache.kvdb.open_tree_default(name) {
+                    let _ = tree.clear();
+                }
+            }
+        }
         let _ = set_merkle_from_genesis(drk, false);
         let _ = clear_merkle_tree_height(drk);
         let _ = client;
@@ -771,9 +786,8 @@ pub(crate) async fn rebuild_spendable_money_tree(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Merkle rebuild requires a lightwallet URL".to_string())?;
-    let lw_url = crate::lightwallet_client::normalize_lightwallet_url(lw_url);
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lw_url,
+        lw_url,
         lightwallet_tls_pin,
     );
     let info = client.get_light_info().await?;

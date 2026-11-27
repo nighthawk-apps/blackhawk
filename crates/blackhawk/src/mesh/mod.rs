@@ -253,18 +253,19 @@ fn refill_outbound_hold(h: &mut VecDeque<Vec<u8>>) {
     }
 }
 
-/// Peek the next outbound frame length without popping.
-pub fn mesh_peek_one_outbound_len() -> Option<usize> {
-    let mut h = hold().lock().ok()?;
+/// Atomically pop the next outbound frame iff its length `<= cap`.
+/// Returns `Ok(Some(frame))`, `Ok(None)` if empty, or `Err(needed_len)` if too large.
+pub fn mesh_pop_one_outbound_if_fits(cap: usize) -> Result<Option<Vec<u8>>, usize> {
+    let mut h = match hold().lock() {
+        Ok(g) => g,
+        Err(_) => return Ok(None),
+    };
     refill_outbound_hold(&mut h);
-    h.front().map(|f| f.len())
-}
-
-/// One outbound frame for the C ABI. Does not drop siblings.
-pub fn mesh_pop_one_outbound() -> Option<Vec<u8>> {
-    let mut h = hold().lock().ok()?;
-    refill_outbound_hold(&mut h);
-    h.pop_front()
+    match h.front() {
+        Some(f) if f.len() > cap => Err(f.len()),
+        Some(_) => Ok(h.pop_front()),
+        None => Ok(None),
+    }
 }
 
 pub fn mesh_submit_lwd_ctrl(
@@ -302,15 +303,23 @@ pub fn mesh_neighbor_down(dest: [u8; SENDER_LEN]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn mesh_peek_inbound_event_len() -> Option<usize> {
-    engine()
-        .lock()
-        .ok()
-        .and_then(|g| g.peek_inbound_event_len())
+pub type PoppedInboundEvent = ([u8; 16], Vec<u8>);
+
+pub fn mesh_pop_inbound_event() -> Option<PoppedInboundEvent> {
+    engine().lock().ok().and_then(|mut g| g.pop_inbound_event())
 }
 
-pub fn mesh_pop_inbound_event() -> Option<([u8; 16], Vec<u8>)> {
-    engine().lock().ok().and_then(|mut g| g.pop_inbound_event())
+/// Atomically pop the next inbound event iff its payload fits in `cap`.
+pub fn mesh_pop_inbound_event_if_fits(cap: usize) -> Result<Option<PoppedInboundEvent>, usize> {
+    let mut g = match engine().lock() {
+        Ok(g) => g,
+        Err(_) => return Ok(None),
+    };
+    match g.peek_inbound_event_len() {
+        Some(len) if len > cap => Err(len),
+        Some(_) => Ok(g.pop_inbound_event()),
+        None => Ok(None),
+    }
 }
 
 fn event_id_from_body(body: &[u8]) -> [u8; 16] {

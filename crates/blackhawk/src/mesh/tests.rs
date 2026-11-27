@@ -834,7 +834,7 @@ fn pinned_peer_control_rejects_unpinned_and_accepts_pinned() {
     assert!(gw.is_peer_authenticated(&client_id));
     assert!(!gw.is_peer_authenticated(&mitm_id));
 
-    // MITM control packet is rejected with UnauthenticatedControl before BulkDenied.
+    // MITM control, EVENT_PUT, and DAG_SYNC packets are all rejected with UnauthenticatedControl.
     let ctrl = encode_inner(&LwdInner {
         kind: KIND_REQ,
         corr_id: [1u8; 16],
@@ -842,12 +842,44 @@ fn pinned_peer_control_rejects_unpinned_and_accepts_pinned() {
         body: Vec::new(),
     })
     .unwrap();
-    assert!(mitm.send_directed_inner_for_test(gw_id, ctrl.clone()).is_ok());
+    assert!(mitm
+        .send_directed_inner_for_test(gw_id, ctrl.clone())
+        .is_ok());
     let mitm_pkt = mitm.pop_outbound().pop().unwrap();
     assert!(matches!(
         gw.ingest_bytes(&mitm_pkt),
         Err(IngestError::UnauthenticatedControl)
     ));
+
+    let mitm_event = encode_inner(&LwdInner {
+        kind: KIND_EVENT_PUT,
+        corr_id: [2u8; 16],
+        method: "event".into(),
+        body: vec![0, 0, 0, 1, 1, 0, 0, 0, 0],
+    })
+    .unwrap();
+    assert!(mitm.send_directed_inner_for_test(gw_id, mitm_event).is_ok());
+    let mitm_evt_pkt = mitm.pop_outbound().pop().unwrap();
+    assert!(matches!(
+        gw.ingest_bytes(&mitm_evt_pkt),
+        Err(IngestError::UnauthenticatedControl)
+    ));
+
+    // Fresh unpinned handshake completing AFTER require_pinned_control is rejected at handshake completion.
+    let mut late = MeshEngine::new();
+    late.set_mesh_on(true);
+    let late_id = late.peer_id();
+    let _ = late.send_directed_inner_for_test(gw_id, ctrl.clone());
+    let l_hs1 = late.pop_outbound().remove(0);
+    gw.ingest_bytes(&l_hs1).unwrap();
+    let l_hs2 = gw.pop_outbound().remove(0);
+    late.ingest_bytes(&l_hs2).unwrap();
+    let l_hs3 = late.pop_outbound().remove(0);
+    assert!(matches!(
+        gw.ingest_bytes(&l_hs3),
+        Err(IngestError::UnauthenticatedControl)
+    ));
+    assert!(!gw.is_peer_authenticated(&late_id));
 
     // Pinned client passes verify_control_sender and hits BulkDenied (not UnauthenticatedControl).
     assert!(client.send_directed_inner_for_test(gw_id, ctrl).is_ok());

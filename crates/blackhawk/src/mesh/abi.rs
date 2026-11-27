@@ -5,7 +5,7 @@ use std::os::raw::{c_char, c_int, c_uchar};
 
 use super::{
     clear_bulk_tcp_override, mesh_ingest_link_bytes, mesh_last_gateway_peer, mesh_neighbor_down,
-    mesh_neighbor_up, mesh_peer_id, mesh_pop_events_json, mesh_pop_inbound_event, mesh_publish_dag,
+    mesh_neighbor_up, mesh_peer_id, mesh_pop_events_json, mesh_publish_dag,
     mesh_pump_gateway, mesh_record_bulk_bytes, mesh_request_dag_sync, mesh_set_gateway_eligible,
     mesh_set_os_power_state, mesh_status, mesh_submit_bulk_join, mesh_submit_bulk_offer,
     mesh_submit_lwd_ctrl, mesh_wipe, set_bulk_tcp_override, start_mesh, stop_mesh,
@@ -93,15 +93,10 @@ pub extern "C" fn nh_mesh_pop_outbound(ptr: *mut c_uchar, cap: c_int) -> c_int {
         if cap < 0 {
             return -3;
         }
-        let Some(len) = super::mesh_peek_one_outbound_len() else {
-            return 0;
-        };
-        if (cap as usize) < len {
-            return -3;
-        }
-        match super::mesh_pop_one_outbound() {
-            Some(frame) => copy_bytes(ptr, cap, &frame),
-            None => 0,
+        match super::mesh_pop_one_outbound_if_fits(cap as usize) {
+            Ok(Some(frame)) => copy_bytes(ptr, cap, &frame),
+            Ok(None) => 0,
+            Err(_) => -3,
         }
     })
 }
@@ -148,7 +143,10 @@ pub extern "C" fn nh_mesh_submit_lwd_ctrl(
         let method = unsafe { std::ffi::CStr::from_ptr(method) }
             .to_str()
             .unwrap_or("");
-        let body = if body.is_null() || body_len <= 0 {
+        if body_len < 0 || (body_len > 0 && body.is_null()) {
+            return -2;
+        }
+        let body = if body_len == 0 {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(body, body_len as usize) }.to_vec()
@@ -235,7 +233,16 @@ pub extern "C" fn nh_mesh_submit_bulk_offer(
         let ssid = unsafe { std::ffi::CStr::from_ptr(ssid) }
             .to_str()
             .unwrap_or("");
-        let psk = if psk.is_null() || psk_len <= 0 {
+        if psk_len < 0 || (psk_len > 0 && psk.is_null()) {
+            return -2;
+        }
+        let Ok(port_u16) = u16::try_from(port) else {
+            return -2;
+        };
+        let Ok(kind_u8) = u8::try_from(kind) else {
+            return -2;
+        };
+        let psk = if psk_len == 0 {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(psk, psk_len as usize) }.to_vec()
@@ -246,7 +253,7 @@ pub extern "C" fn nh_mesh_submit_bulk_offer(
                 sid.copy_from_slice(std::slice::from_raw_parts(session_id, 16));
             }
         }
-        match mesh_submit_bulk_offer(dest_id, kind as u8, port as u16, ssid, &psk, sid) {
+        match mesh_submit_bulk_offer(dest_id, kind_u8, port_u16, ssid, &psk, sid) {
             Ok(()) => 0,
             Err(_) => -1,
         }
@@ -356,14 +363,8 @@ pub extern "C" fn nh_mesh_pop_inbound_event(
         if cap < 0 {
             return -3;
         }
-        let Some(len) = super::mesh_peek_inbound_event_len() else {
-            return 0;
-        };
-        if (cap as usize) < len {
-            return -3;
-        }
-        match mesh_pop_inbound_event() {
-            Some((id, body)) => {
+        match super::mesh_pop_inbound_event_if_fits(cap as usize) {
+            Ok(Some((id, body))) => {
                 if !id_out.is_null() {
                     unsafe {
                         std::ptr::copy_nonoverlapping(id.as_ptr(), id_out, 16);
@@ -371,7 +372,8 @@ pub extern "C" fn nh_mesh_pop_inbound_event(
                 }
                 copy_bytes(ptr, cap, &body)
             }
-            None => 0,
+            Ok(None) => 0,
+            Err(_) => -3,
         }
     })
 }

@@ -214,14 +214,13 @@ async fn broadcast_wallet_tx(
 ) -> Result<(), String> {
     use darkfi_money_contract::client::MoneyNote;
 
-    if let Some(url) = lightwallet_server_url
+    if let Some(raw_url) = lightwallet_server_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let bytes = darkfi_serial::serialize_async(tx).await;
-        let url = crate::lightwallet_client::normalize_lightwallet_url(url);
         let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-            &url,
+            raw_url,
             lightwallet_tls_pin,
         );
         let secrets = crate::sync::all_money_note_secrets(drk).await?;
@@ -243,7 +242,7 @@ async fn broadcast_wallet_tx(
                     match crate::transactions::resolve_outgoing_omr_clue(
                         &public_key.to_bytes(),
                         network,
-                        Some(url.as_str()),
+                        Some(raw_url),
                         lightwallet_tls_pin,
                     )
                     .await
@@ -282,6 +281,11 @@ async fn broadcast_wallet_tx(
                 return Err(format!("broadcast via lightwalletd: {e}"));
             }
         };
+        if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
+            return Err(
+                "lightwalletd returned a mismatched transaction hash on SendTransaction".into(),
+            );
+        }
         let _ = drk
             .put_tx_history_record(tx, "PendingBroadcast", None)
             .await;
@@ -324,9 +328,8 @@ async fn install_lightwallet_chain_context(
         drk::rpc::set_chain_context_fallback(None, None);
         return;
     };
-    let url = crate::lightwallet_client::normalize_lightwallet_url(url);
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &url,
+        url,
         lightwallet_tls_pin,
     );
     match client.get_light_info().await {
@@ -371,6 +374,13 @@ pub async fn propose_transfer(
     // Parse recipient
     let recipient_addr = Address::from_str(recipient_address.trim())
         .map_err(|e| format!("recipient address: {e}"))?;
+    if recipient_addr.network() != drk.network {
+        return Err(format!(
+            "recipient address network ({:?}) does not match wallet network ({:?})",
+            recipient_addr.network(),
+            drk.network
+        ));
+    }
     let recipient = *recipient_addr.public_key();
 
     // Step 1: Prefetch MONEY + DAO zkas and ensure spendable Money tree.
@@ -510,9 +520,8 @@ async fn voting_window_open(
     else {
         return false;
     };
-    let url = crate::lightwallet_client::normalize_lightwallet_url(url);
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &url,
+        url,
         lightwallet_tls_pin,
     );
     let Ok(info) = client.get_light_info().await else {
@@ -960,6 +969,13 @@ pub async fn mint_token(
     parse_positive_amount("amount", amount)?;
     let recipient =
         Address::from_str(recipient_address.trim()).map_err(|e| format!("recipient: {e}"))?;
+    if recipient.network() != drk.network {
+        return Err(format!(
+            "recipient address network ({:?}) does not match wallet network ({:?})",
+            recipient.network(),
+            drk.network
+        ));
+    }
     prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
     let tx = drk
         .mint_token(amount, *recipient.public_key(), token, None, None)

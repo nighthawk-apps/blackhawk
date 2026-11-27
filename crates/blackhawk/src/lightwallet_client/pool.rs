@@ -83,7 +83,6 @@ pub(super) fn lwd_client(
 /// through it — sync, broadcast, clue-directory lookups and bootstrap probes
 /// all take the same Tor path, so no call site can accidentally leak the
 /// device IP with a direct connection. Loopback endpoints stay direct.
-
 pub(super) static DEFAULT_SOCKS5_PROXY: std::sync::RwLock<Option<(String, u16)>> =
     std::sync::RwLock::new(None);
 

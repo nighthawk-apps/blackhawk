@@ -147,6 +147,10 @@ pub fn set_direct_disabled(disabled: bool) {
             guard.kind = TransportKind::Tor;
         }
     }
+    drop(guard);
+    if disabled {
+        crate::lightwallet_client::invalidate_lightwallet_client_pool();
+    }
 }
 
 pub fn mesh_enabled() -> bool {
@@ -182,20 +186,31 @@ pub fn socks_auth_json() -> String {
     )
 }
 
-/// Pick a SOCKS5 method. Prefer username/password (`0x02`) whenever offered;
-/// allow `0x00` fallback for subprocesses without RFC 1929 support (e.g. `xmrig`).
+static ALLOW_UNAUTH_SOCKS_FOR_MINER: AtomicBool = AtomicBool::new(false);
+
+/// Explicitly opt into `0x00` NO_AUTH fallback on the local SOCKS5 proxy while
+/// Desktop `xmrig` stratum mining is running (default `false`: strict RFC 1929).
+pub fn set_allow_unauth_socks_for_miner(allow: bool) {
+    ALLOW_UNAUTH_SOCKS_FOR_MINER.store(allow, Ordering::Release);
+}
+
+/// Pick a SOCKS5 method. Enforces RFC 1929 (`0x02`) by default; only permits
+/// `0x00` fallback when [`set_allow_unauth_socks_for_miner`] is enabled.
 pub fn socks_method(offered: &[u8]) -> u8 {
-    if offered.contains(&0x02) {
-        0x02
-    } else if offered.contains(&0x00) {
-        0x00
+    if ALLOW_UNAUTH_SOCKS_FOR_MINER.load(Ordering::Acquire) {
+        if offered.contains(&0x02) {
+            0x02
+        } else if offered.contains(&0x00) {
+            0x00
+        } else {
+            0xff
+        }
     } else {
-        0xff
+        socks_method_strict(offered)
     }
 }
 
 /// Strict RFC 1929 method selector (rejects `0x00` NO_AUTH).
-#[allow(dead_code)]
 pub fn socks_method_strict(offered: &[u8]) -> u8 {
     if offered.contains(&0x02) {
         0x02
@@ -451,62 +466,98 @@ pub fn suspended() -> bool {
     SUSPENDED.load(Ordering::SeqCst)
 }
 
+fn abi_catch_i32(op: &str, f: impl FnOnce() -> i32) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("panic");
+            tracing::error!(
+                target: "transport-abi",
+                "panic caught at {op} C ABI boundary ({reason})"
+            );
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn nh_transport_on_network_changed() -> i32 {
-    on_network_changed();
-    0
+    abi_catch_i32("nh_transport_on_network_changed", || {
+        on_network_changed();
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_on_background() -> i32 {
-    on_background();
-    0
+    abi_catch_i32("nh_transport_on_background", || {
+        on_background();
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_on_foreground() -> i32 {
-    on_foreground();
-    0
+    abi_catch_i32("nh_transport_on_foreground", || {
+        on_foreground();
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_set_mesh(on: i32) -> i32 {
-    set_mesh_enabled(on != 0);
-    0
+    abi_catch_i32("nh_transport_set_mesh", || {
+        set_mesh_enabled(on != 0);
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_continue_without_nym() -> i32 {
-    continue_without_nym();
-    0
+    abi_catch_i32("nh_transport_continue_without_nym", || {
+        continue_without_nym();
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_clear_session_override() -> i32 {
-    clear_session_override();
-    0
+    abi_catch_i32("nh_transport_clear_session_override", || {
+        clear_session_override();
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_set_direct_disabled(disabled: i32) -> i32 {
-    set_direct_disabled(disabled != 0);
-    0
+    abi_catch_i32("nh_transport_set_direct_disabled", || {
+        set_direct_disabled(disabled != 0);
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn nh_transport_is_direct_disabled() -> i32 {
-    i32::from(direct_disabled())
+    abi_catch_i32("nh_transport_is_direct_disabled", || {
+        i32::from(direct_disabled())
+    })
 }
 
 /// `kind`: 0 Nym, 1 Tor, 2 Direct. Ports `0` keep the last value.
 #[no_mangle]
 pub extern "C" fn nh_transport_apply(kind: i32, nym_port: i32, tor_port: i32) -> i32 {
-    let nym_port = u16::try_from(nym_port).unwrap_or(0);
-    let tor_port = u16::try_from(tor_port).unwrap_or(0);
-    match apply(TransportKind::from_i32(kind), nym_port, tor_port) {
-        Ok(()) => 0,
-        Err(_) => 1,
-    }
+    abi_catch_i32("nh_transport_apply", || {
+        let nym_port = u16::try_from(nym_port).unwrap_or(0);
+        let tor_port = u16::try_from(tor_port).unwrap_or(0);
+        match apply(TransportKind::from_i32(kind), nym_port, tor_port) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -514,10 +565,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn socks_method_prefers_userpass_and_allows_none() {
-        assert_eq!(socks_method(&[0x00]), 0x00);
+    fn socks_method_enforces_userpass_unless_miner_opt_in() {
+        set_allow_unauth_socks_for_miner(false);
+        assert_eq!(socks_method(&[0x00]), 0xff);
         assert_eq!(socks_method(&[0x00, 0x02]), 0x02);
         assert_eq!(socks_method(&[0x01]), 0xff);
+        set_allow_unauth_socks_for_miner(true);
+        assert_eq!(socks_method(&[0x00]), 0x00);
+        set_allow_unauth_socks_for_miner(false);
     }
 
     /// Charset lock for SOCKS URL userinfo. Credentials rotate in `apply` and

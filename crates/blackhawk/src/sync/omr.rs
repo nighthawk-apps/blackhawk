@@ -1424,7 +1424,7 @@ pub(super) fn decrypt_unif_omr_heights(
     let mut heights = BTreeSet::new();
     let mut off = 0usize;
     for (i, client_crypto) in clients.iter().enumerate() {
-        if off + 4 > encrypted_digest.len() {
+        if off.checked_add(4).is_none_or(|e| e > encrypted_digest.len()) {
             return Err(format!("truncated multi-key UnifOMR digest at key[{i}]"));
         }
         let len = u32::from_le_bytes([
@@ -1434,11 +1434,14 @@ pub(super) fn decrypt_unif_omr_heights(
             encrypted_digest[off + 3],
         ]) as usize;
         off += 4;
-        if off + len > encrypted_digest.len() {
+        let Some(end) = off.checked_add(len) else {
+            return Err(format!("UnifOMR digest length overflow for key[{i}]"));
+        };
+        if end > encrypted_digest.len() {
             return Err(format!("truncated UnifOMR digest frame for key[{i}]"));
         }
-        let frame = &encrypted_digest[off..off + len];
-        off += len;
+        let frame = &encrypted_digest[off..end];
+        off = end;
         let slots = client_crypto
             .decrypt_digest_slots(frame)
             .map_err(|e| format!("UnifOMR digest decrypt failed for key[{i}]: {e}"))?;
