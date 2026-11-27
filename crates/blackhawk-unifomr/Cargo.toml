@@ -1,0 +1,22 @@
+[package]
+name = "blackhawk-unifomr"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Pure-Rust UnifOMR Param2 (ePrint 2026/910) RLWE clue cryptography and BFV partial-decryption detector."
+repository = "https://github.com/nighthawk-apps/blackhawk"
+homepage = "https://nighthawkapps.com"
+keywords = ["omr", "unifomr", "fhe", "privacy", "darkfi"]
+categories = ["cryptography"]
+
+[dependencies]
+blake3 = "1.8"
+fhe = "0.1.1"
+fhe-traits = "0.1.1"
+rand = "0.9"
+rayon = "1.12"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[lints.rust]
+warnings = "deny"

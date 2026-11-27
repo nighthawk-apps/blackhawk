@@ -1,0 +1,930 @@
+use super::*;
+
+/// Persist scan cursor into the wallet cache so `get_last_scanned_block` matches
+/// the sync engine (S5).
+pub(super) const PAYMENT_MEMOS_TREE: &str = "payment_memos";
+pub(super) const PAYMENT_RECIPIENTS_TREE: &str = "payment_recipients";
+
+pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<Option<[u8; 32]>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Install the XChaCha20-Poly1305 key used for payment memo/recipient blobs.
+pub(crate) fn set_payment_meta_key(key: [u8; 32]) {
+    use zeroize::Zeroize;
+    if let Ok(mut slot) = PAYMENT_META_KEY.write() {
+        if let Some(ref mut prev) = *slot {
+            prev.zeroize();
+        }
+        *slot = Some(key);
+    }
+}
+
+/// Scrub the payment metadata encryption key on wallet close / drop.
+pub(crate) fn clear_payment_meta_key() {
+    use zeroize::Zeroize;
+    if let Ok(mut slot) = PAYMENT_META_KEY.write() {
+        if let Some(ref mut prev) = *slot {
+            prev.zeroize();
+        }
+        *slot = None;
+    }
+}
+
+pub(super) fn payment_meta_key() -> Option<[u8; 32]> {
+    PAYMENT_META_KEY.read().ok().and_then(|g| *g)
+}
+
+pub(super) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    crate::block_cache::wrap_cache_blob(payment_meta_key().as_ref(), plaintext)
+}
+
+pub(super) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
+    crate::block_cache::unwrap_cache_blob(payment_meta_key().as_ref(), data)
+}
+/// Cache flag: Money Merkle tree includes height-0 coins after the dummy ZERO leaf.
+pub(super) const WALLET_MERKLE_META_TREE: &str = "wallet_merkle_meta";
+pub(super) const KEY_MERKLE_FROM_GENESIS: &[u8] = b"merkle_from_genesis";
+
+/// True when this wallet's Money tree was built from genesis (not dummy+post-birthday).
+pub fn merkle_from_genesis(drk: &drk::Drk) -> bool {
+    let Ok(tree) = drk.cache.kvdb.open_tree_default(WALLET_MERKLE_META_TREE) else {
+        return false;
+    };
+    matches!(tree.get(KEY_MERKLE_FROM_GENESIS), Ok(Some(v)) if v.as_slice() == b"1")
+}
+
+pub(super) const KEY_MERKLE_TREE_HEIGHT: &[u8] = b"merkle_tree_height";
+
+/// Highest block height whose note commitments are already in the Money tree.
+///
+/// `None` means this wallet has not recorded a tree position (older wallets,
+/// or a tree that was wiped). A snapshot install and every cursor flush set it.
+pub(crate) fn merkle_tree_height(drk: &drk::Drk) -> Option<u32> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .ok()?;
+    let raw = tree.get(KEY_MERKLE_TREE_HEIGHT).ok()??;
+    let bytes: [u8; 4] = raw.as_slice().try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+pub(crate) fn set_merkle_tree_height(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    tree.insert(KEY_MERKLE_TREE_HEIGHT, &height.to_le_bytes())
+        .map_err(|e| format!("set merkle_tree_height: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+pub(crate) fn clear_merkle_tree_height(drk: &drk::Drk) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    let _ = tree.remove(KEY_MERKLE_TREE_HEIGHT);
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+/// Commitments still missing between an installed snapshot and note discovery.
+///
+/// `scan_start` is the first height note discovery will visit. The snapshot
+/// already contains `tree_height`, so the suffix is `(tree_height, scan_start)`.
+pub(crate) fn commitment_suffix_after_snapshot(
+    tree_height: u32,
+    scan_start: u32,
+) -> Option<(u32, u32)> {
+    if scan_start == 0 {
+        return None;
+    }
+    let start = tree_height.saturating_add(1);
+    let end = scan_start.saturating_sub(1);
+    if start > end {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+/// Leaf position stored for a coin whose real position is not known yet.
+/// The next genesis rebuild rewrites it from the commitment walk.
+pub(crate) fn placeholder_leaf_position() -> Result<darkfi_sdk::bridgetree::Position, String> {
+    empty_money_tree()
+        .mark()
+        .ok_or_else(|| "placeholder merkle mark failed".to_string())
+}
+
+/// Write the real leaf and creation height for a coin row. Rows recorded at
+/// broadcast carry a placeholder until a commitment walk reaches them.
+pub(super) async fn update_coin_leaf(
+    drk: &drk::Drk,
+    coin: &darkfi_money_contract::model::Coin,
+    leaf_position: &darkfi_sdk::bridgetree::Position,
+    height: u32,
+) -> Result<(), String> {
+    use darkfi_serial::serialize;
+    use drk::money::{
+        MONEY_COINS_COL_COIN, MONEY_COINS_COL_CREATION_HEIGHT, MONEY_COINS_COL_LEAF_POSITION,
+        MONEY_COINS_TABLE,
+    };
+    let query = format!(
+        "UPDATE {} SET {} = ?1, {} = ?2 WHERE {} = ?3;",
+        *MONEY_COINS_TABLE,
+        MONEY_COINS_COL_LEAF_POSITION,
+        MONEY_COINS_COL_CREATION_HEIGHT,
+        MONEY_COINS_COL_COIN,
+    );
+    drk.wallet
+        .exec_sql(
+            &query,
+            vec![
+                drk::walletdb::Value::from(serialize(leaf_position)),
+                drk::walletdb::Value::from(i64::from(height)),
+                drk::walletdb::Value::from(coin.to_bytes().to_vec()),
+            ],
+        )
+        .await
+        .map_err(|e| format!("update coin leaf at height {height}: {e}"))
+}
+
+/// Highest height a spend-time rebuild may cover: the scan cursor, capped by the tip.
+///
+/// Every block root is on chain, so the scanned height is enough. Rebuilding
+/// past it would mark unscanned blocks as applied and their coins would never
+/// be recorded.
+pub fn spendable_rebuild_height(drk: &drk::Drk, tip: u32) -> Result<u32, String> {
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    Ok(scanned.min(tip))
+}
+
+/// One unspent-nullifier lookup. Heights outside the scan window never enter the map.
+pub(crate) fn nullifier_map_lookup<'a, T>(
+    map: &'a std::collections::HashMap<Vec<u8>, T>,
+    nullifier: &[u8],
+) -> Option<&'a T> {
+    map.get(nullifier)
+}
+
+pub(super) static PENDING_COIN_TX_ROLLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) struct CoinTxRollbackGuard {
+    active: bool,
+}
+
+impl CoinTxRollbackGuard {
+    pub(super) fn new(active: bool) -> Self {
+        Self { active }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CoinTxRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            PENDING_COIN_TX_ROLLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) async fn ensure_no_dangling_coin_tx(drk: &drk::Drk) {
+    if PENDING_COIN_TX_ROLLBACK.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = drk.wallet.exec_sql("ROLLBACK", vec![]).await;
+    }
+}
+
+pub(super) async fn commit_coin_inserts(
+    drk: &drk::Drk,
+    sql: &str,
+    rows: &mut Vec<Vec<drk::walletdb::Value>>,
+) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    ensure_no_dangling_coin_tx(drk).await;
+    let began = drk.wallet.exec_sql("BEGIN IMMEDIATE", vec![]).await.is_ok();
+    let mut guard = CoinTxRollbackGuard::new(began);
+    for row in rows.drain(..) {
+        if let Err(e) = drk.wallet.exec_sql(sql, row).await {
+            if began {
+                let _ = drk.wallet.exec_sql("ROLLBACK", vec![]).await;
+                guard.disarm();
+            }
+            return Err(format!("batch coin insert: {e}"));
+        }
+    }
+    if began {
+        let res = drk
+            .wallet
+            .exec_sql("COMMIT", vec![])
+            .await
+            .map_err(|e| format!("commit coins: {e}"));
+        if res.is_err() {
+            let _ = drk.wallet.exec_sql("ROLLBACK", vec![]).await;
+        }
+        guard.disarm();
+        res?;
+    }
+    Ok(())
+}
+
+pub(super) fn flush_tree_and_cursor(
+    drk: &drk::Drk,
+    tree: &darkfi_sdk::crypto::MerkleTree,
+    height: u32,
+) -> Result<(), String> {
+    use drk::money::KVDB_MERKLE_TREES_MONEY;
+    drk.cache
+        .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, tree)])
+        .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
+    persist_scanned_height(drk, height)?;
+    // A window that re-walks heights the tree already holds must not lower
+    // the recorded height, or the next cycle appends those leaves again.
+    let applied = merkle_tree_height(drk).map_or(height, |h| h.max(height));
+    set_merkle_tree_height(drk, applied)?;
+    Ok(())
+}
+
+pub(crate) fn set_merkle_from_genesis(drk: &drk::Drk, complete: bool) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    if complete {
+        tree.insert(KEY_MERKLE_FROM_GENESIS, b"1")
+            .map_err(|e| format!("set merkle_from_genesis: {e}"))?;
+    } else {
+        let _ = tree.remove(KEY_MERKLE_FROM_GENESIS);
+    }
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+/// If the Money tree is not known to include height 0, either rebuild through
+/// `tip` (already caught up) or replay `0..=scan_start-1` before the scan window.
+///
+/// A snapshot sets `merkle_from_genesis` without covering a later birthday.
+/// That gap is appended here with decryption skipped. It is not a replay from 0.
+pub(super) async fn ensure_merkle_caught_up(
+    drk: &DrkPtr,
+    client: &crate::lightwallet_client::LightwalletClient,
+    scanned: u32,
+    scan_start: u32,
+    tip: u32,
+) -> Result<(), String> {
+    let (from_genesis, tree_height) = {
+        let guard = drk.read().await;
+        (merkle_from_genesis(&guard), merkle_tree_height(&guard))
+    };
+    if from_genesis {
+        if let Some(tree_height) = tree_height {
+            if let Some((start, end)) = commitment_suffix_after_snapshot(tree_height, scan_start) {
+                tracing::debug!(
+                    target: "wallet-sync",
+                    "Appending snapshot suffix {start}..={end} before note discovery at {scan_start}"
+                );
+                let updates = crate::sync_pipeline::fetch_padded_note_commitments(
+                    client,
+                    start,
+                    end,
+                    tip.max(end),
+                )
+                .await?;
+                let guard = drk.write().await;
+                append_commitment_suffix(&guard, &updates, start, end).await?;
+                let (now, _) = guard.get_last_scanned_block().map_err(|e| e.to_string())?;
+                if now < end {
+                    persist_scanned_height(&guard, end)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if scanned >= tip || scan_start > tip {
+        if tip == 0 {
+            return Ok(());
+        }
+        tracing::debug!(
+            target: "wallet-sync",
+            "Money Merkle tree is missing genesis leaves at tip {tip}; rebuilding 0..={tip}"
+        );
+        return rebuild_money_tree_from_ptr(drk, client, tip).await;
+    }
+    let Some((_, end)) = crate::birthday::pre_birthday_commitment_range(scan_start) else {
+        return Ok(());
+    };
+    tracing::debug!(
+        target: "wallet-sync",
+        "Backfilling Money Merkle tree 0..={end} before scan_start {scan_start}"
+    );
+    rebuild_money_tree_from_ptr(drk, client, end).await
+}
+
+/// Append note commitments for `(tree_height, through]` onto an installed snapshot.
+///
+/// `through` is inclusive and is normally `birthday - 1`. The snapshot already
+/// holds `tree_height`, so that height is not appended again. The scan cursor
+/// advances to `through` when it is still behind.
+pub(crate) async fn append_commitments_through(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    tree_height: u32,
+    through: u32,
+) -> Result<(), String> {
+    let Some((start, end)) =
+        commitment_suffix_after_snapshot(tree_height, through.saturating_add(1))
+    else {
+        return Ok(());
+    };
+    let updates =
+        crate::sync_pipeline::fetch_padded_note_commitments(client, start, end, end.max(start))
+            .await?;
+    append_commitment_suffix(drk, &updates, start, end).await?;
+    let (now, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    if now < end {
+        persist_scanned_height(drk, end)?;
+    }
+    Ok(())
+}
+
+/// Append `[start, end]` onto the tree already installed by a snapshot.
+/// Decryption is intentionally skipped; note discovery begins at `scan_start`.
+pub(super) async fn append_commitment_suffix(
+    drk: &drk::Drk,
+    updates: &[(u32, Vec<Vec<u8>>)],
+    start: u32,
+    end: u32,
+) -> Result<(), String> {
+    use std::collections::{BTreeMap, HashMap};
+
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+    use darkfi_serial::serialize;
+    use drk::money::{
+        KVDB_MERKLE_TREES_MONEY, MONEY_COINS_COL_COIN, MONEY_COINS_COL_CREATION_HEIGHT,
+        MONEY_COINS_COL_LEAF_POSITION, MONEY_COINS_TABLE,
+    };
+
+    let mut own: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    if let Ok(coins) = drk.get_coins(true).await {
+        for (oc, _, _, _, _) in &coins {
+            own.insert(
+                oc.coin.inner().to_repr().to_vec(),
+                oc.coin.to_bytes().to_vec(),
+            );
+        }
+    }
+
+    let mut by_h: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+    for (height, coins) in updates {
+        if crate::sync_pipeline::in_scan_window(*height, start, end) {
+            by_h.entry(*height).or_default().extend(coins.clone());
+        }
+    }
+    let mut tree = drk
+        .get_money_tree()
+        .await
+        .map_err(|e| format!("Failed to load Money Merkle tree: {e}"))?;
+    let floor = merkle_tree_height(drk);
+    for height in start..=end {
+        if let Some(floor) = floor {
+            if height <= floor {
+                continue;
+            }
+        }
+        for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
+                continue;
+            };
+            tree.append(node);
+            if let Some(sql_key) = own.get(coin_bytes.as_slice()) {
+                if let Some(pos) = tree.mark() {
+                    let query = format!(
+                        "UPDATE {} SET {} = ?1, {} = ?2 WHERE {} = ?3;",
+                        *MONEY_COINS_TABLE,
+                        MONEY_COINS_COL_LEAF_POSITION,
+                        MONEY_COINS_COL_CREATION_HEIGHT,
+                        MONEY_COINS_COL_COIN,
+                    );
+                    let _ = drk
+                        .wallet
+                        .exec_sql(
+                            &query,
+                            vec![
+                                drk::walletdb::Value::from(serialize(&pos)),
+                                drk::walletdb::Value::from(i64::from(height)),
+                                drk::walletdb::Value::from(sql_key.clone()),
+                            ],
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+    drk.cache
+        .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
+        .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
+    set_merkle_tree_height(drk, end)?;
+    Ok(())
+}
+
+pub(super) fn persist_received_memo_from_tx_hash(drk: &drk::Drk, tx_hash: &[u8], memo_bytes: &[u8]) {
+    if memo_bytes.is_empty() || tx_hash.len() != 32 {
+        return;
+    }
+    let b58 = bs58::encode(tx_hash).into_string();
+    let hex: String = tx_hash.iter().map(|b| format!("{b:02x}")).collect();
+    if let Ok(tree) = drk.cache.kvdb.open_tree_default(PAYMENT_MEMOS_TREE) {
+        if let Ok(stored) = wrap_payment_meta(memo_bytes) {
+            let _ = tree.insert(b58.as_bytes(), stored.as_slice());
+            let _ = tree.insert(hex.as_bytes(), stored.as_slice());
+        }
+    }
+}
+
+pub(crate) fn load_received_memo(drk: &drk::Drk, tx_hash: &str) -> Option<String> {
+    let tree = drk.cache.kvdb.open_tree_default(PAYMENT_MEMOS_TREE).ok()?;
+    let v = tree.get(tx_hash.as_bytes()).ok()??;
+    let plain = unwrap_payment_meta(&v).ok()?;
+    String::from_utf8(plain)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn persist_sent_payment_meta(
+    drk: &drk::Drk,
+    tx_hash: &str,
+    memo: Option<&str>,
+    recipient: Option<&str>,
+) {
+    if tx_hash.is_empty() {
+        return;
+    }
+    if let Some(memo) = memo.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(tree) = drk.cache.kvdb.open_tree_default(PAYMENT_MEMOS_TREE) {
+            if let Ok(stored) = wrap_payment_meta(memo.as_bytes()) {
+                let _ = tree.insert(tx_hash.as_bytes(), stored.as_slice());
+            }
+        }
+    }
+    if let Some(recipient) = recipient.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(tree) = drk.cache.kvdb.open_tree_default(PAYMENT_RECIPIENTS_TREE) {
+            if let Ok(stored) = wrap_payment_meta(recipient.as_bytes()) {
+                let _ = tree.insert(tx_hash.as_bytes(), stored.as_slice());
+            }
+        }
+    }
+}
+
+pub(crate) fn load_sent_recipient(drk: &drk::Drk, tx_hash: &str) -> Option<String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(PAYMENT_RECIPIENTS_TREE)
+        .ok()?;
+    let v = tree.get(tx_hash.as_bytes()).ok()??;
+    let plain = unwrap_payment_meta(&v).ok()?;
+    String::from_utf8(plain)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn empty_money_tree() -> darkfi_sdk::crypto::MerkleTree {
+    use darkfi_sdk::crypto::{MerkleNode, MerkleTree};
+    use darkfi_sdk::pasta::group::ff::Field;
+    use darkfi_sdk::pasta::pallas;
+    let mut tree = MerkleTree::new(u32::MAX as usize);
+    tree.append(MerkleNode::from(pallas::Base::ZERO));
+    let _ = tree.mark();
+    tree
+}
+
+pub(crate) fn merkle_node_from_coin_bytes(
+    coin_bytes: &[u8],
+) -> Option<darkfi_sdk::crypto::MerkleNode> {
+    if coin_bytes.len() != 32 {
+        return None;
+    }
+    let mut repr = [0u8; 32];
+    repr.copy_from_slice(coin_bytes);
+    darkfi_sdk::crypto::MerkleNode::from_bytes(repr)
+}
+
+/// Append LWD `GetNoteCommitments` leaves for `[start_height, end_height]`.
+///
+/// Height 0 is genesis (real coins). Callers must start from an
+/// `empty_money_tree()` so the ZERO sentinel is already present.
+/// Spend-safe rebuilds go through [`rebuild_money_tree_to_height`] so SQL
+/// leaf positions stay aligned; this helper remains for prefix-only backfill.
+#[allow(dead_code)]
+pub(crate) async fn append_note_commitments(
+    tree: &mut darkfi_sdk::crypto::MerkleTree,
+    client: &crate::lightwallet_client::LightwalletClient,
+    start_height: u32,
+    end_height: u32,
+    owned: &std::collections::HashSet<Vec<u8>>,
+) -> Result<u64, String> {
+    use std::collections::BTreeMap;
+
+    if start_height > end_height {
+        return Ok(0);
+    }
+
+    const CHUNK: u32 = 4096;
+    let mut appended = 0u64;
+    let mut start = start_height;
+    while start <= end_height {
+        let chunk_end = end_height.min(start.saturating_add(CHUNK.saturating_sub(1)));
+        let updates = crate::sync_pipeline::fetch_padded_note_commitments(
+            client, start, chunk_end, end_height,
+        )
+        .await?;
+        let mut by_h: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+        for (height, coins) in updates {
+            if crate::sync_pipeline::in_scan_window(height, start, chunk_end) {
+                by_h.entry(height).or_default().extend(coins);
+            }
+        }
+        for height in start..=chunk_end {
+            for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
+                    continue;
+                };
+                tree.append(node);
+                appended += 1;
+                if owned.contains(coin_bytes) {
+                    let _ = tree.mark();
+                }
+            }
+        }
+        start = chunk_end.saturating_add(1);
+        if start == 0 {
+            break;
+        }
+    }
+    Ok(appended)
+}
+
+/// Rewind coins, Money Merkle tree, scan cursor, and tx history after a reorg.
+///
+/// Prefers `drk.reset_to_height` (inverse diffs). LWD-only wallets rebuild the
+/// tree from `GetNoteCommitments` so spend proofs stay valid.
+pub(crate) async fn rewind_wallet_after_reorg(
+    drk: &drk::Drk,
+    client: Option<&crate::lightwallet_client::LightwalletClient>,
+    rollback_height: u32,
+) -> Result<u32, String> {
+    let coins_table = drk::money::MONEY_COINS_TABLE.as_str();
+    drk.wallet
+        .exec_sql(
+            &format!("DELETE FROM {coins_table} WHERE creation_height > ?1"),
+            vec![drk::walletdb::Value::from(i64::from(rollback_height))],
+        )
+        .await
+        .map_err(|e| format!("Failed to delete post-reorg coins: {e}"))?;
+    drk.wallet
+        .exec_sql(
+            &format!(
+                "UPDATE {coins_table} SET is_spent = 0, spent_height = NULL WHERE spent_height > ?1"
+            ),
+            vec![drk::walletdb::Value::from(i64::from(rollback_height))],
+        )
+        .await
+        .map_err(|e| format!("Failed to un-spend post-reorg coins: {e}"))?;
+
+    let mut reset_out = Vec::new();
+    let reset_ok = drk
+        .reset_to_height(rollback_height, &mut reset_out)
+        .await
+        .is_ok();
+    let mut scan_height = rollback_height;
+    if !reset_ok {
+        tracing::warn!(
+            target: "wallet-sync",
+            "reset_to_height failed (no inverse diffs); next sync will rebuild the Money tree to {rollback_height}"
+        );
+        let _ = set_merkle_from_genesis(drk, false);
+        let _ = clear_merkle_tree_height(drk);
+        let _ = client;
+        scan_height = rollback_height;
+    }
+
+    // get_last_scanned_block reads the highest key, so drop the stale tail first.
+    remove_scanned_blocks_above(&drk.cache.scanned_blocks, scan_height)?;
+    persist_scanned_height(drk, scan_height)?;
+    let txs_affected =
+        crate::transactions::invalidate_transactions_above(drk, rollback_height).await?;
+    crate::dao_compact::rewind_compact_records(drk, rollback_height).await?;
+    Ok(txs_affected)
+}
+
+pub async fn rebuild_money_tree_to_height(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    rollback_height: u32,
+) -> Result<(), String> {
+    let updates = fetch_commitment_chunks(client, rollback_height).await?;
+    install_prefetched_commitments(drk, updates, rollback_height).await
+}
+
+pub(super) async fn install_prefetched_commitments(
+    drk: &drk::Drk,
+    updates: Vec<(u32, Vec<Vec<u8>>)>,
+    rollback_height: u32,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+
+    use darkfi_serial::serialize;
+    use drk::money::{MONEY_COINS_COL_COIN, MONEY_COINS_COL_LEAF_POSITION, MONEY_COINS_TABLE};
+
+    let coins = drk.get_coins(true).await.map_err(|e| e.to_string())?;
+    let mut own: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (oc, _, _, _, _) in &coins {
+        own.insert(
+            oc.coin.inner().to_repr().to_vec(),
+            oc.coin.to_bytes().to_vec(),
+        );
+    }
+
+    let mut by_h: std::collections::BTreeMap<u32, Vec<Vec<u8>>> = std::collections::BTreeMap::new();
+    for (height, coins) in updates {
+        if height <= rollback_height {
+            by_h.entry(height).or_default().extend(coins);
+        }
+    }
+    let mut tree = empty_money_tree();
+    for height in 0..=rollback_height {
+        for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
+                continue;
+            };
+            tree.append(node);
+            if let Some(sql_key) = own.get(coin_bytes) {
+                let pos = tree
+                    .mark()
+                    .ok_or_else(|| "merkle mark failed".to_string())?;
+                let query = format!(
+                    "UPDATE {} SET {} = ?1 WHERE {} = ?2;",
+                    *MONEY_COINS_TABLE, MONEY_COINS_COL_LEAF_POSITION, MONEY_COINS_COL_COIN,
+                );
+                drk.wallet
+                    .exec_sql(
+                        &query,
+                        vec![
+                            drk::walletdb::Value::from(serialize(&pos)),
+                            drk::walletdb::Value::from(sql_key.clone()),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| format!("update leaf_position: {e}"))?;
+            }
+        }
+    }
+
+    drk.cache
+        .insert_merkle_trees(&[(drk::money::KVDB_MERKLE_TREES_MONEY, &tree)])
+        .map_err(|e| format!("Failed to persist rebuilt Money Merkle tree: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    set_merkle_from_genesis(drk, true)?;
+    set_merkle_tree_height(drk, rollback_height)?;
+    Ok(())
+}
+
+pub(super) async fn fetch_commitment_chunks(
+    client: &crate::lightwallet_client::LightwalletClient,
+    rollback_height: u32,
+) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+    const CHUNK: u32 = 4096;
+    // A bucket cut at `rollback_height` far below the chain tip is refused by
+    // lightwalletd, so pad against the real tip.
+    let tip = client.get_chain_tip().await?.height.max(rollback_height);
+    let mut start = 0u32;
+    let mut all = Vec::new();
+    while start <= rollback_height {
+        let chunk_end = rollback_height.min(start.saturating_add(CHUNK.saturating_sub(1)));
+        let updates =
+            crate::sync_pipeline::fetch_padded_note_commitments(client, start, chunk_end, tip)
+                .await?;
+        all.extend(updates);
+        let next = chunk_end.saturating_add(1);
+        if next <= start {
+            break;
+        }
+        start = next;
+    }
+    Ok(all)
+}
+
+/// Same replay as [`rebuild_money_tree_to_height`], but the FFI write lock is
+/// taken only while the tree and leaf positions are installed.
+pub(super) async fn rebuild_money_tree_from_ptr(
+    drk: &DrkPtr,
+    client: &crate::lightwallet_client::LightwalletClient,
+    rollback_height: u32,
+) -> Result<(), String> {
+    let updates = fetch_commitment_chunks(client, rollback_height).await?;
+    let guard = drk.write().await;
+    install_prefetched_commitments(&guard, updates, rollback_height).await
+}
+
+/// Birthday/OMR sync only appends the scan window. Spend proofs then use a
+/// Merkle root that is not on chain (`tx.calculate_fee` → -32111). Walk every
+/// commitment from genesis and rewrite this wallet's leaf positions.
+pub(crate) async fn ensure_spendable_money_tree(
+    drk: &drk::Drk,
+    lightwallet_server_url: Option<&str>,
+    lightwallet_tls_pin: Option<[u8; 32]>,
+) -> Result<(), String> {
+    // A tree not built from genesis has a root darkfid has never seen.
+    // Tests set E2E_REBUILD_MERKLE=1 to rebuild before each spend.
+    if std::env::var("E2E_REBUILD_MERKLE").ok().as_deref() == Some("1") {
+        let _ = set_merkle_from_genesis(drk, false);
+    }
+    // Incremental sync / broadcast change notes can leave leaf positions or the
+    // tree height behind the scan cursor. Skipping the rebuild then publishes a
+    // Money root that is not on chain (`Custom(5)`).
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    let tree_lagging = merkle_tree_height(drk).is_none_or(|h| h < scanned);
+    if merkle_from_genesis(drk) && !tree_lagging {
+        return Ok(());
+    }
+    rebuild_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin).await
+}
+
+pub(crate) async fn rebuild_spendable_money_tree(
+    drk: &drk::Drk,
+    lightwallet_server_url: Option<&str>,
+    lightwallet_tls_pin: Option<[u8; 32]>,
+) -> Result<(), String> {
+    let lw_url = lightwallet_server_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Merkle rebuild requires a lightwallet URL".to_string())?;
+    let lw_url = crate::lightwallet_client::normalize_lightwallet_url(lw_url);
+    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
+        &lw_url,
+        lightwallet_tls_pin,
+    );
+    let info = client.get_light_info().await?;
+    if info.chain_tip_height == 0 {
+        return Err("LWD tip is 0".into());
+    }
+    let height = spendable_rebuild_height(drk, info.chain_tip_height)?;
+    if height == 0 {
+        return Err("Wallet has not synced yet; wait for sync before spending".into());
+    }
+    tracing::info!(
+        target: "wallet-tx",
+        "Rebuilding Money Merkle tree 0..={height} for spend proofs"
+    );
+    rebuild_money_tree_to_height(drk, &client, height).await?;
+    tracing::info!(target: "wallet-tx", "Money Merkle tree rebuild complete");
+    Ok(())
+}
+
+/// Remove every scanned-block record above `height` (keys are BE `u32`).
+pub fn remove_scanned_blocks_above(
+    tree: &kvdb_overlay::Tree,
+    height: u32,
+) -> Result<usize, String> {
+    let Some(first) = height.checked_add(1) else {
+        return Ok(0);
+    };
+    let keys = tree
+        .range(first.to_be_bytes()..)
+        .map(|r| r.map(|(k, _)| k))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to scan scanned blocks: {e}"))?;
+    for key in &keys {
+        tree.remove(key)
+            .map_err(|e| format!("Failed to remove scanned block: {e}"))?;
+    }
+    Ok(keys.len())
+}
+
+pub(crate) fn persist_scanned_height(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    use darkfi_serial::serialize;
+
+    let value = serialize(&(String::from("-"), String::from("-")));
+    drk.cache
+        .scanned_blocks
+        .insert(&height.to_be_bytes(), &value)
+        .map_err(|e| format!("Failed to persist scanned height: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+/// Decrypt this wallet's own Money outputs (transfer, fee, token mint) and store them.
+///
+/// The outgoing UnifOMR clue covers output 0 (the payment), not change or the
+/// fee note. Strict sync will not trial-decrypt those, so they have to be
+/// recorded at broadcast. Leaf positions are placeholders until the commitment
+/// walk rewrites them.
+pub async fn remember_own_outputs_from_tx(
+    drk: &drk::Drk,
+    tx: &darkfi::tx::Transaction,
+) -> Result<(), String> {
+    use darkfi_money_contract::client::MoneyNote;
+
+    let secrets = all_money_note_secrets(drk).await?;
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let (height, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+
+    for output in crate::lightwallet_client::visible_money_outputs(tx).await? {
+        let mut matched = None;
+        for secret in &secrets {
+            if let Ok(note) = output.note.decrypt::<MoneyNote>(secret) {
+                matched = Some((note, *secret));
+                break;
+            }
+        }
+        if let Some((note, secret)) = matched {
+            if let Err(e) = remember_own_output(drk, height, &output.coin, &note, &secret).await {
+                tracing::warn!(target: "wallet-tx", "remember own output: {e}");
+            }
+        }
+    }
+    // Do NOT clear merkle_from_genesis — that forced a full 0..=tip download
+    // after every send. Placeholder leaves are rewritten by incremental sync.
+    Ok(())
+}
+
+/// Record a note we already decrypted. Leaf position is a placeholder;
+/// the commitment walk rewrites it from the chain.
+pub async fn remember_own_output(
+    drk: &drk::Drk,
+    height: u32,
+    coin: &darkfi_money_contract::model::Coin,
+    note: &darkfi_money_contract::client::MoneyNote,
+    secret: &darkfi_sdk::crypto::SecretKey,
+) -> Result<(), String> {
+    use darkfi_serial::serialize;
+    use drk::money::{
+        MONEY_COINS_COL_COIN, MONEY_COINS_COL_COIN_BLIND, MONEY_COINS_COL_CREATION_HEIGHT,
+        MONEY_COINS_COL_IS_SPENT, MONEY_COINS_COL_LEAF_POSITION, MONEY_COINS_COL_MEMO,
+        MONEY_COINS_COL_SECRET, MONEY_COINS_COL_SPEND_HOOK, MONEY_COINS_COL_SPENT_HEIGHT,
+        MONEY_COINS_COL_TOKEN_BLIND, MONEY_COINS_COL_TOKEN_ID, MONEY_COINS_COL_USER_DATA,
+        MONEY_COINS_COL_VALUE, MONEY_COINS_COL_VALUE_BLIND, MONEY_COINS_TABLE,
+    };
+
+    let leaf_position = {
+        let mut placeholder = empty_money_tree();
+        placeholder
+            .mark()
+            .ok_or_else(|| "placeholder merkle mark failed".to_string())?
+    };
+    let query = format!(
+        "INSERT OR IGNORE INTO {} ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+        *MONEY_COINS_TABLE,
+        MONEY_COINS_COL_COIN,
+        MONEY_COINS_COL_VALUE,
+        MONEY_COINS_COL_TOKEN_ID,
+        MONEY_COINS_COL_SPEND_HOOK,
+        MONEY_COINS_COL_USER_DATA,
+        MONEY_COINS_COL_COIN_BLIND,
+        MONEY_COINS_COL_VALUE_BLIND,
+        MONEY_COINS_COL_TOKEN_BLIND,
+        MONEY_COINS_COL_SECRET,
+        MONEY_COINS_COL_LEAF_POSITION,
+        MONEY_COINS_COL_MEMO,
+        MONEY_COINS_COL_CREATION_HEIGHT,
+        MONEY_COINS_COL_IS_SPENT,
+        MONEY_COINS_COL_SPENT_HEIGHT,
+    );
+    let spent_height: Option<i64> = None;
+    let params = vec![
+        drk::walletdb::Value::from(coin.to_bytes().to_vec()),
+        drk::walletdb::Value::from(serialize(&note.value)),
+        drk::walletdb::Value::from(serialize(&note.token_id)),
+        drk::walletdb::Value::from(serialize(&note.spend_hook)),
+        drk::walletdb::Value::from(serialize(&note.user_data)),
+        drk::walletdb::Value::from(serialize(&note.coin_blind)),
+        drk::walletdb::Value::from(serialize(&note.value_blind)),
+        drk::walletdb::Value::from(serialize(&note.token_blind)),
+        drk::walletdb::Value::from(serialize(secret)),
+        drk::walletdb::Value::from(serialize(&leaf_position)),
+        drk::walletdb::Value::from(serialize(&note.memo)),
+        drk::walletdb::Value::from(i64::from(height)),
+        drk::walletdb::Value::from(0i64),
+        drk::walletdb::Value::from(spent_height),
+    ];
+    drk.wallet
+        .exec_sql(&query, params)
+        .await
+        .map_err(|e| format!("remember_own_output: {e}"))?;
+    Ok(())
+}

@@ -1,0 +1,10 @@
+/target
+crates/**/target
+Cargo.lock
+**/*.xcframework
+**/*.so
+**/*.a
+**/*.dylib
+.DS_Store
+.cargo-home
+*.swp

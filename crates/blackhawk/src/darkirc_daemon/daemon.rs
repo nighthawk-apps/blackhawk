@@ -1,0 +1,1131 @@
+use super::*;
+
+pub(super) fn mesh_event_id16(event: &darkfi::event_graph::Event) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&event.id().as_bytes()[..16]);
+    id
+}
+
+pub(super) async fn mesh_gossip_event(event: &darkfi::event_graph::Event, blob: &[u8]) {
+    let ev_bytes = serialize_async(event).await;
+    let Ok(payload) = crate::mesh::encode_mesh_event(&ev_bytes, blob) else {
+        return;
+    };
+    let _ = crate::mesh::mesh_publish_event(mesh_event_id16(event), payload);
+}
+
+pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
+    while let Some((_id, payload)) = crate::mesh::mesh_pop_inbound_event() {
+        let Ok((ev_bytes, blob)) = crate::mesh::decode_mesh_event(&payload) else {
+            continue;
+        };
+        let Ok(event) = deserialize_async::<darkfi::event_graph::Event>(&ev_bytes).await else {
+            continue;
+        };
+        if blob.len() > darkfi::event_graph::EventGraph::MAX_MESH_EVENT_BLOB {
+            continue;
+        }
+        if !event.validate_new() {
+            continue;
+        }
+        let id16 = mesh_event_id16(&event);
+        let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
+        let _ = eg
+            .header_dag_insert(vec![event.header.clone()], &dag_name)
+            .await;
+        match eg.ingest_mesh_event(event, blob, &dag_name).await {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    mark_mesh_sourced(id16);
+                }
+            }
+            Err(e) => tracing::debug!("mesh ingest skipped: {e}"),
+        }
+    }
+}
+
+pub(super) fn mark_mesh_sourced(id: [u8; 16]) {
+    if let Ok(mut g) = MESH_SOURCED.lock() {
+        g.insert(id);
+        if g.len() > 4096 {
+            g.clear();
+        }
+    }
+}
+
+pub(super) fn is_mesh_sourced(id: [u8; 16]) -> bool {
+    MESH_SOURCED
+        .lock()
+        .ok()
+        .map(|g| g.contains(&id))
+        .unwrap_or(false)
+}
+
+/// Forwards `tracing` events into Android logcat.
+///
+/// darkfi's `net`/`event_graph` modules log through the `tracing` facade, while
+/// `android_logger` only backs the `log` facade. Without this bridge none of
+/// the P2P/DAG-sync diagnostics reach logcat, which makes connection failures
+/// effectively invisible on-device.
+pub(super) struct LogcatWriter;
+
+impl std::io::Write for LogcatWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(buf);
+        let trimmed = line.trim_end();
+        if !trimmed.is_empty() {
+            write_logcat(trimmed);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `log` macros are compiled out of release builds (darkfi's drk enables
+/// `log/release_max_level_off`). Debug builds write to liblog directly.
+/// Release builds write nothing: logcat is readable by the OS, bugreports,
+/// and `adb`, and upstream P2P lines include peer addresses.
+#[cfg(target_os = "android")]
+pub(super) fn write_logcat(line: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(text) = std::ffi::CString::new(line.replace('\0', " ")) else {
+        return;
+    };
+    // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call.
+    unsafe {
+        android_log_sys::__android_log_write(
+            android_log_sys::LogPriority::INFO as std::os::raw::c_int,
+            c"darkfi-net".as_ptr(),
+            text.as_ptr(),
+        );
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn write_logcat(line: &str) {
+    // stderr is captured into the iOS unified log and sysdiagnose. Release
+    // builds stay silent so peer and wallet diagnostics are not collected.
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    eprintln!("[darkfi-net] {line}");
+}
+
+#[cfg(all(not(target_os = "android"), not(target_os = "ios")))]
+pub(super) fn write_logcat(line: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    eprintln!("[darkfi-net] {line}");
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogcatWriter {
+    type Writer = LogcatWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        LogcatWriter
+    }
+}
+
+pub(super) static LOGGING_INIT: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn init_logging() {
+    LOGGING_INIT.call_once(|| {
+        // `log` backend (rustls/kvdb use it).
+        // Release: off. Debug: INFO for development diagnostics.
+        // Shipping clients must not write peer or wallet lines to the OS log.
+        let (max_level, filter_spec) = if cfg!(debug_assertions) {
+            (log::LevelFilter::Debug, "info,rustls=off,kvdb=off,kvdb_overlay=off,mio=off,polling=off,async_io=off,want=off")
+        } else {
+            (log::LevelFilter::Off, "off")
+        };
+        #[cfg(target_os = "android")]
+        {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(max_level)
+                    .with_tag("blackhawk")
+                    .with_filter(
+                        android_logger::FilterBuilder::new()
+                            .parse(filter_spec)
+                            .build(),
+                    ),
+            );
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = (max_level, filter_spec);
+
+        // `tracing` backend (darkfi net/event_graph).
+        // Debug: INFO for P2P/DAG diagnostics. Release: off, including Nym.
+        let level = if cfg!(debug_assertions) { "info" } else { "off" };
+        let filter = tracing_subscriber::EnvFilter::new(level);
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(LogcatWriter)
+            .with_ansi(false)
+            .with_target(true)
+            .without_time()
+            .try_init();
+    });
+}
+
+/// Returns the current daemon status as a string.
+pub fn darkirc_status() -> String {
+    match DAEMON_STATUS.load(Ordering::Relaxed) {
+        STATUS_NOT_RUNNING => "not_running",
+        STATUS_STARTING => "starting",
+        STATUS_RUNNING => "running",
+        STATUS_STOPPING => "stopping",
+        STATUS_FAILED => "failed",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+/// Fine-grained connection / DAG-sync phase for UI progress text.
+///
+/// Values: `stopped` | `starting` | `waiting_for_peers` | `static_sync` |
+/// `syncing_dag` | `loading_history` | `connected` | `stopping` | `failed`.
+pub fn darkirc_connection_phase() -> String {
+    match DAEMON_STATUS.load(Ordering::Relaxed) {
+        STATUS_FAILED => return "failed".to_string(),
+        STATUS_STOPPING => return "stopping".to_string(),
+        STATUS_NOT_RUNNING if CONNECTION_PHASE.load(Ordering::Relaxed) != PHASE_FAILED => {
+            return "stopped".to_string();
+        }
+        _ => {}
+    }
+    match CONNECTION_PHASE.load(Ordering::Relaxed) {
+        PHASE_STARTING => "starting",
+        PHASE_WAITING_FOR_PEERS => "waiting_for_peers",
+        PHASE_STATIC_SYNC => "static_sync",
+        PHASE_SYNCING_DAG => "syncing_dag",
+        PHASE_LOADING_HISTORY => "loading_history",
+        PHASE_CONNECTED => "connected",
+        PHASE_STOPPING => "stopping",
+        PHASE_FAILED => "failed",
+        _ => "stopped",
+    }
+    .to_string()
+}
+
+/// Start the darkirc daemon on a background thread.
+///
+/// `transport` follows the app's network choice:
+/// - `Nym`: clearnet `tcp+tls` seeds and discovered peers are dialled through
+///   the in-process Nym SOCKS5 proxy on `127.0.0.1:socks_port` (`socks5+tls`
+///   mixing). Onion-only peers are unreachable over Nym and are skipped.
+/// - `Tor`: the onion seeds through the in-process Arti SOCKS5 proxy, with
+///   `tor` peers mixed through it, so every connection stays inside Tor.
+/// - `Direct`: clearnet `tcp+tls` seeds; `socks_port` is ignored.
+///
+/// For `Nym`/`Tor` the proxy must already carry traffic (the app layer waits
+/// on it) before this is called.
+pub fn start_darkirc(
+    datastore_path: String,
+    transport: crate::DarkircTransport,
+    socks_port: u16,
+    callback: Option<Box<dyn DarkircEventCallback>>,
+) -> Result<(), DarkfiWalletNativeError> {
+    crate::panic_fence::catch_wallet("start_darkirc", || {
+        start_darkirc_inner(datastore_path, transport, socks_port, callback)
+    })
+}
+
+pub(super) fn start_darkirc_inner(
+    datastore_path: String,
+    transport: crate::DarkircTransport,
+    socks_port: u16,
+    callback: Option<Box<dyn DarkircEventCallback>>,
+) -> Result<(), DarkfiWalletNativeError> {
+    if transport == crate::DarkircTransport::Direct
+        && crate::transport_manager::direct_disabled()
+    {
+        return Err(DarkfiWalletNativeError::ConnectionFailed(
+            "Direct connections are disabled in Advanced settings".into(),
+        ));
+    }
+    let mut current = DAEMON_STATUS.load(Ordering::SeqCst);
+    loop {
+        let pending = stop_pending_ms();
+        if !may_replace_daemon(current, pending) {
+            if current == STATUS_STOPPING {
+                // The first stop signal can be lost if it is sent before the
+                // daemon installs its channel. Send it again, then let the
+                // caller retry once the stop has been pending long enough.
+                signal_stop_channel();
+            }
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                "darkirc cannot start, current status: {}",
+                darkirc_status()
+            )));
+        }
+        if current == STATUS_STOPPING {
+            signal_stop_channel();
+            tracing::warn!(
+                "darkirc stop still pending after {}ms; replacing the daemon",
+                pending.unwrap_or(STUCK_STOP_MS)
+            );
+        }
+        match DAEMON_STATUS.compare_exchange_weak(
+            current,
+            STATUS_STARTING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(x) => current = x,
+        }
+    }
+    let generation = DAEMON_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    STOP_REQUESTED_MS.store(0, Ordering::SeqCst);
+    init_logging();
+
+    let db_path = PathBuf::from(&datastore_path);
+    set_datastore_path(db_path.clone());
+    load_dm_contacts_from_datastore(&db_path);
+    let cb: Option<Arc<dyn DarkircEventCallback>> = callback.map(Arc::from);
+    DAG_SYNCED.store(0, Ordering::Relaxed);
+    set_phase(PHASE_STARTING);
+
+    // Fresh stop channel for this daemon lifecycle so a leftover token
+    // from the previous run cannot wake the new wait loops.
+    let (stop_tx, stop_rx) = smol::channel::bounded(1);
+    crate::block_on(async {
+        *STOP_CHANNEL.write().await = Some((stop_tx, stop_rx.clone()));
+    });
+
+    // Register callback before spawning so early sends (once RUNNING) can echo.
+    crate::block_on(async {
+        *CALLBACK.write().await = cb.clone();
+    });
+
+    std::thread::Builder::new()
+        .name("darkirc".to_string())
+        .spawn({
+            let daemon_stop_rx = stop_rx;
+            move || {
+                // Wrap the entire daemon body in catch_unwind so DAEMON_STATUS
+                // is always reset, even on panics. Without this, a panic leaves
+                // the status stuck at STARTING/RUNNING and all subsequent
+                // start_darkirc calls are permanently rejected. A thread that
+                // no longer owns `generation` must not write that status: the
+                // start that replaced a hung stop already published its own.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let ex = Arc::new(Executor::new());
+                    let ex_clone = ex.clone();
+
+                    // M4: Use a stop signal so worker threads exit cleanly when the
+                    // main daemon finishes, instead of blocking on pending::<()>()
+                    // which can deadlock if executor tasks are stuck on I/O.
+                    let (worker_stop_tx, worker_stop_rx) = smol::channel::bounded::<()>(1);
+
+                    let result = easy_parallel::Parallel::new()
+                        .each(0..4, |_| {
+                            let stop = worker_stop_rx.clone();
+                            smol::block_on(ex_clone.run(async move {
+                                let _ = stop.recv().await;
+                            }))
+                        })
+                        .finish(|| {
+                            smol::block_on(async {
+                                let result = run_darkirc_daemon(
+                                    db_path,
+                                    transport,
+                                    socks_port,
+                                    ex.clone(),
+                                    cb,
+                                    daemon_stop_rx,
+                                    generation,
+                                )
+                                .await;
+                                // Signal workers to stop
+                                drop(worker_stop_tx);
+                                result
+                            })
+                        })
+                        .1;
+
+                    match result {
+                        Ok(()) => publish_daemon_exit(generation, false),
+                        Err(e) => {
+                            tracing::error!("darkirc daemon failed: {e}");
+                            publish_daemon_exit(generation, true);
+                        }
+                    }
+                }));
+
+                if outcome.is_err() {
+                    tracing::error!("darkirc daemon thread panicked — forcing status to FAILED");
+                    publish_daemon_exit(generation, true);
+                    smol::block_on(clear_session_if_owner(generation));
+                }
+
+                if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+                    return;
+                }
+                DAG_SYNCED.store(0, Ordering::Relaxed);
+                if DAEMON_STATUS.load(Ordering::Relaxed) != STATUS_FAILED {
+                    set_phase(PHASE_STOPPED);
+                }
+                smol::block_on(async {
+                    *CALLBACK.write().await = None;
+                    *STOP_CHANNEL.write().await = None;
+                });
+            }
+        })
+        .map_err(|e| {
+            DAEMON_STATUS.store(STATUS_FAILED, Ordering::Relaxed);
+            set_phase(PHASE_FAILED);
+            DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                "failed to spawn darkirc thread: {e}"
+            ))
+        })?;
+
+    Ok(())
+}
+
+/// Stop the darkirc daemon gracefully.
+pub fn stop_darkirc() -> Result<(), DarkfiWalletNativeError> {
+    let mut current = DAEMON_STATUS.load(Ordering::SeqCst);
+    loop {
+        if current == STATUS_NOT_RUNNING {
+            return Ok(());
+        }
+        if current == STATUS_FAILED {
+            // The daemon thread has already exited. `stopping` with no thread
+            // never publishes `not_running`, so the next start waits out the
+            // stuck-stop timeout and then fails to reopen the datastore.
+            match DAEMON_STATUS.compare_exchange_weak(
+                STATUS_FAILED,
+                STATUS_NOT_RUNNING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    set_phase(PHASE_STOPPED);
+                    STOP_REQUESTED_MS.store(0, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Err(observed) => {
+                    current = observed;
+                    continue;
+                }
+            }
+        }
+        if current == STATUS_STOPPING {
+            // Already stopping is not a reason to drop the signal. The thread
+            // may not have installed the channel yet, or the first send lost
+            // the race. A second stop has to reach it.
+            signal_stop_channel();
+            return Ok(());
+        }
+        match DAEMON_STATUS.compare_exchange_weak(
+            current,
+            STATUS_STOPPING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(x) => current = x,
+        }
+    }
+
+    STOP_REQUESTED_MS.store(monotonic_ms().max(1), Ordering::SeqCst);
+    set_phase(PHASE_STOPPING);
+    signal_stop_channel();
+    crate::mesh::notify_mesh_wake();
+    Ok(())
+}
+
+/// Send a chat message natively
+pub fn send_chat_message(
+    channel: String,
+    nick: String,
+    message: String,
+) -> Result<(), DarkfiWalletNativeError> {
+    crate::panic_fence::catch_wallet("send_chat_message", || {
+        send_chat_message_inner(channel, nick, message)
+    })
+}
+
+pub(super) fn send_chat_message_inner(
+    channel: String,
+    nick: String,
+    message: String,
+) -> Result<(), DarkfiWalletNativeError> {
+    let current = DAEMON_STATUS.load(Ordering::Relaxed);
+    if current != STATUS_RUNNING {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "darkirc daemon is not running".to_string(),
+        ));
+    }
+    if DAG_SYNCED.load(Ordering::Relaxed) != 1 {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "darkirc DAG is not synced yet; wait until connected".to_string(),
+        ));
+    }
+
+    if channel.len() > MAX_PRIVMSG_FIELD_LEN
+        || nick.len() > MAX_PRIVMSG_FIELD_LEN
+        || message.len() > MAX_PRIVMSG_FIELD_LEN
+    {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "channel, nick, and message must be at most 512 bytes".into(),
+        ));
+    }
+
+    crate::block_on(async move {
+        let eg_lock = EVENT_GRAPH.read().await;
+        let p2p_lock = P2P.read().await;
+
+        if let (Some(eg), Some(p2p)) = (&*eg_lock, &*p2p_lock) {
+            if let Ok(mut slot) = LAST_SELF_NICK.lock() {
+                *slot = nick.clone();
+            }
+            let mut msg = new_privmsg(channel.clone(), nick.clone(), message.clone());
+            if let Err(e) = try_encrypt_privmsg(&mut msg) {
+                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e));
+            }
+
+            let event = match darkfi::event_graph::Event::new(serialize_async(&msg).await, eg).await
+            {
+                Ok(ev) => ev,
+                Err(e) => {
+                    tracing::error!("Failed building Event: {}", e);
+                    return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                        "Event::new failed: {}",
+                        e
+                    )));
+                }
+            };
+            let event_id = event.id().to_hex().to_string();
+            let event_ts = event.header.timestamp;
+
+            // The DAG is keyed by the current genesis timestamp, NOT the channel.
+            let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
+
+            // Public insert path used by upstream darkirc (`insert_signal_with_blob`):
+            // header insert + optional RLN blob verify + body commit.
+            // `dag_insert` is crate-private; with RLN disabled the blob is empty.
+            let blob: Vec<u8> = Vec::new();
+            let inserted = match eg.insert_signal_with_blob(&event, &blob, &dag_name).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::error!("Failed inserting signal event to DAG: {}", e);
+                    return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                        "insert_signal_with_blob failed: {}",
+                        e
+                    )));
+                }
+            };
+
+            // Empty insert = silent skip (missing header / NULL parents / dup).
+            // Treat as failure so the UI does not clear the compose box thinking
+            // the send succeeded while nothing was relayed.
+            if inserted.is_empty() {
+                tracing::error!("insert_signal_with_blob returned no ids (event skipped)");
+                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+                    "insert_signal_with_blob skipped event (empty result)".to_string(),
+                ));
+            }
+
+            mesh_gossip_event(&event, &blob).await;
+
+            if let Err(e) = p2p
+                .broadcast(&darkfi::event_graph::proto::EventPut(event, blob))
+                .await
+            {
+                tracing::error!("Event broadcast was not admitted: {}", e);
+                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                    "EventPut broadcast failed: {}",
+                    e
+                )));
+            }
+
+            // Direct self-echo to the UI callback. `event_pub` also notifies the
+            // relay task, but that path can miss on mobile when notify races
+            // across the send `block_on` executor and the daemon executor —
+            // leaving Connected UI with no visible message. Dedup is by event id.
+            if let Some(cb) = CALLBACK.read().await.as_ref() {
+                dispatch_darkirc_message(
+                    cb.as_ref(),
+                    event_id.clone(),
+                    channel.clone(),
+                    nick.clone(),
+                    message,
+                    event_ts,
+                    true,
+                );
+            }
+
+            tracing::info!("send_chat_message ok event={}", event_id);
+            Ok(())
+        } else {
+            Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+                "EventGraph or P2P not initialized".to_string(),
+            ))
+        }
+    })
+}
+
+pub(super) struct FailedProtocol(String);
+
+impl darkfi::net::protocol::protocol_base::ProtocolBase for FailedProtocol {
+    fn start<'life0, 'async_trait>(
+        self: Arc<Self>,
+        _executor: Arc<Executor<'life0>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = darkfi::Result<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Err(darkfi::Error::Custom(self.0.clone())) })
+    }
+
+    fn name(&self) -> &'static str {
+        "ProtocolEventGraphInitFailed"
+    }
+}
+
+/// The actual darkirc daemon loop. Runs until stopped or error.
+pub(super) async fn run_darkirc_daemon(
+    datastore_path: PathBuf,
+    transport: crate::DarkircTransport,
+    socks_port: u16,
+    ex: Arc<Executor<'static>>,
+    callback: Option<Arc<dyn DarkircEventCallback>>,
+    stop_rx: smol::channel::Receiver<()>,
+    generation: u64,
+) -> Result<(), String> {
+    use darkfi::{
+        event_graph::{proto::ProtocolEventGraph, EventGraph, EventGraphConfig},
+        net::{
+            session::SESSION_DEFAULT,
+            settings::{NetworkProfile, Settings},
+            P2p,
+        },
+    };
+    use kvdb_overlay::Database;
+
+    // The previous generation's EventGraph keeps the datastore lock. Drop it
+    // before open, and keep retrying while that thread is still tearing down.
+    std::fs::create_dir_all(&datastore_path).map_err(|e| format!("create datastore: {e}"))?;
+    release_shared_session(generation).await;
+    let mut kvdb_result = Database::open_default(&datastore_path);
+    if kvdb_result.is_err() {
+        for _ in 0..40 {
+            if this_daemon_should_exit(generation) {
+                return Ok(());
+            }
+            release_shared_session(generation).await;
+            sleep_or_stop(&stop_rx, std::time::Duration::from_millis(500)).await;
+            if this_daemon_should_exit(generation) {
+                return Ok(());
+            }
+            kvdb_result = Database::open_default(&datastore_path);
+            if kvdb_result.is_ok() {
+                break;
+            }
+        }
+    }
+    let kvdb = kvdb_result.map_err(|e| format!("open kvdb: {e}"))?;
+
+    // Seeds and the outbound transport profile are chosen by `transport`. Both
+    // sets come straight from upstream `bin/darkirc/darkirc_config.toml` at
+    // tip 57397a9e0 (network moved from :25551/:25552 to :9600/:9601 with new
+    // onion addresses in July 2026):
+    //   - clearnet: the `tcp+tls` lilith seeds on :9600.
+    //   - tor: the `socks5://127.0.0.1:<port>/<onion>:9601` seeds, dialled
+    //     through the Guardian `tor-android` SOCKS5 proxy (no in-process arti
+    //     on Android; the `p2p-socks5` darkfi feature has no extra deps).
+    // Seeds are used for peer discovery (fetch the address book, then
+    // disconnect); real outbound connections are then opened to discovered
+    // peers over the same active profile, so with the `socks5` profile every
+    // connection stays inside Tor.
+    let plan = transport_plan(transport, socks_port);
+    let profile_name = plan.profile_name;
+    let seeds = plan.seeds.clone();
+
+    let mut p2p_settings = Settings {
+        app_name: "darkirc".to_string(),
+        app_version: semver::Version::new(0, 5, 1),
+        // The live darkirc network now uses the per-network magic bytes from
+        // `darkirc_config.toml` ([251, 229, 199, 181]). Verified 2026-07-22:
+        // seeds on lilith0/1.dark.fi:9600 complete the handshake and full
+        // 24-DAG evgr2 sync with these bytes (the pre-Dec-2025 network used
+        // the darkfi DEFAULT magic bytes on :25551, which no longer works).
+        magic_bytes: darkfi::net::settings::MagicBytes([251, 229, 199, 181]),
+        seeds,
+        peers: vec![],
+        outbound_connections: 5,
+        inbound_connections: 2,
+        // We are a leaf client connecting to public seeds. Strict banning makes
+        // a single odd frame from a seed permanently blacklist it (and the
+        // blacklist is sticky for the process), which starved us of the only
+        // reachable seed. Relaxed matches how seed-facing nodes behave.
+        ban_policy: darkfi::net::settings::BanPolicy::Relaxed,
+        ..Settings::default()
+    };
+
+    // Tor circuits are slow to build, so use the longer upstream tor timeouts
+    // for the SOCKS profile; clearnet keeps the snappier values.
+    let mut profile = if plan.slow_links {
+        NetworkProfile::tor_default()
+    } else {
+        NetworkProfile {
+            outbound_connect_timeout: 40,
+            channel_handshake_timeout: 30,
+            ..Default::default()
+        }
+    };
+    if plan.slow_links {
+        // Onion and mixnet handshakes (circuit build + version exchange) can exceed the
+        // 65s tor default on mobile networks; give them headroom.
+        profile.outbound_connect_timeout = 90;
+        profile.channel_handshake_timeout = 75;
+    }
+    p2p_settings
+        .profiles
+        .insert(profile_name.to_string(), profile);
+    p2p_settings.active_profiles = vec![profile_name.to_string()];
+
+    // Tor path: peers advertise `tor://…onion` addresses. Without mixing,
+    // those hosts are darklisted (socks5 != tor) and `is_connected()` never
+    // becomes true, so DAG sync never starts. Enable transport mixing through
+    // the local SOCKS5 proxy (matches upstream darkirc socks5+tor mixing).
+    p2p_settings.mixed_profiles = plan.mixed_profiles;
+    p2p_settings.tor_socks5_proxy = plan.tor_socks5_proxy;
+    p2p_settings.nym_socks5_proxy = plan.nym_socks5_proxy;
+
+    let p2p = P2p::new(p2p_settings, ex.clone())
+        .await
+        .map_err(|e| format!("P2P init: {e}"))?;
+
+    let replay_path = datastore_path.join("replay");
+    std::fs::create_dir_all(&replay_path).map_err(|e| format!("create replay dir: {e}"))?;
+
+    // Match live darkirc consensus params; RLN stays off on mobile (no
+    // proving keys / identity). Sync mode is chosen per-call below.
+    let eg_config = EventGraphConfig {
+        initial_genesis: DARKIRC_INITIAL_GENESIS,
+        hours_rotation: DARKIRC_HOURS_ROTATION,
+        genesis_contents: DARKIRC_GENESIS_CONTENTS.to_vec(),
+        rln_enabled: false,
+        pregenerated_identity_commitments: Vec::new(),
+        max_dags: Some(DARKIRC_MAX_DAGS),
+    };
+
+    let event_graph = match smol::future::race(
+        async {
+            wait_for_stop(&stop_rx).await;
+            None
+        },
+        async {
+            Some(
+                EventGraph::new(
+                    p2p.clone(),
+                    kvdb.clone(),
+                    replay_path.clone(),
+                    false, // replay_mode
+                    eg_config,
+                    ex.clone(),
+                )
+                .await,
+            )
+        },
+    )
+    .await
+    {
+        None => {
+            abandon_after("p2p.stop", p2p.stop()).await;
+            clear_session_if_owner(generation).await;
+            let _ = kvdb.flush_default_mode_async().await;
+            return Ok(());
+        }
+        Some(Ok(graph)) => graph,
+        Some(Err(e)) => {
+            abandon_after("p2p.stop", p2p.stop()).await;
+            clear_session_if_owner(generation).await;
+            let _ = kvdb.flush_default_mode_async().await;
+            return Err(format!("EventGraph init: {e}"));
+        }
+    };
+    if this_daemon_should_exit(generation) {
+        abandon_after("p2p.stop", p2p.stop()).await;
+        clear_session_if_owner(generation).await;
+        let _ = kvdb.flush_default_mode_async().await;
+        return Ok(());
+    }
+
+    let prune_task = event_graph.prune_task.get();
+
+    let event_graph_ = Arc::clone(&event_graph);
+    let registry = p2p.protocol_registry();
+    registry
+        .register(SESSION_DEFAULT, move |channel, _| {
+            let eg = event_graph_.clone();
+            async move {
+                match ProtocolEventGraph::init(eg, channel.clone()).await {
+                    Ok(proto) => proto,
+                    Err(e) => {
+                        tracing::error!("ProtocolEventGraph::init failed: {e}");
+                        channel.stop().await;
+                        Arc::new(FailedProtocol(format!("ProtocolEventGraph::init: {e}")))
+                    }
+                }
+            }
+        })
+        .await;
+
+    // Save globals only while this generation still owns the daemon. A start
+    // that replaced a hung stop must keep the session it just installed.
+    install_shared_session(generation, event_graph.clone(), p2p.clone()).await;
+
+    let p2p_started = smol::future::race(
+        async {
+            wait_for_stop(&stop_rx).await;
+            None
+        },
+        async { Some(p2p.clone().start().await) },
+    )
+    .await;
+    match p2p_started {
+        None => {
+            abandon_after("p2p.stop", p2p.stop()).await;
+            if let Some(prune) = prune_task {
+                abandon_after("prune.stop", prune.stop()).await;
+            }
+            clear_session_if_owner(generation).await;
+            let _ = kvdb.flush_default_mode_async().await;
+            return Ok(());
+        }
+        Some(Err(e)) => {
+            abandon_after("p2p.stop", p2p.stop()).await;
+            if let Some(prune) = prune_task {
+                abandon_after("prune.stop", prune.stop()).await;
+            }
+            clear_session_if_owner(generation).await;
+            let _ = kvdb.flush_default_mode_async().await;
+            return Err(format!("P2P start: {e}"));
+        }
+        Some(Ok(())) => {}
+    }
+
+    DAEMON_STATUS.store(STATUS_RUNNING, Ordering::Relaxed);
+    set_phase(PHASE_WAITING_FOR_PEERS);
+    tracing::info!(
+        "darkirc daemon started over {:?} ({}) transport, syncing DAG...",
+        transport,
+        profile_name
+    );
+
+    let dags_count =
+        (DARKIRC_DAGS_COUNT.load(Ordering::Relaxed) as usize).clamp(1, DARKIRC_MAX_DAGS);
+    let fast_mode = DARKIRC_FAST_MODE.load(Ordering::Relaxed);
+    let comms_timeout = 5u64;
+    const DAG_REFRESH_SECS: u64 = 3600;
+
+    // Relay events — track bounded relayed IDs so history replay skips them.
+    let relayed_ids: Arc<smol::lock::Mutex<BoundedIdSet>> =
+        Arc::new(smol::lock::Mutex::new(BoundedIdSet::new(MAX_RELAYED_IDS)));
+    let ev_sub = event_graph.event_pub.clone().subscribe().await;
+    let cb_clone = callback.clone();
+    let relayed_ids_clone = Arc::clone(&relayed_ids);
+    let relay_task = ex.spawn(async move {
+        loop {
+            let ev = ev_sub.receive().await;
+            if !is_mesh_sourced(mesh_event_id16(&ev)) {
+                mesh_gossip_event(&ev, &[]).await;
+            }
+            if let Some(cb) = &cb_clone {
+                if let Ok((privmsg, _)) = deserialize_async_partial::<Privmsg>(ev.content()).await {
+                    let eid = ev.id().to_hex().to_string();
+                    relayed_ids_clone.lock().await.insert(eid.clone());
+                    if let Some(shown) = present_privmsg(privmsg) {
+                        dispatch_darkirc_message(
+                            cb.as_ref(),
+                            eid,
+                            shown.channel,
+                            shown.nick,
+                            shown.msg,
+                            ev.header.timestamp,
+                            shown.is_outgoing,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let mesh_eg = event_graph.clone();
+    let mesh_stop_rx = stop_rx.clone();
+    let mesh_generation = generation;
+    let mesh_task = ex.spawn(async move {
+        loop {
+            if this_daemon_should_exit(mesh_generation) {
+                break;
+            }
+            if !crate::transport_manager::mesh_enabled() {
+                smol::future::race(
+                    wait_for_stop(&mesh_stop_rx),
+                    crate::mesh::wait_for_mesh_wake(),
+                )
+                .await;
+                continue;
+            }
+            drain_mesh_inbound(&mesh_eg).await;
+            smol::future::race(
+                wait_for_stop(&mesh_stop_rx),
+                smol::future::race(crate::mesh::wait_for_mesh_wake(), async {
+                    smol::Timer::after(std::time::Duration::from_millis(250)).await;
+                }),
+            )
+            .await;
+        }
+    });
+
+    // Show the locally stored DAG right away; peer connect over Nym/Tor takes
+    // tens of seconds. The post-sync replay below skips these ids.
+    match event_graph.order_events().await {
+        Ok(cached) => {
+            tracing::info!(
+                "darkirc daemon replaying {} cached events before peer sync",
+                cached.len()
+            );
+            replay_history(cached, &callback, &relayed_ids).await;
+        }
+        Err(e) => tracing::warn!("darkirc daemon cached history unavailable: {e}"),
+    }
+
+    // Sync while connected; on peer loss, wait briefly and retry so background
+    // suspensions that drop sockets can recover without a full daemon restart.
+    // Failed sync steps always retry (do not park in the monitor loop).
+    let mut logged_waiting = false;
+    loop {
+        if this_daemon_should_exit(generation) {
+            break;
+        }
+
+        if !p2p.is_connected() {
+            set_phase(PHASE_WAITING_FOR_PEERS);
+            if !logged_waiting {
+                tracing::info!("darkirc daemon waiting for P2P peers...");
+                logged_waiting = true;
+            }
+            // `is_connected` is a cheap local check; poll it often so sync
+            // starts as soon as the first channel is up.
+            sleep_or_stop(&stop_rx, std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        logged_waiting = false;
+
+        set_phase(PHASE_STATIC_SYNC);
+        tracing::info!("darkirc daemon connected, waiting for static sync...");
+        let static_res = smol::future::race(
+            async {
+                wait_for_stop(&stop_rx).await;
+                None
+            },
+            async { Some(event_graph.static_sync().await) },
+        )
+        .await;
+        match static_res {
+            None => break,
+            Some(Err(_)) => {
+                tracing::warn!("darkirc daemon static_sync failed — retrying");
+                set_phase(PHASE_WAITING_FOR_PEERS);
+                sleep_or_stop(&stop_rx, std::time::Duration::from_secs(comms_timeout)).await;
+                continue;
+            }
+            Some(Ok(())) => {}
+        }
+
+        set_phase(PHASE_SYNCING_DAG);
+        tracing::info!("darkirc daemon static sync complete. Starting sync_selected...");
+        // Full sync (bodies + headers), or header-only when fast_mode is enabled.
+        let sync_res = smol::future::race(
+            async {
+                wait_for_stop(&stop_rx).await;
+                None
+            },
+            async {
+                let res = if fast_mode {
+                    event_graph.sync_selected_headers(dags_count).await
+                } else {
+                    event_graph.sync_selected(dags_count).await
+                };
+                Some(res)
+            },
+        )
+        .await;
+        match sync_res {
+            None => break,
+            Some(Err(_)) => {
+                tracing::warn!("darkirc daemon sync_selected failed — retrying");
+                set_phase(PHASE_WAITING_FOR_PEERS);
+                sleep_or_stop(&stop_rx, std::time::Duration::from_secs(comms_timeout)).await;
+                continue;
+            }
+            Some(Ok(())) => {}
+        }
+
+        set_phase(PHASE_LOADING_HISTORY);
+        tracing::info!("darkirc daemon sync_selected complete. Fetching historical events...");
+        let order_res = smol::future::race(
+            async {
+                wait_for_stop(&stop_rx).await;
+                None
+            },
+            async { Some(event_graph.order_events().await) },
+        )
+        .await;
+        let history = match order_res {
+            None => break,
+            Some(Ok(events)) => events,
+            Some(Err(e)) => {
+                tracing::error!("darkirc daemon order_events failed: {e}");
+                set_phase(PHASE_WAITING_FOR_PEERS);
+                sleep_or_stop(&stop_rx, std::time::Duration::from_secs(comms_timeout)).await;
+                continue;
+            }
+        };
+        tracing::info!("darkirc daemon fetched {} historical events", history.len());
+        replay_history(history, &callback, &relayed_ids).await;
+        if this_daemon_should_exit(generation) {
+            break;
+        }
+        DAG_SYNCED.store(1, Ordering::Relaxed);
+        set_phase(PHASE_CONNECTED);
+        publish_outbound_slots();
+        tracing::info!("darkirc daemon DAG synced and history replayed");
+
+        // Monitor until stop or loss of all peers, then outer loop resyncs.
+        // Periodic sync_selected covers missed live relays / DAG rotation.
+        // Track both monotonic Instant and wall-clock SystemTime: on Android,
+        // Instant pauses during deep sleep (Doze), so wall-clock skew > 1h
+        // also triggers a DAG rotation refresh on wake.
+        let net_sub = p2p.hosts().subscribe_disconnect().await;
+        let mut last_dag_refresh = std::time::Instant::now();
+        let mut last_dag_refresh_wall = std::time::SystemTime::now();
+        loop {
+            if this_daemon_should_exit(generation) {
+                break;
+            }
+            if !p2p.is_connected() {
+                tracing::info!("darkirc daemon disconnected (0 peers), preparing resync...");
+                DAG_SYNCED.store(0, Ordering::Relaxed);
+                set_phase(PHASE_WAITING_FOR_PEERS);
+                break;
+            }
+
+            let stop_or_disc = smol::future::race(
+                async {
+                    let _ = net_sub.receive().await;
+                    "disconnect"
+                },
+                smol::future::race(
+                    async {
+                        wait_for_stop(&stop_rx).await;
+                        "stop"
+                    },
+                    async {
+                        smol::Timer::after(std::time::Duration::from_secs(30)).await;
+                        "timer"
+                    },
+                ),
+            )
+            .await;
+
+            if stop_or_disc == "stop" || this_daemon_should_exit(generation) {
+                break;
+            }
+
+            if stop_or_disc == "disconnect" && !p2p.is_connected() {
+                tracing::info!("darkirc daemon detected disconnection, preparing resync...");
+                DAG_SYNCED.store(0, Ordering::Relaxed);
+                set_phase(PHASE_WAITING_FOR_PEERS);
+                break;
+            }
+
+            if stop_or_disc == "timer" {
+                publish_outbound_slots();
+            }
+
+            let mono_elapsed = last_dag_refresh.elapsed();
+            let wall_elapsed = std::time::SystemTime::now()
+                .duration_since(last_dag_refresh_wall)
+                .ok();
+            let refresh_due = needs_dag_refresh(
+                mono_elapsed,
+                wall_elapsed,
+                std::time::Duration::from_secs(DAG_REFRESH_SECS),
+            );
+            if stop_or_disc == "timer" && refresh_due {
+                let refresh_res = smol::future::race(
+                    async {
+                        wait_for_stop(&stop_rx).await;
+                        None
+                    },
+                    async {
+                        let res = if fast_mode {
+                            event_graph.sync_selected_headers(dags_count).await
+                        } else {
+                            event_graph.sync_selected(dags_count).await
+                        };
+                        Some(res)
+                    },
+                )
+                .await;
+                match refresh_res {
+                    None => break,
+                    Some(Ok(())) => {
+                        last_dag_refresh = std::time::Instant::now();
+                        last_dag_refresh_wall = std::time::SystemTime::now();
+                        tracing::info!("darkirc daemon periodic sync_selected ok");
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!("darkirc daemon periodic sync_selected failed: {e}");
+                    }
+                }
+            }
+        }
+
+        if this_daemon_should_exit(generation) {
+            break;
+        }
+
+        if !p2p.is_connected() {
+            sleep_or_stop(&stop_rx, std::time::Duration::from_secs(comms_timeout)).await;
+        }
+    }
+
+    abandon_after("p2p.stop", p2p.stop()).await;
+    if let Some(prune) = prune_task {
+        abandon_after("prune.stop", prune.stop()).await;
+    }
+    abandon_after("mesh.cancel", mesh_task.cancel()).await;
+    abandon_after("relay.cancel", relay_task.cancel()).await;
+
+    clear_session_if_owner(generation).await;
+
+    let _ = kvdb.flush_default_mode_async().await;
+    Ok(())
+}
+
+pub(super) fn needs_dag_refresh(
+    mono_elapsed: std::time::Duration,
+    wall_elapsed: Option<std::time::Duration>,
+    threshold: std::time::Duration,
+) -> bool {
+    if mono_elapsed >= threshold {
+        return true;
+    }
+    wall_elapsed.is_some_and(|w| w >= threshold || w.saturating_sub(mono_elapsed) >= threshold)
+}
+

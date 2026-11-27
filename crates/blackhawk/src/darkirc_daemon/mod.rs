@@ -1,0 +1,387 @@
+//! In-process darkirc daemon for mobile.
+//!
+//! The darkirc daemon runs as a background thread inside the FFI library.
+//! It connects to the DarkFi P2P network and syncs the event graph (DAG).
+//! Messages are passed directly to the UI via UniFFI callbacks.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use darkfi_serial::{deserialize_async, deserialize_async_partial, serialize_async};
+use smol::Executor;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::{DarkfiWalletNativeError, DarkircEventCallback};
+
+
+mod daemon;
+mod dm_crypto;
+mod transport;
+#[cfg(test)]
+mod tests;
+
+pub use daemon::*;
+pub use dm_crypto::*;
+#[allow(unused_imports)]
+use transport::*;
+
+pub(super) const MAX_RELAYED_IDS: usize = 10_000;
+
+pub(super) struct BoundedIdSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedIdSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if self.set.contains(&id) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(id.clone());
+        self.set.insert(id)
+    }
+}
+
+pub(super) fn dispatch_darkirc_message(
+    cb: &dyn DarkircEventCallback,
+    event_id: String,
+    channel: String,
+    nick: String,
+    message: String,
+    timestamp: u64,
+    is_outgoing: bool,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cb.on_message(event_id, channel, nick, message, timestamp, is_outgoing);
+    }));
+}
+
+/// Deliver DAG history to the UI, skipping ids already sent by the live relay or
+/// an earlier replay. Undecryptable foreign DMs are dropped cleanly.
+pub(super) async fn replay_history(
+    history: Vec<darkfi::event_graph::Event>,
+    callback: &Option<Arc<dyn DarkircEventCallback>>,
+    seen: &smol::lock::Mutex<BoundedIdSet>,
+) {
+    let Some(cb) = callback else { return };
+    let mut seen = seen.lock().await;
+    for ev in history {
+        let eid = ev.id().to_hex().to_string();
+        if !seen.insert(eid.clone()) {
+            continue;
+        }
+        if let Ok((privmsg, _)) = deserialize_async_partial::<Privmsg>(ev.content()).await {
+            if let Some(shown) = present_privmsg(privmsg) {
+                dispatch_darkirc_message(
+                    cb.as_ref(),
+                    eid,
+                    shown.channel,
+                    shown.nick,
+                    shown.msg,
+                    ev.header.timestamp,
+                    shown.is_outgoing,
+                );
+            }
+        }
+    }
+}
+
+/// Daemon lifecycle states exposed to Swift/Kotlin via UniFFI.
+pub(super) const STATUS_NOT_RUNNING: u8 = 0;
+pub(super) const STATUS_STARTING: u8 = 1;
+pub(super) const STATUS_RUNNING: u8 = 2;
+pub(super) const STATUS_STOPPING: u8 = 3;
+pub(super) const STATUS_FAILED: u8 = 4;
+
+/// Global daemon state (atomically updated).
+pub(super) static DAEMON_STATUS: AtomicU8 = AtomicU8::new(STATUS_NOT_RUNNING);
+
+/// Bumped on every accepted start. A thread may publish status or clear the
+/// shared session only while this still equals the generation it started with.
+/// A hung `p2p.stop` otherwise stores `not_running` over the daemon that
+/// replaced it.
+pub(super) static DAEMON_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic milliseconds when the current stop was requested. Zero means no
+/// stop is in progress. A start may replace a stop that has been pending for
+/// [`STUCK_STOP_MS`] so chat cannot stay on `stopping` forever.
+pub(super) static STOP_REQUESTED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a stop may sit in `stopping` before the next start replaces it.
+/// Upstream darkfi `48e024246` fixed the `outbound_session` retry spin on
+/// `P2p::stop()`, so stops normally finish in <100ms; this remains a defensive
+/// guard against stalled OS sockets / I/O and sits below the 5s Kotlin wait.
+pub(super) const STUCK_STOP_MS: u64 = 3_000;
+
+pub(super) fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+pub(super) fn daemon_generation_owns(owner: u64, current: u64) -> bool {
+    owner == current
+}
+
+pub(super) fn this_daemon_should_exit(generation: u64) -> bool {
+    if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+        return true;
+    }
+    DAEMON_STATUS.load(Ordering::SeqCst) == STATUS_STOPPING
+}
+
+/// A live daemon is refused. A stop that has not finished is refused until it
+/// has been pending for [`STUCK_STOP_MS`]. `None` means the stop age is
+/// unknown, which is treated as already stuck.
+pub(crate) fn may_replace_daemon(status: u8, stop_pending_ms: Option<u64>) -> bool {
+    match status {
+        STATUS_RUNNING | STATUS_STARTING => false,
+        STATUS_STOPPING => stop_pending_ms.unwrap_or(u64::MAX) >= STUCK_STOP_MS,
+        _ => true,
+    }
+}
+
+pub(super) fn stop_pending_ms() -> Option<u64> {
+    let requested = STOP_REQUESTED_MS.load(Ordering::SeqCst);
+    if requested == 0 {
+        None
+    } else {
+        Some(monotonic_ms().saturating_sub(requested))
+    }
+}
+
+pub(super) fn publish_daemon_exit(generation: u64, failed: bool) {
+    if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+        return;
+    }
+    if failed {
+        DAEMON_STATUS.store(STATUS_FAILED, Ordering::Relaxed);
+        set_phase(PHASE_FAILED);
+    } else {
+        DAEMON_STATUS.store(STATUS_NOT_RUNNING, Ordering::Relaxed);
+        set_phase(PHASE_STOPPED);
+    }
+}
+
+pub(super) fn signal_stop_channel() {
+    crate::block_on(async {
+        if let Some((ref tx, _)) = *STOP_CHANNEL.read().await {
+            let _ = tx.try_send(());
+            tx.close();
+        }
+    });
+}
+
+pub(super) async fn clear_session_if_owner(generation: u64) {
+    release_shared_session(generation).await;
+}
+
+/// Drop the process-wide EventGraph and P2P handles.
+///
+/// Those handles own the datastore lock. A daemon thread that lost its
+/// generation is not allowed to clear them, so a replacement start used to
+/// leave the previous database open forever. Every later `open` then failed
+/// and chat stayed on the error screen after the first disconnect.
+pub(super) async fn release_shared_session(generation: u64) {
+    let mut event_graph = EVENT_GRAPH.write().await;
+    let mut p2p = P2P.write().await;
+    if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+        return;
+    }
+    *event_graph = None;
+    *p2p = None;
+}
+
+pub(super) async fn install_shared_session(
+    generation: u64,
+    event_graph: darkfi::event_graph::EventGraphPtr,
+    p2p: darkfi::net::P2pPtr,
+) {
+    let mut event_graph_slot = EVENT_GRAPH.write().await;
+    let mut p2p_slot = P2P.write().await;
+    if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+        return;
+    }
+    *event_graph_slot = Some(event_graph);
+    *p2p_slot = Some(p2p);
+}
+
+/// Defensive timeout guard around async teardown calls (`p2p.stop`, `prune.stop`,
+/// task cancels). Upstream darkfi `48e024246` fixed the `outbound_session` spin
+/// loop during `P2p::stop()`, so teardown normally completes promptly; 2s bounds
+/// worst-case OS socket stalls during mobile network switches.
+pub(super) async fn abandon_after<T>(label: &'static str, fut: impl std::future::Future<Output = T>) {
+    smol::future::race(
+        async move {
+            let _ = fut.await;
+        },
+        async move {
+            smol::Timer::after(std::time::Duration::from_secs(2)).await;
+            tracing::warn!("darkirc {label} did not finish within 2s");
+        },
+    )
+    .await;
+}
+
+/// Fine-grained connection phase for UI (independent of coarse DAEMON_STATUS).
+pub(super) const PHASE_STOPPED: u8 = 0;
+pub(super) const PHASE_STARTING: u8 = 1;
+pub(super) const PHASE_WAITING_FOR_PEERS: u8 = 2;
+pub(super) const PHASE_STATIC_SYNC: u8 = 3;
+pub(super) const PHASE_SYNCING_DAG: u8 = 4;
+pub(super) const PHASE_LOADING_HISTORY: u8 = 5;
+pub(super) const PHASE_CONNECTED: u8 = 6;
+pub(super) const PHASE_STOPPING: u8 = 7;
+pub(super) const PHASE_FAILED: u8 = 8;
+
+pub(super) static CONNECTION_PHASE: AtomicU8 = AtomicU8::new(PHASE_STOPPED);
+
+pub(super) fn set_phase(phase: u8) {
+    CONNECTION_PHASE.store(phase, Ordering::Relaxed);
+}
+
+pub(super) type StopChannelPair = (smol::channel::Sender<()>, smol::channel::Receiver<()>);
+
+/// Per-lifecycle stop channel. Each `start_darkirc` installs a fresh
+/// `(Sender, Receiver)` pair so a leftover stop token cannot wake the
+/// next daemon. The rest of DarkIRC is still a process-wide singleton.
+pub(super) static STOP_CHANNEL: std::sync::LazyLock<smol::lock::RwLock<Option<StopChannelPair>>> =
+    std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
+
+/// UI callback registered at `start_darkirc`. Kept globally so
+/// `send_chat_message` can self-echo even if `event_pub` delivery races
+/// across executors (common mobile failure: Connected but own "hi" missing).
+pub(super) static CALLBACK: std::sync::LazyLock<smol::lock::RwLock<Option<Arc<dyn DarkircEventCallback>>>> =
+    std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
+
+/// Set after static_sync + sync_selected + history replay finish.
+pub(super) static DAG_SYNCED: AtomicU8 = AtomicU8::new(0);
+
+/// Global handles for sending messages
+pub(super) static EVENT_GRAPH: std::sync::LazyLock<
+    smol::lock::RwLock<Option<darkfi::event_graph::EventGraphPtr>>,
+> = std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
+pub(super) static P2P: std::sync::LazyLock<smol::lock::RwLock<Option<darkfi::net::P2pPtr>>> =
+    std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
+
+/// Event ids ingested from BLE so the relay task does not mesh-gossip them
+/// again (originator already sealed to neighbors).
+pub(super) static MESH_SOURCED: std::sync::LazyLock<Mutex<HashSet<[u8; 16]>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// DarkFi-app HUD uses three outbound slots. Same density here (not the video overlay).
+pub(super) const OUTBOUND_HUD_SLOTS: usize = 3;
+pub(super) const OUTBOUND_SLOTS_FILE: &str = "outbound_slots.json";
+
+pub(super) static DATASTORE_PATH: std::sync::LazyLock<std::sync::RwLock<Option<PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Set once the legacy on-disk `darkirc_crypto_bundle.json` has been checked/migrated
+/// for the current datastore path so foreign DAG messages never hit the filesystem.
+pub(super) static DM_LEGACY_BUNDLE_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_datastore_path(path: PathBuf) {
+    if let Ok(mut g) = DATASTORE_PATH.write() {
+        *g = Some(path);
+    }
+    DM_LEGACY_BUNDLE_LOADED.store(false, Ordering::Release);
+}
+
+pub(super) fn current_datastore_path() -> Option<PathBuf> {
+    DATASTORE_PATH.read().ok().and_then(|g| g.clone())
+}
+
+#[allow(dead_code)]
+pub(super) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn format_outbound_slots_json(connected: usize, handshake: bool) -> String {
+    let mut parts = Vec::with_capacity(OUTBOUND_HUD_SLOTS);
+    for i in 0..OUTBOUND_HUD_SLOTS {
+        let state = if i < connected {
+            "connected"
+        } else if handshake {
+            "handshake"
+        } else {
+            "sleeping"
+        };
+        parts.push(format!("{{\"slot\":{i},\"state\":\"{state}\"}}"));
+    }
+    format!("[{}]", parts.join(","))
+}
+
+pub(super) fn snapshot_connected_peer_count() -> usize {
+    let Some(guard) = P2P.try_read() else {
+        return 0;
+    };
+    let Some(p2p) = guard.as_ref() else {
+        return 0;
+    };
+    p2p.hosts()
+        .peers()
+        .into_iter()
+        .take(OUTBOUND_HUD_SLOTS)
+        .count()
+}
+
+pub(super) fn connecting_for_hud() -> bool {
+    matches!(
+        CONNECTION_PHASE.load(Ordering::Relaxed),
+        PHASE_STARTING
+            | PHASE_WAITING_FOR_PEERS
+            | PHASE_STATIC_SYNC
+            | PHASE_SYNCING_DAG
+            | PHASE_LOADING_HISTORY
+    )
+}
+
+/// Live outbound HUD slots as JSON (three slots: connected / connecting / sleeping).
+pub fn darkirc_outbound_slots() -> String {
+    let connected = snapshot_connected_peer_count();
+    let handshake = connected == 0 && connecting_for_hud();
+    format_outbound_slots_json(connected, handshake)
+}
+
+pub(super) fn publish_outbound_slots() {
+    let json = darkirc_outbound_slots();
+    let Some(dir) = current_datastore_path() else {
+        return;
+    };
+    let dest = dir.join(OUTBOUND_SLOTS_FILE);
+    let tmp = dir.join("outbound_slots.json.tmp");
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, dest);
+    }
+}
+

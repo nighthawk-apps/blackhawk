@@ -1,0 +1,315 @@
+use super::*;
+
+pub(super) struct TrialBatch {
+    /// Last height covered from the start of this batch. `None` is a hole.
+    reached: Option<u32>,
+    window: PreparedOmrWindow,
+}
+
+/// A finished `GetCompactOutputBodies` stream means every height in the padded
+/// range exists. Heights with no Money output are absent from the stream; that
+/// is not a hole.
+pub(super) async fn prepare_trial_batch(
+    client: &crate::lightwallet_client::LightwalletClient,
+    wallet_secrets: &[darkfi_sdk::crypto::SecretKey],
+    start: u32,
+    end: u32,
+    tip: u32,
+) -> Result<TrialBatch, String> {
+    let (padded_start, padded_end) = crate::lightwallet_client::pad_block_range(start, end, tip);
+    let bodies_fut = client.get_compact_output_bodies(padded_start, padded_end);
+    let nullifiers_fut = client.get_nullifiers(padded_start, padded_end);
+    let (bodies, nullifiers) = futures::future::join(bodies_fut, nullifiers_fut).await;
+
+    let rows = bodies?;
+    let nullifier_updates: Vec<(u32, Vec<Vec<u8>>)> = nullifiers?
+        .into_iter()
+        .filter(|(height, _)| *height >= start && *height <= end)
+        .collect();
+    let mut blocks = crate::lightwallet_client::compact_bodies_to_blocks(rows);
+    blocks.retain(|block| block.height >= start && block.height <= end);
+    blocks.sort_by_key(|block| block.height);
+    if let Some(block) = blocks
+        .iter()
+        .find(|block| crate::lightwallet_client::validate_compact_block(block).is_err())
+    {
+        return Err(format!(
+            "GetCompactOutputBodies returned a malformed block at height {}",
+            block.height
+        ));
+    }
+    let reached = Some(end);
+    let scan_end = end;
+    let blocks_for_window: Vec<_> = blocks
+        .into_iter()
+        .filter(|block| reached.is_some_and(|end_h| block.height <= end_h))
+        .collect();
+    let commitment_updates = blocks_for_window
+        .iter()
+        .map(|block| {
+            let coins = block
+                .txs
+                .iter()
+                .flat_map(|tx| tx.outputs.iter().map(|output| output.coin.clone()))
+                .filter(|coin| coin.len() == 32)
+                .collect();
+            (block.height, coins)
+        })
+        .collect();
+    let (dao_calls, func_events) =
+        contract_records_for_range(client, padded_start, padded_end).await?;
+    let precomputed_hits = if !wallet_secrets.is_empty() {
+        Some(precompute_window_note_hits(
+            wallet_secrets,
+            &blocks_for_window,
+            start,
+            scan_end,
+            0,
+            true,
+            &std::collections::HashSet::new(),
+        ))
+    } else {
+        None
+    };
+    Ok(TrialBatch {
+        reached,
+        window: PreparedOmrWindow {
+            scan_start: start,
+            scan_end,
+            matching_heights: Vec::new(),
+            commitment_updates,
+            nullifier_updates: nullifier_updates
+                .into_iter()
+                .filter(|(height, _)| reached.is_some_and(|end_h| *height <= end_h))
+                .collect(),
+            blocks: blocks_for_window,
+            birthday: 0,
+            trial_decrypt_all: true,
+            dao_calls,
+            func_events,
+            precomputed_hits,
+        },
+    })
+}
+
+pub(super) async fn contract_records_for_range(
+    client: &crate::lightwallet_client::LightwalletClient,
+    start: u32,
+    end: u32,
+) -> Result<
+    (
+        Vec<crate::dao_compact::CompactDaoCall>,
+        Vec<crate::dao_compact::CompactFuncEvent>,
+    ),
+    String,
+> {
+    let dao_calls = client.get_compact_dao_calls(start, end).await?;
+    let mut func_events = Vec::new();
+    for code in [
+        crate::note_batch::MONEY_FUNC_AUTH_TOKEN_MINT,
+        crate::note_batch::MONEY_FUNC_AUTH_TOKEN_FREEZE,
+    ] {
+        for body in client.get_compact_outputs_by_func(start, end, code).await? {
+            if body.encrypted_note.is_empty() {
+                func_events.push(crate::dao_compact::CompactFuncEvent {
+                    height: body.height,
+                    tx_hash: body.tx_hash,
+                    func_code: body.func_code,
+                });
+            }
+        }
+    }
+    Ok((dao_calls, func_events))
+}
+
+pub(super) async fn trial_decrypt_range(
+    drk: &DrkPtr,
+    sync_engine: &SyncEngine,
+    client: &crate::lightwallet_client::LightwalletClient,
+    start: u32,
+    end: u32,
+    tip: u32,
+) -> Result<Option<u32>, String> {
+    if start > end {
+        return Ok(None);
+    }
+    tracing::debug!(
+        target: "wallet-sync",
+        "Trial decrypt fallback: scanning blocks {}..={} ({} blocks)",
+        start, end, end - start + 1
+    );
+
+    let wallet_secrets = {
+        let wallet = drk.read().await;
+        all_money_note_secrets(&wallet).await.unwrap_or_default()
+    };
+
+    // One secret load and one tree load per 500-block window. The next
+    // window's bodies are fetched while this window is applied.
+    const BATCH_SIZE: u32 = 500;
+    let mut batch_start = start;
+    let mut pending: Option<TrialBatch> = None;
+    let mut cursor = start;
+    while batch_start <= end {
+        let batch_end = (batch_start + BATCH_SIZE - 1).min(end);
+        let prepared = if let Some(prepared) = pending.take() {
+            prepared
+        } else {
+            prepare_trial_batch(client, &wallet_secrets, batch_start, batch_end, tip).await?
+        };
+        let Some(reached) = prepared.reached else {
+            return Ok(if cursor == start {
+                None
+            } else {
+                Some(cursor - 1)
+            });
+        };
+        let next_start = batch_end.saturating_add(1);
+        let apply_fut = async {
+            let wallet = drk.write().await;
+            apply_omr_sparse_window(&wallet, &prepared.window).await?;
+            record_window_accepted_block(sync_engine, &prepared.window.blocks);
+            Ok::<(), String>(())
+        };
+        if reached == batch_end && next_start <= end {
+            let next_end = (next_start + BATCH_SIZE - 1).min(end);
+            let (applied, next) = futures::future::join(
+                apply_fut,
+                prepare_trial_batch(client, &wallet_secrets, next_start, next_end, tip),
+            )
+            .await;
+            applied?;
+            pending = Some(next?);
+        } else {
+            apply_fut.await?;
+            if reached < batch_end {
+                return Ok(Some(reached));
+            }
+        }
+        cursor = reached.saturating_add(1);
+        batch_start = next_start;
+    }
+    Ok(if cursor == start {
+        None
+    } else {
+        Some(cursor - 1)
+    })
+}
+
+pub(super) type DecryptedHitMap = std::collections::HashMap<
+    Vec<u8>,
+    (
+        darkfi_money_contract::client::MoneyNote,
+        darkfi_sdk::crypto::SecretKey,
+    ),
+>;
+
+pub(crate) fn trial_decrypt_window_bounds(
+    scanned: u32,
+    birthday: u32,
+    tip: u32,
+    max_window: u32,
+) -> (u32, u32) {
+    let td_start = crate::birthday::clamp_scan_start(scanned, birthday);
+    let window_end = tip.min(td_start.saturating_add(max_window));
+    (td_start, window_end)
+}
+
+/// Trial decrypt a range of compact blocks from the lightwalletd.
+///
+/// This is the fallback path for when:
+/// - The OMR digest is empty but we suspect non-OMR transactions exist
+/// - The OMR detection failed and we need to scan the range manually
+/// - The user's seed is shared with a non-OMR wallet (e.g. `drk` CLI)
+///
+/// Downloads compact blocks in batches, caches them locally, and runs
+/// trial decryption over each block's encrypted notes.
+pub(super) async fn try_trial_decryption_sync(
+    drk: &DrkPtr,
+    sync_engine: &SyncEngine,
+    client: &crate::lightwallet_client::LightwalletClient,
+) -> Result<(), String> {
+    if sync_engine.strict_omr_only() {
+        return Err("strict_omr_only refuses trial decryption".into());
+    }
+    let (scanned, _) = {
+        let wallet = drk.read().await;
+        wallet.get_last_scanned_block().map_err(|e| e.to_string())?
+    };
+    sync_engine.set_scanned_height(scanned);
+
+    let tip = sync_engine.chain_tip();
+
+    if scanned >= tip {
+        ensure_merkle_caught_up(drk, client, scanned, tip.saturating_add(1), tip).await?;
+        return Ok(());
+    }
+
+    // Chunk the range — requesting the entire tip in one RPC often breaks the
+    // gRPC stream ("connection lost") on long testnets.
+    const MAX_TRIAL_WINDOW: u32 = 500;
+    let birthday = sync_engine.birthday_height();
+    let (td_start, window_end) =
+        trial_decrypt_window_bounds(scanned, birthday, tip, MAX_TRIAL_WINDOW);
+    ensure_merkle_caught_up(drk, client, scanned, td_start, tip).await?;
+    sync_engine.set_status_message(&format!(
+        "Trial decrypt {}–{} / tip {}",
+        td_start, window_end, tip
+    ));
+
+    if td_start <= window_end {
+        // Advance only through heights the server actually returned. Persisting
+        // `window_end` when the stream has a hole skips the block that holds
+        // our own change and never trial-decrypts it.
+        let reached =
+            trial_decrypt_range(drk, sync_engine, client, td_start, window_end, tip).await?;
+        let wallet = drk.write().await;
+        if td_start == 0 {
+            set_merkle_from_genesis(&wallet, true)?;
+        }
+        if let Some(last) = reached {
+            persist_scanned_height(&wallet, last)?;
+            let prev_tree_height = merkle_tree_height(&wallet).unwrap_or(0);
+            set_merkle_tree_height(&wallet, last.max(prev_tree_height))?;
+            sync_engine.set_scanned_height(last);
+            if last < tip {
+                sync_engine.set_status(LightSyncStatus::Syncing);
+            }
+        } else {
+            sync_engine.set_status(LightSyncStatus::Syncing);
+        }
+    } else {
+        let wallet = drk.write().await;
+        persist_scanned_height(&wallet, window_end)?;
+        sync_engine.set_scanned_height(window_end);
+    }
+
+    Ok(())
+}
+
+/// Verify fetched compact blocks cover every height in `[start, end]` (S24).
+///
+/// If any height is missing, return Err and do **not** advance the scan tip.
+#[cfg(test)]
+pub(crate) fn assert_contiguous_heights(
+    blocks: &[crate::lightwallet_client::LightCompactBlock],
+    start: u32,
+    end: u32,
+) -> Result<(), String> {
+    if start > end {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for b in blocks {
+        seen.insert(b.height);
+    }
+    for h in start..=end {
+        if !seen.contains(&h) {
+            return Err(format!(
+                "Missing compact block at height {h} in [{start},{end}]"
+            ));
+        }
+    }
+    Ok(())
+}
+

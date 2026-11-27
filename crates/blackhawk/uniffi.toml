@@ -1,0 +1,4 @@
+# Per-crate UniFFI config (discovered next to the UDL).
+[bindings.kotlin]
+package_name = "com.nighthawkapps.lib.uniffi.blackhawk"
+cdylib_name = "blackhawk"
