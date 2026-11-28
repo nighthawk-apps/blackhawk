@@ -140,6 +140,7 @@ mod tests {
             .unwrap();
             drk.initialize_wallet().await.unwrap();
             let tx_hash = "aa11bb22cc33dd44";
+            crate::sync::set_payment_meta_key([0x5au8; 32]);
             crate::transactions::clear_sent_session_cache();
             crate::sync::persist_sent_payment_meta(&drk, tx_hash, None, Some("drk_recipient_1"));
             assert!(crate::transactions::sent_recipient_address(tx_hash).is_none());
@@ -147,6 +148,7 @@ mod tests {
                 outgoing_recipient(&drk, tx_hash).as_deref(),
                 Some("drk_recipient_1")
             );
+            crate::sync::clear_payment_meta_key();
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

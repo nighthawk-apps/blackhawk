@@ -1,7 +1,7 @@
 use super::*;
 
 /// Client proto version used for major-version lockstep with lightwalletd.
-pub const CLIENT_PROTO_VERSION: &str = "2.1.0";
+pub const CLIENT_PROTO_VERSION: &str = "2.2.0";
 
 /// True when both sides parse as semver and the major versions differ.
 /// True when the server version is missing or its major differs from this wallet.

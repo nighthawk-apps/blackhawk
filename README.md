@@ -12,8 +12,8 @@ Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
 | Crate | Path | Description | Publish Target |
 |---|---|---|---|
-| **`blackhawk`** | [`crates/blackhawk`](crates/blackhawk) | Full DarkFi wallet, gRPC sync, Nym mixnet + Arti Tor transport manager, DarkIRC + Double Ratchet DMs, and BLE mesh engine (`lib`, `cdylib`, `staticlib`, UniFFI + C ABI) | GitHub (`git` dep), SPM XCFramework, Android AAR, or custom Cargo registry |
-| **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR Param2 (ePrint 2026/910) RLWE clue crypto, BFV partial decryptor, and clue-directory helpers | **`crates.io`** (zero git/path dependencies) |
+| **`blackhawk`** | [`crates/blackhawk`](crates/blackhawk) | Full DarkFi wallet, gRPC sync (compact-block default + opt-in UnifOMR v2 / streaming Batch PIR), Nym mixnet + Arti Tor transport manager, DarkIRC + Double Ratchet DMs, and BLE mesh engine (`lib`, `cdylib`, `staticlib`, UniFFI + C ABI) | GitHub (`git` dep), SPM XCFramework, Android AAR, or custom Cargo registry |
+| **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clue crypto, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), streaming SealPIR batch PIR, and clue-directory helpers | **`crates.io`** (zero git/path dependencies) |
 
 ---
 
@@ -43,7 +43,7 @@ parent/
 
 ### 1. Publish `blackhawk-unifomr` to crates.io
 
-`blackhawk-unifomr` uses only crates.io dependencies (`fhe`, `fhe-traits`, `rand`, `blake3`, `zeroize`, `rayon`) and can be published directly:
+`blackhawk-unifomr` uses only crates.io dependencies (`fhe`, `fhe-math`, `fhe-traits`, `rand`, `blake3`, `zeroize`, `rayon`) and can be published directly:
 
 ```bash
 cargo test --offline -p blackhawk-unifomr
@@ -55,7 +55,7 @@ Downstream Rust projects can then depend on it directly:
 
 ```toml
 [dependencies]
-blackhawk-unifomr = "0.3.0"
+blackhawk-unifomr = "0.4.0"
 ```
 
 ### 2. Include `blackhawk` in Rust projects (Cargo Git + Optional Sparse Registry)
@@ -64,7 +64,7 @@ blackhawk-unifomr = "0.3.0"
 
 ```toml
 [dependencies]
-blackhawk = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.3.0" }
+blackhawk = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.0" }
 ```
 
 If you want `cargo add blackhawk` / versioned registry resolution without crates.io restrictions, host a **Cargo sparse registry** (e.g. GitHub Pages via [`cargo-index`](https://github.com/rust-lang/cargo-index) or self-hosted [Kellnr](https://kellnr.io) / Cloudsmith) pointing at the vendored/tagged release tarball.
@@ -72,7 +72,7 @@ If you want `cargo add blackhawk` / versioned registry resolution without crates
 ### 3. Publish for iOS / macOS (Swift Package Manager)
 
 1. Build the release XCFramework on macOS (see `nighthawk-ios-wallet/scripts/build-darkfi-mobile-ffi-ios.sh`), zip `blackhawkFFI.xcframework` as `blackhawkFFI.xcframework.zip`, and compute its checksum (`swift package compute-checksum blackhawkFFI.xcframework.zip`).
-2. Attach `blackhawkFFI.xcframework.zip` to a GitHub Release (`v0.3.0`) and update the `url` + `checksum` in [`Package.swift`](Package.swift), copying the generated `blackhawk.swift` wrapper into `swift/Sources/Blackhawk/`.
+2. Attach `blackhawkFFI.xcframework.zip` to a GitHub Release (`v0.4.0`) and update the `url` + `checksum` in [`Package.swift`](Package.swift), copying the generated `blackhawk.swift` wrapper into `swift/Sources/Blackhawk/`.
 3. Any iOS/macOS app can add `https://github.com/nighthawk-apps/blackhawk.git` directly in Xcode / `Package.swift`.
 
 ### 4. Publish for Android (Maven Central / GitHub Packages / JitPack AAR)

@@ -1,6 +1,5 @@
 /target
 crates/**/target
-Cargo.lock
 **/*.xcframework
 **/*.so
 **/*.a

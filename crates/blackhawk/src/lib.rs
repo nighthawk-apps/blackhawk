@@ -256,8 +256,8 @@ pub struct DrkBootstrapConfig {
     pub nym_socks_port: u16,
     /// Optional darkfid JSON-RPC for broadcast fallback only. Empty/`None` = LWD-only.
     pub darkfid_rpc_url: Option<String>,
-    /// When `true`, refuse supplemental trial-decrypt (UnifOMR-only).
-    /// Default is `true`. Turn off in Advanced Settings to receive from `drk`.
+    /// When `true`, opt into experimental UnifOMR v2 + Batch PIR (refuses trial-decrypt fallback).
+    /// Default is `false` (padded compact-block quick scanning via trial decryption).
     pub strict_omr_only: bool,
 }
 
@@ -308,9 +308,8 @@ impl DrkBootstrapConfig {
 /// duplicating ad-hoc, stringly-typed values.
 ///
 /// - `TrialDecrypt`: padded trial decryption. This is the default sync path.
-/// - `UnifOmr`: experimental UnifOMR. Used only when `strict_omr_only` is set.
-///   The client derives detection keys and the server runs homomorphic detection.
-///   Leave it off: it is slower and still buggy.
+/// - `UnifOmr`: optional opt-in UnifOMR v2 + Batch PIR. Used only when `strict_omr_only` is set.
+///   The client derives detection keys and the server runs BFV partial decryption.
 /// - `Unknown`: idle or not-yet-determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMethod {
@@ -1780,6 +1779,11 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("10.0.0.5"));
         assert!(!dbg.contains("user:pass"));
+        assert!(matches!(
+            validate_bootstrap(&cfg),
+            Err(DarkfiWalletNativeError::InvalidBootstrapConfig)
+        ));
+        cfg.darkfid_rpc_url = None;
         cfg.lightwallet_server_url = "https://[::1]:9067".into();
         cfg.lightwallet_tls_pin_sha256 = None;
         assert!(validate_bootstrap(&cfg).is_ok());

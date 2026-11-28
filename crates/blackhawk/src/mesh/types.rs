@@ -60,6 +60,7 @@ pub const FLAG_HAS_RECIPIENT: u8 = 0x01;
 pub const BLE_FORBIDDEN_LWD: &[&str] = &[
     "GetUnifOmrDigest",
     "FetchPirBatch",
+    "FetchPirBatchStream",
     "GetBlockRange",
     "GetNoteCommitments",
     "GetNullifiers",

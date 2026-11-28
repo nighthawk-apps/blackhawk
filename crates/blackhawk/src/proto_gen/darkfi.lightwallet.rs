@@ -9,6 +9,10 @@ pub struct BlockRange {
     /// End height, inclusive
     #[prost(uint32, tag = "2")]
     pub end_height: u32,
+    /// When true on GetCompactOutputBodies / GetCompactOutputsByFunc, omit `omr_clue` bytes
+    /// so trial-decrypt clients avoid downloading OMR clue data they do not inspect.
+    #[prost(bool, tag = "3")]
+    pub omit_omr_clues: bool,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct BlockHeight {
@@ -38,10 +42,38 @@ pub struct ChainTip {
     pub timestamp: u64,
     #[prost(uint32, tag = "4")]
     pub block_target: u32,
-    /// 32-byte blake3 previous header hash. Lets a subscriber see a rewind
+    /// 32-byte previous header hash. Set so a subscriber can see a rewind
     /// without a second RPC.
     #[prost(bytes = "vec", tag = "5")]
     pub prev_hash: ::prost::alloc::vec::Vec<u8>,
+}
+/// One Money output, without nullifiers or fee/value commitments.
+/// Block hash and prev_hash are repeated on every output in the block.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactOutputBody {
+    #[prost(uint32, tag = "1")]
+    pub height: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub prev_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub coin: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub encrypted_note: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub omr_clue: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub omr_metadata_enc: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub tx_hash: ::prost::alloc::vec::Vec<u8>,
+    /// MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
+    /// 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
+    /// 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
+    /// func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
+    /// caches left this field at proto3 default 0 ("unrecorded").
+    #[prost(uint32, tag = "9")]
+    pub func_code: u32,
 }
 /// A compact representation of a DarkFi block, stripped of ZK proofs and
 /// signatures. Contains only the data needed for wallet sync:
@@ -103,7 +135,11 @@ pub struct CompactOutput {
     /// LWD stores opaquely; cannot decrypt. Merged on block confirm.
     #[prost(bytes = "vec", tag = "6")]
     pub omr_metadata_enc: ::prost::alloc::vec::Vec<u8>,
-    /// MoneyFunction discriminant. Zero means the server did not record one.
+    /// MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
+    /// 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
+    /// 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
+    /// func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
+    /// caches left this field at proto3 default 0 ("unrecorded").
     #[prost(uint32, tag = "7")]
     pub func_code: u32,
 }
@@ -158,13 +194,14 @@ pub struct TreeState {
     /// state_root from the block header — clients verify tree_data hashes to this
     #[prost(bytes = "vec", tag = "4")]
     pub state_root: ::prost::alloc::vec::Vec<u8>,
-    /// Whether this is a persisted checkpoint (vs computed on-the-fly)
+    /// True when this row is a retained snapshot (1024-block boundary or the tip).
     #[prost(bool, tag = "5")]
     pub is_checkpoint: bool,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct CheckpointRequest {
-    /// Desired checkpoint height, or 0 for "latest available checkpoint"
+    /// Desired snapshot height. 0 means the latest retained snapshot (the tip).
+    /// Any other value selects the greatest snapshot with height <= this.
     #[prost(uint32, tag = "1")]
     pub preferred_height: u32,
 }
@@ -181,10 +218,10 @@ pub struct CheckpointSnapshot {
     /// Serialized Money Merkle tree at this height
     #[prost(bytes = "vec", tag = "4")]
     pub tree_data: ::prost::alloc::vec::Vec<u8>,
-    /// Serialized nullifier set (compact bloom or full set)
+    /// Empty in this version. Suffix spends come from GetNullifiers.
     #[prost(bytes = "vec", tag = "5")]
     pub nullifier_index: ::prost::alloc::vec::Vec<u8>,
-    /// Scan cursor value to seed after applying this snapshot
+    /// Snapshot height. Seeds the tree cursor only — not "notes decrypted".
     #[prost(uint32, tag = "6")]
     pub scan_cursor: u32,
     /// blake3 hash over (height LE || tree_data || nullifier_index) for integrity
@@ -219,45 +256,6 @@ pub struct OutputOmrClue {
     pub output_index: u32,
     #[prost(bytes = "vec", tag = "2")]
     pub omr_clue: ::prost::alloc::vec::Vec<u8>,
-}
-/// Output fields trial decrypt and the Money tree need. One row per coin.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CompactOutputBody {
-    #[prost(uint32, tag = "1")]
-    pub height: u32,
-    #[prost(bytes = "vec", tag = "2")]
-    pub hash: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "3")]
-    pub prev_hash: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "4")]
-    pub coin: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "5")]
-    pub encrypted_note: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "6")]
-    pub omr_clue: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "7")]
-    pub omr_metadata_enc: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "8")]
-    pub tx_hash: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint32, tag = "9")]
-    pub func_code: u32,
-}
-/// Server-chosen handle for a pooled detection key. Do not log `handle`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct DetectionKeyHandle {
-    #[prost(bytes = "vec", tag = "1")]
-    pub handle: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint64, tag = "2")]
-    pub expires_unix: u64,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PoolDigestRequest {
-    #[prost(bytes = "vec", tag = "1")]
-    pub handle: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint32, tag = "2")]
-    pub start_height: u32,
-    #[prost(uint32, tag = "3")]
-    pub end_height: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OmrClueRegistration {
@@ -345,6 +343,26 @@ pub struct LightInfo {
     #[prost(uint64, tag = "11")]
     pub tip_fetched_unix: u64,
 }
+/// Server-chosen handle for a pooled detection key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DetectionKeyHandle {
+    /// 32 bytes, chosen by the server. Not derived from the key.
+    #[prost(bytes = "vec", tag = "1")]
+    pub handle: ::prost::alloc::vec::Vec<u8>,
+    /// Unix seconds when the server drops this handle.
+    #[prost(uint64, tag = "2")]
+    pub expires_unix: u64,
+}
+/// Digest window for a pooled detection key. Height rules match GetUnifOmrDigest.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PoolDigestRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub handle: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub start_height: u32,
+    #[prost(uint32, tag = "3")]
+    pub end_height: u32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OmrDigestResponse {
     /// FHE encrypted digest containing the matching block heights.
@@ -367,11 +385,13 @@ pub struct OmrDigestResponse {
     #[prost(bytes = "vec", tag = "3")]
     pub slot_heights: ::prost::alloc::vec::Vec<u8>,
 }
-/// Client-streaming message for StreamDetectionKey.
+/// Client-streaming message for GetUnifOmrDigest and RegisterDetectionKey.
 /// The first chunk MUST carry the header fields (start/end height, key count).
 /// Subsequent chunks carry raw detection key bytes.  Multiple keys are sent
 /// sequentially: finish key 0's bytes, then key 1's bytes, etc.  Each key
 /// boundary is indicated by `key_done = true` on the last chunk of that key.
+/// RegisterDetectionKey ignores start_height and end_height; the digest range
+/// is PoolDigestRequest.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DetectionKeyChunk {
     /// Only set on the first chunk (header).  Ignored on subsequent chunks.
@@ -428,8 +448,9 @@ pub struct CluePublicKeyRegistration {
     /// (no stale-registration replay / clue-key pinning).
     #[prost(bytes = "vec", tag = "3")]
     pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
-    /// Client-chosen monotonic version (unix seconds). The server only replaces
-    /// an existing registration when key_version is strictly greater.
+    /// Monotonic version. Wallets send the constant 1. The server rejects 0,
+    /// rejects a lower version, replaces on a higher version, and accepts an
+    /// equal version only when the clue public key is unchanged.
     #[prost(uint64, tag = "4")]
     pub key_version: u64,
 }
@@ -446,7 +467,7 @@ pub struct CluePublicKey {
     /// payment-key Schnorr) before building a clue.
     #[prost(bytes = "vec", tag = "3")]
     pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
-    /// key_version from registration, or a plausible decoy timestamp.
+    /// key_version from registration, or 1 for a decoy entry.
     #[prost(uint64, tag = "4")]
     pub key_version: u64,
 }
@@ -461,14 +482,29 @@ pub struct BatchPirRequest {
     pub start_height: u32,
     #[prost(uint32, tag = "3")]
     pub end_height: u32,
-    /// Which u64-limb of the compact-block serialization to retrieve (0-based).
+    /// Which limb of the protobuf CompactBlock to retrieve (0-based). Limb 0 is the
+    /// byte length; limb i >= 1 is bytes [2(i-1), 2i) as a little-endian u16
+    /// (last chunk zero-padded), so every limb stays below the BFV plaintext modulus.
     #[prost(uint32, tag = "4")]
     pub limb_index: u32,
+    /// Number of consecutive limbs `[limb_index .. limb_index + limb_count)` for
+    /// FetchPirBatchStream. `0` is treated as `1`.
+    #[prost(uint32, tag = "5")]
+    pub limb_count: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BatchPirResponse {
     /// BFV ciphertext(s) encrypting the selected limb(s) / packed payload fragments.
     #[prost(bytes = "vec", repeated, tag = "1")]
+    pub payload_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BatchPirChunk {
+    /// 0-based limb column index corresponding to `BatchPirRequest.limb_index + k`.
+    #[prost(uint32, tag = "1")]
+    pub limb_index: u32,
+    /// BFV ciphertexts (one per stripe) encrypting this limb across the requested heights.
+    #[prost(bytes = "vec", repeated, tag = "2")]
     pub payload_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// Generated client implementations.
@@ -564,6 +600,8 @@ pub mod dark_fi_light_wallet_client {
         }
         /// Stream compact blocks in an inclusive height range [start, end].
         /// The server returns blocks in ascending height order.
+        /// Debugging and callers that still want fees and value commitments.
+        /// Not subject to the padded-bucket rule on GetNoteCommitments.
         pub async fn get_block_range(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockRange>,
@@ -589,6 +627,100 @@ pub mod dark_fi_light_wallet_client {
                     GrpcMethod::new(
                         "darkfi.lightwallet.DarkFiLightWallet",
                         "GetBlockRange",
+                    ),
+                );
+            self.inner.server_streaming(req, path, codec).await
+        }
+        /// One message per Money output in a padded block range (no nullifiers,
+        /// fees, or value commitments). Same padding rule as GetNoteCommitments.
+        /// Otherwise INVALID_ARGUMENT.
+        /// Nullifiers stay on GetNullifiers.
+        pub async fn get_compact_output_bodies(
+            &mut self,
+            request: impl tonic::IntoRequest<super::BlockRange>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::CompactOutputBody>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactOutputBodies",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetCompactOutputBodies",
+                    ),
+                );
+            self.inner.server_streaming(req, path, codec).await
+        }
+        /// Money outputs whose func_code matches. Used for token mints, which carry
+        /// no UnifOMR clue and are otherwise invisible to a strict scan.
+        pub async fn get_compact_outputs_by_func(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FuncBlockRange>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::CompactOutputBody>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactOutputsByFunc",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetCompactOutputsByFunc",
+                    ),
+                );
+            self.inner.server_streaming(req, path, codec).await
+        }
+        /// DAO mint, propose, vote, exec, and auth-transfer params with proofs removed.
+        pub async fn get_compact_dao_calls(
+            &mut self,
+            request: impl tonic::IntoRequest<super::BlockRange>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::CompactDaoCall>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactDaoCalls",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetCompactDaoCalls",
                     ),
                 );
             self.inner.server_streaming(req, path, codec).await
@@ -676,10 +808,10 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Subscribe to chain-tip notices as blocks are finalized.
-        /// The server streams ChainTip (not compact blocks). A slow client is not
-        /// dropped; the next tip it reads is compared with the last applied height
-        /// and any gap is filled by the normal padded sync.
+        /// Subscribe to chain tips. The server streams ChainTip when the poller
+        /// watch fires, not compact blocks. A slow client is left connected: an
+        /// unsent tip is skipped and the next tip the client reads covers the gap.
+        /// prev_hash lets the client see a rewind without a second RPC.
         pub async fn subscribe_blocks(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -741,6 +873,7 @@ pub mod dark_fi_light_wallet_client {
         /// Client streams the detection key(s) in ~1 MiB chunks, avoiding the need
         /// for a 160 MiB single-message gRPC limit.
         /// The first message MUST be a DetectionKeyChunk with header fields set.
+        /// Kept for clients that have not registered a pooled handle.
         pub async fn get_unif_omr_digest(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::DetectionKeyChunk>,
@@ -770,9 +903,11 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.client_streaming(req, path, codec).await
         }
-        /// Upload a detection key once per handle lifetime. The first chunk still
-        /// carries num_keys. start_height / end_height on the chunks are ignored;
-        /// the range belongs on PoolDigestRequest.
+        /// Upload a detection key once and receive a server-chosen handle.
+        /// Reuses DetectionKeyChunk. start_height and end_height on the chunks are
+        /// ignored; the digest range is PoolDigestRequest. The handle expires 24h
+        /// after registration. NOT_FOUND from GetUnifOmrDigestFromPool means
+        /// register again.
         pub async fn register_detection_key(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::DetectionKeyChunk>,
@@ -802,7 +937,9 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.client_streaming(req, path, codec).await
         }
-        /// Evaluate a previously registered detection key over a padded height window.
+        /// Digest for a previously registered detection key. Same evaluator and
+        /// height-window rules as GetUnifOmrDigest. NOT_FOUND if the handle is
+        /// missing or expired.
         pub async fn get_unif_omr_digest_from_pool(
             &mut self,
             request: impl tonic::IntoRequest<super::PoolDigestRequest>,
@@ -862,6 +999,37 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Streaming Batch PIR Fetch: evaluates `[limb_index, limb_index + limb_count)` in one
+        /// request so Round-2 retrieval finishes in 2 RPCs (length limb + bucketed body limbs).
+        pub async fn fetch_pir_batch_stream(
+            &mut self,
+            request: impl tonic::IntoRequest<super::BatchPirRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::BatchPirChunk>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirBatchStream",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "FetchPirBatchStream",
+                    ),
+                );
+            self.inner.server_streaming(req, path, codec).await
+        }
         /// Submit a signed transaction to the network via the backing darkfid node.
         pub async fn send_transaction(
             &mut self,
@@ -918,11 +1086,11 @@ pub mod dark_fi_light_wallet_client {
             self.inner.unary(req, path, codec).await
         }
         /// Get all note commitments (coins) added in a block range.
-        /// The range must be a padded bucket from pad_block_range:
+        /// The range must already be a padded bucket from pad_block_range:
         /// span = end-start+1 is a power of two of at least 1024 and at most
         /// max_range_per_request, or a bucket cut short at a tip within 64 blocks
         /// of the server's. end <= tip.
-        /// Clients drop heights outside the real scan window after receiving them.
+        /// Otherwise INVALID_ARGUMENT.
         pub async fn get_note_commitments(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockRange>,
@@ -953,8 +1121,7 @@ pub mod dark_fi_light_wallet_client {
             self.inner.server_streaming(req, path, codec).await
         }
         /// Get all nullifiers revealed in a block range.
-        /// Same padding rule as GetNoteCommitments. Clients drop heights outside
-        /// the real scan window before applying spends.
+        /// Same padded-bucket rule as GetNoteCommitments. Otherwise INVALID_ARGUMENT.
         pub async fn get_nullifiers(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockRange>,
@@ -984,101 +1151,12 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Stream per-output bodies for trial decrypt and the Money tree when PIR
-        /// fails. Same padding rule as GetNoteCommitments. Does not include fees
-        /// or value commitments; GetBlockRange remains for those.
-        pub async fn get_compact_output_bodies(
-            &mut self,
-            request: impl tonic::IntoRequest<super::BlockRange>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::CompactOutputBody>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactOutputBodies",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetCompactOutputBodies",
-                    ),
-                );
-            self.inner.server_streaming(req, path, codec).await
-        }
-        /// Money outputs whose func_code matches. Token mints have no UnifOMR clue.
-        pub async fn get_compact_outputs_by_func(
-            &mut self,
-            request: impl tonic::IntoRequest<super::FuncBlockRange>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::CompactOutputBody>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactOutputsByFunc",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetCompactOutputsByFunc",
-                    ),
-                );
-            self.inner.server_streaming(req, path, codec).await
-        }
-        /// DAO calls with proofs removed.
-        pub async fn get_compact_dao_calls(
-            &mut self,
-            request: impl tonic::IntoRequest<super::BlockRange>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::CompactDaoCall>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactDaoCalls",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetCompactDaoCalls",
-                    ),
-                );
-            self.inner.server_streaming(req, path, codec).await
-        }
-        /// Get the Merkle tree state snapshot at a given height.
-        /// Currently tip-only. Historical heights return FAILED_PRECONDITION
-        /// (checkpoints are not retained on disk).
+        /// Get the Merkle tree state at a height.
+        /// Served when `height` is the chain tip or a retained snapshot (every 1024
+        /// blocks, plus the current tip). is_checkpoint is true for those rows.
+        /// Any other height is FAILED_PRECONDITION; the status text includes the
+        /// greatest stored snapshot height <= the request. Fetch the tree with
+        /// GetCheckpointSnapshot.
         pub async fn get_tree_state(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockHeight>,
@@ -1105,11 +1183,14 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Get a checkpoint snapshot for instant wallet restore.
-        /// preferred_height 0 asks for the latest snapshot. Any other value asks
-        /// for the greatest snapshot whose height is <= preferred_height.
-        /// The server streams the snapshot (tree + cursor) in 1 MiB chunks.
-        /// scan_cursor is the tree position, not "notes decrypted".
+        /// Stream a retained Money-tree snapshot for wallet restore.
+        /// preferred_height == 0 selects the latest snapshot (the tip).
+        /// Otherwise the greatest snapshot whose height is <= preferred_height.
+        /// NOT_FOUND when no such snapshot exists.
+        /// nullifier_index is empty; spends in the suffix come from GetNullifiers.
+        /// scan_cursor is the snapshot height (tree position, not "notes decrypted").
+        /// Chunks are at most 1 MiB of tree_data. snapshot_hash is
+        /// blake3(height LE || tree_data || nullifier_index).
         pub async fn get_checkpoint_snapshot(
             &mut self,
             request: impl tonic::IntoRequest<super::CheckpointRequest>,

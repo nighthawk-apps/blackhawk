@@ -1070,6 +1070,27 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
     }
 
+    #[cfg(test)]
+    async fn socks_auth_greeting(c: &mut TcpStream) {
+        c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut greet = [0u8; 2];
+        c.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x02]);
+        let auth = crate::transport_manager::current_socks_auth();
+        let u = auth.username.as_bytes();
+        let p = auth.password.as_bytes();
+        let mut auth_req = Vec::with_capacity(3 + u.len() + p.len());
+        auth_req.push(0x01);
+        auth_req.push(u.len() as u8);
+        auth_req.extend_from_slice(u);
+        auth_req.push(p.len() as u8);
+        auth_req.extend_from_slice(p);
+        c.write_all(&auth_req).await.unwrap();
+        let mut auth_reply = [0u8; 2];
+        c.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [0x01, 0x00]);
+    }
+
     #[tokio::test]
     async fn socks_rejects_onion_without_dialling() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1079,10 +1100,7 @@ mod tests {
             handle_socks_conn(s).await
         });
         let mut c = TcpStream::connect(addr).await.unwrap();
-        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-        let mut greet = [0u8; 2];
-        c.read_exact(&mut greet).await.unwrap();
-        assert_eq!(greet, [0x05, 0x00]);
+        socks_auth_greeting(&mut c).await;
         let host = b"abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefab.onion";
         let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
         req.extend_from_slice(host);
@@ -1103,9 +1121,7 @@ mod tests {
             handle_socks_conn(s).await
         });
         let mut c = TcpStream::connect(addr).await.unwrap();
-        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-        let mut greet = [0u8; 2];
-        c.read_exact(&mut greet).await.unwrap();
+        socks_auth_greeting(&mut c).await;
         let host = b"abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefab.onion.";
         let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
         req.extend_from_slice(host);

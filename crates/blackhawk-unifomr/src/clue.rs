@@ -1,5 +1,17 @@
+/* This file is part of Nighthawk Apps (https://nighthawkapps.com)
+ *
+ * Copyright (C) 2026 Nighthawk Apps
+ * Licensed under the MIT License.
+ *
+ * UnifOMR v2 RLWE clue cryptography (ePrint 2026/910 Param2):
+ *   - Sparse ternary secret & randomness (h = 80) with NTT polynomial mul
+ *   - Truncated `b` (\ell = 2) -> 2,573-byte clues via 20-bit bit-packing
+ *   - Seed-compressed public keys (`a_seed || b`) -> 2,596 bytes
+ */
+
+use crate::ntt::{ntt_1024, pack_20bit, unpack_20bit};
 use crate::params::{
-    read_u16_le, read_u64_le, CLUE_H, CLUE_N, CLUE_Q, CLUE_VERSION, SCHEME_UNIFOMR,
+    read_u16_le, CLUE_ELL, CLUE_H, CLUE_N, CLUE_Q, CLUE_VERSION, SCHEME_UNIFOMR,
     UNIFOMR_CLUE_DOMAIN, UNIFOMR_DET_DOMAIN, UNIFOMR_MAX_CLUE_SIZE,
 };
 use rand::rngs::StdRng;
@@ -7,15 +19,21 @@ use rand::{rng, CryptoRng, RngCore, SeedableRng};
 use std::sync::OnceLock;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Exact wire byte length of a UnifOMR v2 clue: 4 header + 2560 `a` + 5 `b` + 4 checksum.
+pub const CLUE_WIRE_LEN: usize = 4 + (CLUE_N * 20).div_ceil(8) + (CLUE_ELL * 20).div_ceil(8) + 4;
+
+/// Exact wire byte length of a UnifOMR v2 clue public key: 4 header + 32 `a_seed` + 2560 `b`.
+pub const CLUE_PK_WIRE_LEN: usize = 4 + 32 + (CLUE_N * 20).div_ceil(8);
+
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct RlweSecretKey {
-    /// Coefficients in (-q/2, q/2], sparse ternary-ish with weight <= CLUE_H.
+    /// Sparse ternary coefficients in {-1, 0, +1} with Hamming weight CLUE_H.
     coeffs: Vec<i64>,
 }
 
 #[derive(Clone)]
 pub struct RlwePublicKey {
-    pub a: Vec<u64>,
+    pub a_seed: [u8; 32],
     pub b: Vec<u64>,
 }
 
@@ -42,7 +60,7 @@ fn gauss_sigma_half_cdt() -> &'static [f64; 4] {
     })
 }
 
-/// Sample discrete Gaussian, σ = 0.5.
+/// Sample discrete Gaussian, sigma = 0.5.
 pub fn sample_gaussian_sigma_half<R: RngCore>(rng: &mut R) -> i64 {
     let cdt = gauss_sigma_half_cdt();
     let u = (rng.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
@@ -66,16 +84,13 @@ pub fn sample_gaussian_sigma_half<R: RngCore>(rng: &mut R) -> i64 {
     }
 }
 
-fn mod_q(x: i64) -> u64 {
-    let q = CLUE_Q as i64;
-    let mut r = x % q;
-    if r < 0 {
-        r += q;
-    }
-    r as u64
+#[inline]
+pub(crate) fn mod_q(x: i64) -> u64 {
+    x.rem_euclid(CLUE_Q as i64) as u64
 }
 
-fn center_lift(u: u64) -> i64 {
+#[inline]
+pub(crate) fn center_lift(u: u64) -> i64 {
     let q = CLUE_Q as i64;
     let v = u as i64;
     if v > q / 2 {
@@ -85,32 +100,47 @@ fn center_lift(u: u64) -> i64 {
     }
 }
 
-#[allow(clippy::needless_range_loop)]
-fn poly_mul_mod(a: &[u64], s: &[i64]) -> Vec<u64> {
-    let n = a.len();
-    let mut out = vec![0i128; n];
-    for i in 0..n {
-        let ai = a[i] as i128;
-        if ai == 0 {
-            continue;
-        }
-        for j in 0..n {
-            let sj = s[j];
-            if sj == 0 {
-                continue;
-            }
-            let exp = i + j;
-            let term = ai * (sj as i128);
-            if exp < n {
-                out[exp] += term;
-            } else {
-                out[exp - n] -= term;
+pub(crate) fn sample_sparse_ternary<R: RngCore + CryptoRng>(
+    dim: usize,
+    weight: usize,
+    rng: &mut R,
+) -> Vec<i64> {
+    let mut coeffs = vec![0i64; dim];
+    let mut idxs: Vec<usize> = (0..dim).collect();
+    for i in 0..weight.min(dim) {
+        let j = i + (rng.next_u32() as usize) % (dim - i);
+        idxs.swap(i, j);
+        coeffs[idxs[i]] = if rng.next_u32().is_multiple_of(2) {
+            1
+        } else {
+            -1
+        };
+    }
+    coeffs
+}
+
+/// Deterministically expand uniform ring polynomial `a` in `[0, q)` from a 32-byte seed.
+pub fn expand_a_from_seed(seed: &[u8; 32]) -> Vec<u64> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DarkFi-UnifOMR-PK-A-v2");
+    h.update(seed);
+    let mut reader = h.finalize_xof();
+    let mut a = Vec::with_capacity(CLUE_N);
+    let mut buf = [0u8; 4096];
+    let limit = u32::MAX - (u32::MAX % (CLUE_Q as u32));
+    while a.len() < CLUE_N {
+        reader.fill(&mut buf);
+        for chunk in buf.chunks_exact(4) {
+            let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if v < limit {
+                a.push((v as u64) % CLUE_Q);
+                if a.len() == CLUE_N {
+                    break;
+                }
             }
         }
     }
-    out.into_iter()
-        .map(|x| mod_q(x.rem_euclid(CLUE_Q as i128) as i64))
-        .collect()
+    a
 }
 
 impl RlweSecretKey {
@@ -119,18 +149,9 @@ impl RlweSecretKey {
     }
 
     pub fn random<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
-        let mut coeffs = vec![0i64; CLUE_N];
-        let mut idxs: Vec<usize> = (0..CLUE_N).collect();
-        for i in 0..CLUE_H {
-            let j = i + (rng.next_u32() as usize) % (CLUE_N - i);
-            idxs.swap(i, j);
-            coeffs[idxs[i]] = if rng.next_u32().is_multiple_of(2) {
-                1
-            } else {
-                -1
-            };
+        Self {
+            coeffs: sample_sparse_ternary(CLUE_N, CLUE_H, rng),
         }
-        Self { coeffs }
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
@@ -139,55 +160,53 @@ impl RlweSecretKey {
     }
 
     pub fn decrypt_error(&self, ct: &RlweCiphertext) -> Vec<i64> {
-        if ct.a.len() != CLUE_N || ct.b.len() != CLUE_N {
+        if ct.a.len() != CLUE_N || ct.b.is_empty() || ct.b.len() > CLUE_N {
             return Vec::new();
         }
-        let as_ = poly_mul_mod(&ct.a, &self.coeffs);
-        (0..CLUE_N)
+        let as_ = ntt_1024().mul_mod_signed(&ct.a, &self.coeffs);
+        (0..ct.b.len())
             .map(|i| center_lift(mod_q(center_lift(ct.b[i]) - center_lift(as_[i]))))
             .collect()
     }
 }
 
 impl RlwePublicKey {
+    /// Expand public polynomial `a` on demand from `a_seed`.
+    pub fn expand_a(&self) -> Vec<u64> {
+        expand_a_from_seed(&self.a_seed)
+    }
+
     pub fn from_secret<R: RngCore + CryptoRng>(sk: &RlweSecretKey, rng: &mut R) -> Self {
-        let a: Vec<u64> = (0..CLUE_N).map(|_| rng.next_u64() % CLUE_Q).collect();
+        let mut a_seed = [0u8; 32];
+        rng.fill_bytes(&mut a_seed);
+        let a = expand_a_from_seed(&a_seed);
         let e: Vec<i64> = (0..CLUE_N)
             .map(|_| sample_gaussian_sigma_half(rng))
             .collect();
-        let as_ = poly_mul_mod(&a, &sk.coeffs);
+        let as_ = ntt_1024().mul_mod_signed(&a, &sk.coeffs);
         let b: Vec<u64> = (0..CLUE_N)
             .map(|i| mod_q(center_lift(as_[i]) + e[i]))
             .collect();
-        Self { a, b }
+        Self { a_seed, b }
     }
 
+    /// Generate a UnifOMR v2 clue encrypting `0^{\ell}` with `h_tilde = CLUE_H = 80`.
     pub fn encrypt_zeros<R: RngCore + CryptoRng>(&self, rng: &mut R) -> RlweCiphertext {
-        let mut u = vec![0i64; CLUE_N];
-        let h = CLUE_H / 2;
-        let mut idxs: Vec<usize> = (0..CLUE_N).collect();
-        for i in 0..h {
-            let j = i + (rng.next_u32() as usize) % (CLUE_N - i);
-            idxs.swap(i, j);
-            u[idxs[i]] = if rng.next_u32().is_multiple_of(2) {
-                1
-            } else {
-                -1
-            };
-        }
-        let e1: Vec<i64> = (0..CLUE_N)
-            .map(|_| sample_gaussian_sigma_half(rng))
-            .collect();
-        let e2: Vec<i64> = (0..CLUE_N)
-            .map(|_| sample_gaussian_sigma_half(rng))
-            .collect();
-        let bu = poly_mul_mod(&self.b, &u);
-        let au = poly_mul_mod(&self.a, &u);
-        let b: Vec<u64> = (0..CLUE_N)
-            .map(|i| mod_q(center_lift(bu[i]) + e1[i]))
-            .collect();
+        let u = sample_sparse_ternary(CLUE_N, CLUE_H, rng);
+        let pk_a = self.expand_a();
+        let bu = ntt_1024().mul_mod_signed(&self.b, &u);
+        let au = ntt_1024().mul_mod_signed(&pk_a, &u);
         let a: Vec<u64> = (0..CLUE_N)
-            .map(|i| mod_q(center_lift(au[i]) + e2[i]))
+            .map(|i| {
+                let e2 = sample_gaussian_sigma_half(rng);
+                mod_q(center_lift(au[i]) + e2)
+            })
+            .collect();
+        let b: Vec<u64> = (0..CLUE_ELL)
+            .map(|i| {
+                let e1 = sample_gaussian_sigma_half(rng);
+                mod_q(center_lift(bu[i]) + e1)
+            })
             .collect();
         RlweCiphertext { a, b }
     }
@@ -195,23 +214,21 @@ impl RlwePublicKey {
 
 pub fn serialize_clue(ct: &RlweCiphertext) -> Vec<u8> {
     let n = ct.a.len();
-    let mut body = Vec::with_capacity(3 + 2 + 16 * n);
+    let ell = ct.b.len();
+    let mut body = Vec::with_capacity(CLUE_WIRE_LEN);
     body.push(CLUE_VERSION);
     body.push(SCHEME_UNIFOMR);
     body.extend_from_slice(&(n as u16).to_le_bytes());
-    for x in &ct.a {
-        body.extend_from_slice(&x.to_le_bytes());
-    }
-    for x in &ct.b {
-        body.extend_from_slice(&x.to_le_bytes());
-    }
+    pack_20bit(&ct.a, &mut body);
+    debug_assert_eq!(ell, CLUE_ELL);
+    pack_20bit(&ct.b, &mut body);
     let hash = blake3::hash(&body);
     body.extend_from_slice(&hash.as_bytes()[..4]);
     body
 }
 
 pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
-    if bytes.len() < 7 {
+    if bytes.len() < 8 {
         return Err("clue too short".into());
     }
     if bytes[0] != CLUE_VERSION {
@@ -221,13 +238,12 @@ pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
         return Err(format!("not UnifOMR clue (scheme {:02x})", bytes[1]));
     }
     let n = read_u16_le(bytes, 2)? as usize;
-    if n == 0 || n > 4096 {
-        return Err(format!("invalid clue n={n}"));
+    if n != CLUE_N {
+        return Err(format!("invalid clue n={n} (expected {CLUE_N})"));
     }
-    let expected = 4 + 16 * n + 4;
-    if bytes.len() != expected {
+    if bytes.len() != CLUE_WIRE_LEN {
         return Err(format!(
-            "clue length {} != expected {expected}",
+            "clue length {} != expected {CLUE_WIRE_LEN}",
             bytes.len()
         ));
     }
@@ -236,29 +252,14 @@ pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
     if &blake3::hash(body).as_bytes()[..4] != expect {
         return Err("clue checksum mismatch".into());
     }
-    let mut a = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    let mut off = 4usize;
-    for _ in 0..n {
-        let v = read_u64_le(bytes, off)?;
-        if v >= CLUE_Q {
-            return Err("pk coeff out of range".into());
-        }
-        a.push(v);
-        off += 8;
-    }
-    for _ in 0..n {
-        let v = read_u64_le(bytes, off)?;
-        if v >= CLUE_Q {
-            return Err("pk coeff out of range".into());
-        }
-        b.push(v);
-        off += 8;
-    }
+    let a_bytes = (CLUE_N * 20).div_ceil(8);
+    let b_bytes = (CLUE_ELL * 20).div_ceil(8);
+    let a = unpack_20bit(&bytes[4..4 + a_bytes], CLUE_N)?;
+    let b = unpack_20bit(&bytes[4 + a_bytes..4 + a_bytes + b_bytes], CLUE_ELL)?;
     Ok(RlweCiphertext { a, b })
 }
 
-/// Parse and LWEmongrass-validate a UnifOMR RLWE clue in a single pass.
+/// Parse and LWEmongrass-validate a UnifOMR v2 RLWE clue in a single pass.
 pub fn parse_and_validate_clue(clue: &[u8]) -> Result<RlweCiphertext, String> {
     if clue.is_empty() {
         return Err("Clue cannot be empty".into());
@@ -270,10 +271,11 @@ pub fn parse_and_validate_clue(clue: &[u8]) -> Result<RlweCiphertext, String> {
         ));
     }
     let ct = deserialize_clue(clue)?;
-    if ct.a.len() != CLUE_N || ct.b.len() != CLUE_N {
+    if ct.a.len() != CLUE_N || ct.b.len() != CLUE_ELL {
         return Err(format!(
-            "Unexpected clue dimension {} (expected {CLUE_N})",
-            ct.a.len()
+            "Unexpected clue dimensions ({}, {}) (expected ({CLUE_N}, {CLUE_ELL}))",
+            ct.a.len(),
+            ct.b.len()
         ));
     }
     for x in ct.a.iter().chain(ct.b.iter()) {
@@ -329,16 +331,12 @@ pub fn build_omr_clue_from_pk(pk: &RlwePublicKey) -> Vec<u8> {
 }
 
 pub fn serialize_public_key(pk: &RlwePublicKey) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + 16 * CLUE_N);
+    let mut out = Vec::with_capacity(CLUE_PK_WIRE_LEN);
     out.push(CLUE_VERSION);
     out.push(SCHEME_UNIFOMR);
     out.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
-    for x in &pk.a {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    for x in &pk.b {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
+    out.extend_from_slice(&pk.a_seed);
+    pack_20bit(&pk.b, &mut out);
     out
 }
 
@@ -353,29 +351,16 @@ pub fn deserialize_public_key(bytes: &[u8]) -> Result<RlwePublicKey, String> {
     if n != CLUE_N {
         return Err(format!("pk n={n}, expected {CLUE_N}"));
     }
-    if bytes.len() != 4 + 16 * n {
-        return Err("bad pk length".into());
+    if bytes.len() != CLUE_PK_WIRE_LEN {
+        return Err(format!(
+            "bad pk length {} (expected {CLUE_PK_WIRE_LEN})",
+            bytes.len()
+        ));
     }
-    let mut a = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    let mut off = 4usize;
-    for _ in 0..n {
-        let v = read_u64_le(bytes, off)?;
-        if v >= CLUE_Q {
-            return Err("pk coeff out of range".into());
-        }
-        a.push(v);
-        off += 8;
-    }
-    for _ in 0..n {
-        let v = read_u64_le(bytes, off)?;
-        if v >= CLUE_Q {
-            return Err("pk coeff out of range".into());
-        }
-        b.push(v);
-        off += 8;
-    }
-    Ok(RlwePublicKey { a, b })
+    let mut a_seed = [0u8; 32];
+    a_seed.copy_from_slice(&bytes[4..36]);
+    let b = unpack_20bit(&bytes[36..], n)?;
+    Ok(RlwePublicKey { a_seed, b })
 }
 
 pub fn clue_keypair_from_wallet(

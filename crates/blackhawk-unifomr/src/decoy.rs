@@ -15,9 +15,9 @@ pub const OWNERSHIP_PROOF_WIRE_LEN: usize = 128;
 /// Clue-key version sent with every registration.
 pub const CLUE_KEY_VERSION: u64 = 1;
 
-/// Fixed wire length of a serialized UnifOMR clue public key.
+/// Fixed wire length of a serialized UnifOMR clue public key (`v2` = 4 B header + 32 B seed_a + 2560 B packed b).
 pub fn clue_public_key_wire_len() -> usize {
-    4 + 16 * CLUE_N
+    4 + 32 + (CLUE_N * 20).div_ceil(8)
 }
 
 /// Deterministic decoy clue PK for an unregistered payment pubkey.

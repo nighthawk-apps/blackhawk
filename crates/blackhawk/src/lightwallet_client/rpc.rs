@@ -699,6 +699,7 @@ impl LightwalletClient {
             let request = lightwallet_proto::BlockRange {
                 start_height: request_start,
                 end_height: request_end,
+                omit_omr_clues: false,
             };
 
             let mut stream = match client
@@ -843,6 +844,7 @@ impl LightwalletClient {
                     lightwallet_proto::BlockRange {
                         start_height,
                         end_height,
+                        omit_omr_clues: false,
                     },
                     timeout,
                 ))
@@ -898,6 +900,7 @@ impl LightwalletClient {
                     lightwallet_proto::BlockRange {
                         start_height,
                         end_height,
+                        omit_omr_clues: false,
                     },
                     timeout,
                 ))
@@ -1366,6 +1369,7 @@ impl LightwalletClient {
                     lightwallet_proto::BlockRange {
                         start_height,
                         end_height,
+                        omit_omr_clues: true,
                     },
                     timeout,
                 ))
@@ -1479,6 +1483,7 @@ impl LightwalletClient {
                     lightwallet_proto::BlockRange {
                         start_height,
                         end_height,
+                        omit_omr_clues: false,
                     },
                     timeout,
                 ))
@@ -1802,6 +1807,7 @@ impl LightwalletClient {
                         start_height,
                         end_height,
                         limb_index,
+                        limb_count: 1,
                     },
                     timeout,
                 ))
@@ -1817,6 +1823,60 @@ impl LightwalletClient {
                 }
             };
             Ok(resp.into_inner().payload_ciphertexts)
+        })
+        .await
+    }
+
+    /// Streaming Round-2 Batch PIR: fetches limbs `[limb_index, limb_index + limb_count)` in 1 RPC.
+    pub async fn fetch_pir_batch_stream(
+        &self,
+        query_ciphertexts: Vec<Vec<u8>>,
+        start_height: u32,
+        end_height: u32,
+        limb_index: u32,
+        limb_count: u32,
+    ) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+        let timeout = self.stream_rpc_timeout().max(Duration::from_secs(120));
+        async_compat::Compat::new(async {
+            let channel = self.connect_channel().await?;
+            let mut client = lwd_client(channel);
+            let mut stream = match client
+                .fetch_pir_batch_stream(self.timed_request(
+                    lightwallet_proto::BatchPirRequest {
+                        query_ciphertexts,
+                        start_height,
+                        end_height,
+                        limb_index,
+                        limb_count,
+                    },
+                    timeout,
+                ))
+                .await
+            {
+                Ok(resp) => resp.into_inner(),
+                Err(status) => {
+                    if status.code() == tonic::Code::Unimplemented {
+                        return Err("FetchPirBatchStream UNIMPLEMENTED".to_string());
+                    }
+                    return Err(self
+                        .handle_rpc_status("FetchPirBatchStream RPC", status)
+                        .await);
+                }
+            };
+            let mut out = Vec::with_capacity(limb_count as usize);
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => out.push((chunk.limb_index, chunk.payload_ciphertexts)),
+                    Ok(None) => break,
+                    Err(status) => {
+                        return Err(self
+                            .handle_rpc_status("FetchPirBatchStream stream", status)
+                            .await);
+                    }
+                }
+            }
+            self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
+            Ok(out)
         })
         .await
     }

@@ -144,9 +144,9 @@ pub(super) async fn trial_decrypt_range(
         all_money_note_secrets(&wallet).await.unwrap_or_default()
     };
 
-    // One secret load and one tree load per 500-block window. The next
-    // window's bodies are fetched while this window is applied.
-    const BATCH_SIZE: u32 = 500;
+    // One secret load and one tree load per 1024-block bucket so trial-decrypt
+    // fetches align 1:1 with server padded-range buckets.
+    const BATCH_SIZE: u32 = 1024;
     let mut batch_start = start;
     let mut pending: Option<TrialBatch> = None;
     let mut cursor = start;
@@ -245,9 +245,8 @@ pub(super) async fn try_trial_decryption_sync(
         return Ok(());
     }
 
-    // Chunk the range — requesting the entire tip in one RPC often breaks the
-    // gRPC stream ("connection lost") on long testnets.
-    const MAX_TRIAL_WINDOW: u32 = 500;
+    // Align trial-decrypt scan windows with 1024-block padded server buckets.
+    const MAX_TRIAL_WINDOW: u32 = 1024;
     let birthday = sync_engine.birthday_height();
     let (td_start, window_end) =
         trial_decrypt_window_bounds(scanned, birthday, tip, MAX_TRIAL_WINDOW);

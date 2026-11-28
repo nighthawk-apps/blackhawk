@@ -1,75 +1,235 @@
+/* This file is part of Nighthawk Apps (https://nighthawkapps.com)
+ *
+ * Copyright (C) 2026 Nighthawk Apps
+ * Licensed under the MIT License.
+ *
+ * UnifOMR v2 BFV Partial-Decryption Detector (ePrint 2026/910 Param2):
+ *   - Sparse ternary BFV secret key (h_BFV = 128)
+ *   - Seed-compressed raw-NTT detection key (30.03 MiB vs 120 MiB)
+ *   - Amortized clue-window precomputation (PreparedClueWindow)
+ *   - Single-modulus Q_0 ~= 2^60 dot_product + ModSW to q (40 KiB/chunk digest)
+ *   - Fast NTT client decryption in Z_q[X]/(X^D + 1)
+ */
+
 use crate::clue::{
-    clue_keypair_from_wallet, derive_det_seed, deserialize_clue, validate_unifomr_clue,
-    RlweCiphertext, RlweSecretKey,
+    clue_keypair_from_wallet, derive_det_seed, deserialize_clue, sample_sparse_ternary,
+    validate_unifomr_clue, RlweCiphertext, RlweSecretKey,
+};
+use crate::ntt::{
+    center_u64_to_i64, mod_inv, ntt_4096, pack_20bit, pack_60bit, packed_60bit_len, unpack_20bit,
+    unpack_60bit,
 };
 use crate::params::{
-    bfv_params, read_u16_le, read_u32_le, ClueNote, OmrError, CLUE_N, CLUE_PLAINTEXT_BITS,
-    DIGEST_FORMAT_VERSION, MAX_OMR_MESSAGES, R_PRIME, SCHEME_UNIFOMR,
+    bfv_params, read_u16_le, read_u32_le, ClueNote, OmrError, BFV_DEGREE, BFV_SK_HAMMING_WEIGHT,
+    CLUE_ELL, CLUE_N, CLUE_Q, DET_KEY_VERSION, DIGEST_FORMAT_VERSION, MAX_OMR_MESSAGES, R_PRIME,
+    SCHEME_UNIFOMR, UNIFOMR_SCHEME_NAME,
 };
-use fhe::bfv::{BfvParameters, Ciphertext, Encoding, Plaintext, PublicKey, SecretKey};
-use fhe_traits::{
-    DeserializeParametrized, FheDecoder, FheDecrypter, FheEncoder, FheEncrypter, Serialize,
-};
+use fhe::bfv::{BfvParameters, Ciphertext, Encoding, Plaintext, SecretKey};
+use fhe_math::rq::traits::TryConvertFrom;
+use fhe_math::rq::{dot_product, Context, Poly, Representation};
+use fhe_traits::{DeserializeParametrized, FheEncoder};
 use rand::rngs::StdRng;
-use rand::{rng, SeedableRng};
+use rand::{rng, RngCore, SeedableRng};
+use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const MIN_RESPONSE_TIME: Duration = Duration::from_millis(100);
+const DET_KEY_HEADER_LEN: usize = 7;
 
+/// Encode sparse ternary BFV key into `SecretKeyProto { repeated sint64 coeffs = 1; }` bytes.
+fn encode_bfv_secret_key_proto(coeffs: &[i64]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(coeffs.len() + 64);
+    for &c in coeffs {
+        let zz = ((c << 1) ^ (c >> 63)) as u64;
+        let mut v = zz;
+        while v >= 0x80 {
+            payload.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        payload.push(v as u8);
+    }
+    let mut out = Vec::with_capacity(1 + 5 + payload.len());
+    out.push(0x0A); // field 1, wire type 2 (length-delimited packed sint64)
+    let mut len = payload.len();
+    while len >= 0x80 {
+        out.push((len as u8) | 0x80);
+        len >>= 7;
+    }
+    out.push(len as u8);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Client-side UnifOMR v2 state (holds `det_sk` and `clue_sk`).
+#[derive(ZeroizeOnDrop)]
 pub struct UnifOmrClient {
+    #[zeroize(skip)]
     pub det_sk: SecretKey,
-    pub det_pk: PublicKey,
+    det_sk_coeffs: Vec<i64>,
     pub clue_sk: RlweSecretKey,
+    #[zeroize(skip)]
     pub params: Arc<BfvParameters>,
+}
+
+/// Server-ready parsed detection key (all 1024 ciphertexts directly in level-0 NTT form).
+pub struct ParsedDetectionKey {
+    pub network: u8,
+    b_polys: Vec<Poly>,
+    a_polys: Vec<Poly>,
+}
+
+impl ParsedDetectionKey {
+    /// Approximate heap memory held by the expanded level-0 NTT polynomials (~64 MiB).
+    pub fn approx_bytes(&self) -> usize {
+        (self.b_polys.len() + self.a_polys.len()) * BFV_DEGREE * std::mem::size_of::<u64>()
+    }
+}
+
+/// Precomputed BFV-NTT clue matrix for one chunk of up to `D = 4096` messages.
+pub struct PreparedClueChunk {
+    /// For each bit `k in 0..CLUE_ELL`, `a_polys_ntt[k][j]` is centered `X^{D}` poly in NTT.
+    a_polys_ntt: Vec<Vec<Poly>>,
+    /// For each bit `k in 0..CLUE_ELL`, `b_pts[k]` encodes `clue.b[k]` (or `q/2` for padding).
+    b_pts: Vec<Plaintext>,
+}
+
+/// Amortized clue-window representation reused across all users evaluating the same block range.
+pub struct PreparedClueWindow {
+    chunks: Vec<PreparedClueChunk>,
+    message_count: usize,
+}
+
+impl PreparedClueWindow {
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.message_count
+    }
+
+    /// Approximate heap bytes held by this prepared window.
+    pub fn approx_bytes(&self) -> usize {
+        let per_poly = BFV_DEGREE * std::mem::size_of::<u64>();
+        self.chunks.len() * CLUE_ELL * CLUE_N * per_poly
+    }
+}
+
+/// Derive `delta = (-t)^{-1} mod Q_0` and `q_mod_t = Q_0 % t` matching `fhe::bfv::Plaintext::to_poly`.
+fn scalar_pt_factor(q0: u64, t: u64) -> Result<(u64, u64), String> {
+    let q_mod_t = q0 % t;
+    let neg_t = q0 - (t % q0);
+    let delta = mod_inv(neg_t, q0).ok_or_else(|| "plaintext modulus not coprime to Q_0".to_string())?;
+    Ok((q_mod_t, delta))
+}
+
+#[inline]
+fn mod_switch_q0_to_q(coeffs: &[u64], q0: u64) -> Vec<u64> {
+    let q = CLUE_Q as u128;
+    let q0_u = q0 as u128;
+    let half_q0 = q0_u >> 1;
+    coeffs
+        .iter()
+        .map(|&c| (((c as u128 * q + half_q0) / q0_u) % q) as u64)
+        .collect()
 }
 
 impl UnifOmrClient {
     pub fn from_wallet(wallet_secret: &[u8], network: u8) -> Result<Self, String> {
         let (clue_sk, _) = clue_keypair_from_wallet(wallet_secret, network)?;
-        let det_seed = zeroize::Zeroizing::new(derive_det_seed(wallet_secret, network)?);
+        let det_seed = Zeroizing::new(derive_det_seed(wallet_secret, network)?);
         let mut r = StdRng::from_seed(*det_seed);
         let params = bfv_params()?;
-        let det_sk = SecretKey::random(&params, &mut r);
-        let det_pk = PublicKey::new(&det_sk, &mut r);
+        let det_sk_coeffs = sample_sparse_ternary(params.degree(), BFV_SK_HAMMING_WEIGHT, &mut r);
+        let proto = Zeroizing::new(encode_bfv_secret_key_proto(&det_sk_coeffs));
+        let det_sk = SecretKey::from_bytes(&proto, &params)
+            .map_err(|e| format!("construct sparse BFV secret key: {e:?}"))?;
         Ok(Self {
             det_sk,
-            det_pk,
+            det_sk_coeffs,
             clue_sk,
             params,
         })
     }
 
+    /// Build seed-compressed raw-NTT v3 detection key (`30.03 MiB`).
     pub fn build_detection_key(&self, network: u8) -> Result<Vec<u8>, String> {
-        let mut r = rng();
-        let t = self.params.plaintext();
         let degree = self.params.degree();
-        let mut out = Vec::new();
-        out.push(0x02);
+        let t = self.params.plaintext();
+        let q0 = self.params.moduli()[0];
+        let ctx0 = self
+            .params
+            .context_at_level(0)
+            .map_err(|e| format!("det key context: {e:?}"))?;
+        let (q_mod_t, delta) = scalar_pt_factor(q0, t)?;
+
+        let mut s_ntt = Zeroizing::new(
+            Poly::try_convert_from(
+                self.det_sk_coeffs.as_slice(),
+                ctx0,
+                false,
+                Representation::PowerBasis,
+            )
+            .map_err(|e| format!("convert BFV sk: {e:?}"))?,
+        );
+        s_ntt.change_representation(Representation::Ntt);
+
+        let entry_len = 32 + packed_60bit_len(degree);
+        let entries: Vec<Result<Vec<u8>, String>> = self
+            .clue_sk
+            .coeffs()
+            .par_iter()
+            .map(|&coeff| {
+                let mut local_rng = rng();
+                let m_u64 = coeff.rem_euclid(t as i64) as u64;
+                // Constant poly in NTT has all coefficients equal to scaled constant term.
+                let pt_const = (((m_u64 * q_mod_t) % t) as u128 * delta as u128 % q0 as u128) as u64;
+
+                let mut seed = [0u8; 32];
+                local_rng.fill_bytes(&mut seed);
+                let a = Poly::random_from_seed(ctx0, Representation::Ntt, seed);
+                let a_s = Zeroizing::new(&a * s_ntt.as_ref());
+                let mut b = Poly::small(ctx0, Representation::Ntt, 10, &mut local_rng)
+                    .map_err(|e| format!("sample BFV error: {e:?}"))?;
+                b -= a_s.as_ref();
+                let pt_poly = Poly::try_convert_from(
+                    vec![pt_const; degree],
+                    ctx0,
+                    false,
+                    Some(Representation::Ntt),
+                )
+                .map_err(|e| format!("const pt poly: {e:?}"))?;
+                b += &pt_poly;
+
+                let b_coeffs = b
+                    .coefficients()
+                    .row(0)
+                    .to_slice()
+                    .ok_or_else(|| "non-contiguous b polynomial".to_string())?
+                    .to_vec();
+                let mut entry = Vec::with_capacity(entry_len);
+                entry.extend_from_slice(&seed);
+                pack_60bit(&b_coeffs, &mut entry);
+                Ok(entry)
+            })
+            .collect();
+
+        let total_len = DET_KEY_HEADER_LEN + CLUE_N * entry_len;
+        let mut out = Vec::with_capacity(total_len);
+        out.push(DET_KEY_VERSION);
         out.push(network);
         out.push(SCHEME_UNIFOMR);
         out.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
-
-        for &coeff in self.clue_sk.coeffs() {
-            let v = if coeff < 0 {
-                t - ((-coeff) as u64 % t)
-            } else {
-                coeff as u64 % t
-            };
-            let slots = vec![v; degree];
-            let pt = Plaintext::try_encode(&slots, Encoding::simd(), &self.params)
-                .map_err(|e| format!("encode sk coeff: {e:?}"))?;
-            let ct = self
-                .det_pk
-                .try_encrypt(&pt, &mut r)
-                .map_err(|e| format!("encrypt sk coeff: {e:?}"))?;
-            let bytes = ct.to_bytes();
-            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(&bytes);
+        out.extend_from_slice(&(degree as u16).to_le_bytes());
+        for res in entries {
+            out.extend_from_slice(&res?);
         }
         Ok(out)
     }
 
+    /// Decrypt v2 compact ModSW digest directly over `Z_q[X]/(X^D + 1)` via NTT.
     pub fn decrypt_digest_slots(&self, digest: &[u8]) -> Result<Vec<u64>, String> {
         if digest.len() < 5 {
             return Err("empty digest".into());
@@ -82,68 +242,67 @@ impl UnifOmrClient {
             ));
         }
         let chunk_count = read_u32_le(digest, 1)? as usize;
-        let mut off = 5usize;
         let degree = self.params.degree();
-        let t = self.params.plaintext();
         let max_chunks = MAX_OMR_MESSAGES.div_ceil(degree);
         if chunk_count > max_chunks {
             return Err(format!(
                 "digest chunk_count {chunk_count} exceeds max {max_chunks}"
             ));
         }
-        let min_chunk_bytes = CLUE_PLAINTEXT_BITS * 4;
-        if chunk_count.saturating_mul(min_chunk_bytes) > digest.len() - off {
+
+        let poly_bytes = (degree * 20).div_ceil(8);
+        let chunk_bytes = CLUE_ELL * 2 * poly_bytes;
+        let expected_len = 5usize
+            .checked_add(
+                chunk_count
+                    .checked_mul(chunk_bytes)
+                    .ok_or_else(|| "digest size overflow".to_string())?,
+            )
+            .ok_or_else(|| "digest size overflow".to_string())?;
+        if digest.len() != expected_len {
             return Err(format!(
-                "digest chunk_count {chunk_count} exceeds remaining {} bytes",
-                digest.len() - off
+                "digest length {} != expected {expected_len}",
+                digest.len()
             ));
         }
 
-        let in_range = |raw: u64| -> bool {
-            let centered = if raw > t / 2 {
-                (t as i64) - (raw as i64)
-            } else {
-                raw as i64
-            };
-            centered.unsigned_abs() <= R_PRIME
-        };
+        let t = CLUE_Q;
+        let plan = ntt_4096();
+        let chunk_flags: Result<Vec<Vec<u64>>, String> = (0..chunk_count)
+            .into_par_iter()
+            .map(|c_idx| {
+                let c_off = 5 + c_idx * chunk_bytes;
+                let mut bit_errors = Vec::with_capacity(CLUE_ELL);
+                for bit in 0..CLUE_ELL {
+                    let b_off = c_off + bit * 2 * poly_bytes;
+                    let c0 = unpack_20bit(&digest[b_off..b_off + poly_bytes], degree)?;
+                    let c1 = unpack_20bit(
+                        &digest[b_off + poly_bytes..b_off + 2 * poly_bytes],
+                        degree,
+                    )?;
+                    let prod = plan.mul_mod_signed(&c1, &self.det_sk_coeffs);
+                    let mut dec = Vec::with_capacity(degree);
+                    for i in 0..degree {
+                        dec.push((c0[i] + prod[i]) % t);
+                    }
+                    bit_errors.push(dec);
+                }
+                let mut out = Vec::with_capacity(degree);
+                for i in 0..degree {
+                    let matched = bit_errors.iter().all(|errs| {
+                        let raw = errs[i];
+                        let centered = center_u64_to_i64(raw, t);
+                        centered.unsigned_abs() <= R_PRIME
+                    });
+                    out.push(if matched { 0 } else { t / 2 });
+                }
+                Ok(out)
+            })
+            .collect();
 
-        let mut flags = Vec::with_capacity(chunk_count.saturating_mul(degree));
-        for _ in 0..chunk_count {
-            let mut bits: Vec<Vec<u64>> = Vec::with_capacity(CLUE_PLAINTEXT_BITS);
-            for _ in 0..CLUE_PLAINTEXT_BITS {
-                if off.checked_add(4).is_none_or(|e| e > digest.len()) {
-                    return Err("truncated digest ct len".into());
-                }
-                let len = read_u32_le(digest, off)? as usize;
-                off += 4;
-                let Some(end) = off.checked_add(len) else {
-                    return Err("digest ct len overflow".into());
-                };
-                if end > digest.len() {
-                    return Err("truncated digest ct".into());
-                }
-                let ct = Ciphertext::from_bytes(&digest[off..end], &self.params)
-                    .map_err(|e| format!("digest ct: {e:?}"))?;
-                off = end;
-                let pt = self
-                    .det_sk
-                    .try_decrypt(&ct)
-                    .map_err(|e| format!("digest decrypt: {e:?}"))?;
-                let slots = Vec::<u64>::try_decode(&pt, Encoding::simd())
-                    .map_err(|e| format!("digest decode: {e:?}"))?;
-                if slots.len() < degree {
-                    return Err("digest slot count < BFV degree".into());
-                }
-                bits.push(slots);
-            }
-            for i in 0..degree {
-                let matched = bits.iter().all(|slots| in_range(slots[i]));
-                flags.push(if matched { 0 } else { t / 2 });
-            }
-        }
-        if off != digest.len() {
-            return Err("trailing digest bytes".into());
+        let mut flags = Vec::with_capacity(chunk_count * degree);
+        for part in chunk_flags? {
+            flags.extend_from_slice(&part);
         }
         Ok(flags)
     }
@@ -167,26 +326,19 @@ impl UnifOmrClient {
             .enumerate()
             .filter_map(|(i, &height)| slots.get(i).map(|&raw| (raw, height)))
             .collect();
-        let parts: Vec<Vec<u32>> = {
-            use rayon::prelude::*;
-            pairs
-                .par_chunks(256)
-                .map(|chunk| {
-                    let mut local = Vec::new();
-                    for &(raw, height) in chunk {
-                        let centered = if raw > t / 2 {
-                            (t as i64) - (raw as i64)
-                        } else {
-                            raw as i64
-                        };
-                        if centered.unsigned_abs() <= R_PRIME {
-                            local.push(height);
-                        }
+        let parts: Vec<Vec<u32>> = pairs
+            .par_chunks(256)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                for &(raw, height) in chunk {
+                    let centered = center_u64_to_i64(raw, t);
+                    if centered.unsigned_abs() <= R_PRIME {
+                        local.push(height);
                     }
-                    local
-                })
-                .collect()
-        };
+                }
+                local
+            })
+            .collect();
         let mut out = Vec::new();
         for part in parts {
             out.extend(part);
@@ -195,9 +347,18 @@ impl UnifOmrClient {
         out.dedup();
         Ok(out)
     }
+
+    pub fn decrypt_matching_heights(
+        &self,
+        digest: &[u8],
+        slot_heights: &[u32],
+    ) -> Result<Vec<u32>, OmrError> {
+        let slots = self.decrypt_digest_slots(digest)?;
+        Self::range_check_matches(&slots, slot_heights)
+    }
 }
 
-/// Reject client-supplied ciphertexts that are not fresh encryptions.
+/// Reject client-supplied ciphertexts that are not fresh level-0 two-part ciphertexts.
 pub fn check_fresh_ciphertext(ct: &Ciphertext, params: &BfvParameters) -> Result<(), String> {
     if ct.len() != 2 {
         return Err(format!("expected 2 polynomials, got {}", ct.len()));
@@ -211,49 +372,78 @@ pub fn check_fresh_ciphertext(ct: &Ciphertext, params: &BfvParameters) -> Result
     Ok(())
 }
 
-/// Parse detection key into per-coefficient broadcast ciphertexts.
+/// Parse v3 seed-compressed detection key directly into level-0 NTT polynomials.
 pub fn parse_detection_key(
     key: &[u8],
     params: &Arc<BfvParameters>,
-) -> Result<(u8, Vec<Ciphertext>), String> {
-    if key.len() < 5 {
+) -> Result<(u8, ParsedDetectionKey), String> {
+    if key.len() < DET_KEY_HEADER_LEN {
         return Err("detection key too short".into());
     }
-    if key[0] != 0x02 {
-        return Err(format!("unsupported det key version {:02x}", key[0]));
+    if key[0] != DET_KEY_VERSION {
+        return Err(format!(
+            "unsupported det key version {:02x} (expected {DET_KEY_VERSION:02x})",
+            key[0]
+        ));
     }
     let network = key[1];
     if key[2] != SCHEME_UNIFOMR {
         return Err(format!("expected UnifOMR scheme, got {:02x}", key[2]));
     }
     let n = read_u16_le(key, 3)? as usize;
-    if n != CLUE_N {
-        return Err(format!("det key n={n}, expected {CLUE_N}"));
+    let d = read_u16_le(key, 5)? as usize;
+    if n != CLUE_N || d != params.degree() {
+        return Err(format!(
+            "det key dims (n={n}, D={d}), expected ({CLUE_N}, {})",
+            params.degree()
+        ));
     }
-    let mut cts = Vec::with_capacity(n);
-    let mut off = 5usize;
-    for _ in 0..n {
-        if off.checked_add(4).is_none_or(|e| e > key.len()) {
-            return Err("truncated det key".into());
-        }
-        let len = read_u32_le(key, off)? as usize;
-        off += 4;
-        let Some(end) = off.checked_add(len) else {
-            return Err("det key ct len overflow".into());
-        };
-        if end > key.len() {
-            return Err("truncated det key ct".into());
-        }
-        let ct = Ciphertext::from_bytes(&key[off..end], params)
-            .map_err(|e| format!("det key ct: {e:?}"))?;
-        check_fresh_ciphertext(&ct, params).map_err(|e| format!("det key ct: {e}"))?;
-        off = end;
-        cts.push(ct);
+
+    let b_packed_len = packed_60bit_len(d);
+    let entry_len = 32 + b_packed_len;
+    let expected = DET_KEY_HEADER_LEN + n * entry_len;
+    if key.len() != expected {
+        return Err(format!(
+            "det key length {} != expected {expected}",
+            key.len()
+        ));
     }
-    if off != key.len() {
-        return Err("trailing det key bytes".into());
+
+    let q0 = params.moduli()[0];
+    let ctx0 = params
+        .context_at_level(0)
+        .map_err(|e| format!("det key context: {e:?}"))?;
+
+    let decoded: Result<Vec<(Poly, Poly)>, String> = (0..n)
+        .into_par_iter()
+        .map(|j| {
+            let off = DET_KEY_HEADER_LEN + j * entry_len;
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&key[off..off + 32]);
+            let mut a = Poly::random_from_seed(ctx0, Representation::Ntt, seed);
+            unsafe { a.allow_variable_time_computations() };
+            let b_coeffs = unpack_60bit(&key[off + 32..off + entry_len], d, q0)?;
+            let b = Poly::try_convert_from(b_coeffs, ctx0, true, Some(Representation::Ntt))
+                .map_err(|e| format!("det key b poly: {e:?}"))?;
+            Ok((b, a))
+        })
+        .collect();
+
+    let pairs = decoded?;
+    let mut b_polys = Vec::with_capacity(n);
+    let mut a_polys = Vec::with_capacity(n);
+    for (b, a) in pairs {
+        b_polys.push(b);
+        a_polys.push(a);
     }
-    Ok((network, cts))
+    Ok((
+        network,
+        ParsedDetectionKey {
+            network,
+            b_polys,
+            a_polys,
+        },
+    ))
 }
 
 pub struct UnifOmrDetector {
@@ -261,8 +451,8 @@ pub struct UnifOmrDetector {
     pub params: Arc<BfvParameters>,
 }
 
-enum SlotClue {
-    Clue(RlweCiphertext),
+enum SlotClue<'a> {
+    Clue(&'a RlweCiphertext),
     Impertinent,
 }
 
@@ -275,7 +465,160 @@ impl UnifOmrDetector {
     }
 
     pub fn scheme(&self) -> &'static str {
-        "unifomr"
+        UNIFOMR_SCHEME_NAME
+    }
+
+    /// Precompute BFV-NTT clue matrices once for a whole window (shared across detection keys).
+    pub fn prepare_window(&self, messages: &[RlweCiphertext]) -> Result<PreparedClueWindow, OmrError> {
+        let degree = self.params.degree();
+        let ctx0 = self
+            .params
+            .context_at_level(0)
+            .map_err(|e| format!("prepare_window context: {e:?}"))?;
+        let chunk_slices: Vec<&[RlweCiphertext]> = messages.chunks(degree).collect();
+        let chunks: Result<Vec<PreparedClueChunk>, OmrError> = chunk_slices
+            .par_iter()
+            .map(|chunk| Self::prepare_chunk(&self.params, ctx0, chunk, degree))
+            .collect();
+        Ok(PreparedClueWindow {
+            chunks: chunks?,
+            message_count: messages.len(),
+        })
+    }
+
+    fn prepare_chunk(
+        params: &Arc<BfvParameters>,
+        ctx0: &Arc<Context>,
+        chunk: &[RlweCiphertext],
+        degree: usize,
+    ) -> Result<PreparedClueChunk, OmrError> {
+        let slots: Vec<SlotClue<'_>> = (0..degree)
+            .map(|i| match chunk.get(i) {
+                Some(ct) => SlotClue::Clue(ct),
+                None => SlotClue::Impertinent,
+            })
+            .collect();
+
+        let mut a_polys_ntt = Vec::with_capacity(CLUE_ELL);
+        let mut b_pts = Vec::with_capacity(CLUE_ELL);
+
+        for bit in 0..CLUE_ELL {
+            let polys_res: Result<Vec<Poly>, OmrError> = (0..CLUE_N)
+                .into_par_iter()
+                .map(|j| {
+                    let mut coeffs_i64 = vec![0i64; degree];
+                    for (i, clue) in slots.iter().enumerate() {
+                        if let SlotClue::Clue(ct) = clue {
+                            let raw = if j <= bit {
+                                ct.a[bit - j] % CLUE_Q
+                            } else {
+                                let v = ct.a[CLUE_N + bit - j] % CLUE_Q;
+                                (CLUE_Q - v) % CLUE_Q
+                            };
+                            // Center in [-q/2, q/2] so BFV scalar-product noise stays minimal.
+                            coeffs_i64[i] = center_u64_to_i64(raw, CLUE_Q);
+                        }
+                    }
+                    let mut p = Poly::try_convert_from(
+                        coeffs_i64.as_slice(),
+                        ctx0,
+                        true,
+                        Representation::PowerBasis,
+                    )
+                    .map_err(|e| format!("prepare clue poly: {e:?}"))?;
+                    p.change_representation(Representation::Ntt);
+                    Ok(p)
+                })
+                .collect();
+            a_polys_ntt.push(polys_res?);
+
+            let mut b_vals = vec![0u64; degree];
+            for (i, clue) in slots.iter().enumerate() {
+                b_vals[i] = match clue {
+                    SlotClue::Clue(ct) => ct.b[bit] % CLUE_Q,
+                    SlotClue::Impertinent => CLUE_Q / 2,
+                };
+            }
+            let b_pt = Plaintext::try_encode(&b_vals, Encoding::poly(), params)
+                .map_err(|e| format!("encode clue b poly: {e:?}"))?;
+            b_pts.push(b_pt);
+        }
+
+        Ok(PreparedClueChunk { a_polys_ntt, b_pts })
+    }
+
+    /// Evaluate a parsed detection key over a cached prepared clue window.
+    pub fn evaluate_prepared(
+        &self,
+        parsed_key: &ParsedDetectionKey,
+        prepared: &PreparedClueWindow,
+    ) -> Result<Vec<u8>, OmrError> {
+        if parsed_key.network != self.network {
+            return Err(format!(
+                "detection key network {:#04x} does not match detector network {:#04x}",
+                parsed_key.network, self.network
+            ));
+        }
+        if parsed_key.b_polys.len() != CLUE_N || parsed_key.a_polys.len() != CLUE_N {
+            return Err(format!("expected {CLUE_N} detection-key polynomials"));
+        }
+
+        let degree = self.params.degree();
+        let q0 = self.params.moduli()[0];
+        let chunk_count = prepared.chunks.len();
+
+        let encoded_chunks: Result<Vec<Vec<u8>>, OmrError> = prepared
+            .chunks
+            .par_iter()
+            .map(|chunk| {
+                let mut local_bytes = Vec::with_capacity(CLUE_ELL * 2 * (degree * 20).div_ceil(8));
+                for bit in 0..CLUE_ELL {
+                    let c0 = dot_product(
+                        parsed_key.b_polys.iter(),
+                        chunk.a_polys_ntt[bit].iter(),
+                    )
+                    .map_err(|e| format!("BFV c0 dot_product: {e:?}"))?;
+                    let c1 = dot_product(
+                        parsed_key.a_polys.iter(),
+                        chunk.a_polys_ntt[bit].iter(),
+                    )
+                    .map_err(|e| format!("BFV c1 dot_product: {e:?}"))?;
+                    let acc = Ciphertext::new(vec![c0, c1], &self.params)
+                        .map_err(|e| format!("build acc ciphertext: {e:?}"))?;
+                    let mut out_ct = &chunk.b_pts[bit] - &acc;
+
+                    out_ct[0].change_representation(Representation::PowerBasis);
+                    out_ct[1].change_representation(Representation::PowerBasis);
+
+                    let c0_view = out_ct[0].coefficients();
+                    let c0_row = c0_view.row(0);
+                    let c0_slice = c0_row
+                        .to_slice()
+                        .ok_or_else(|| "non-contiguous out c0".to_string())?;
+                    let c1_view = out_ct[1].coefficients();
+                    let c1_row = c1_view.row(0);
+                    let c1_slice = c1_row
+                        .to_slice()
+                        .ok_or_else(|| "non-contiguous out c1".to_string())?;
+
+                    let c0_sw = mod_switch_q0_to_q(c0_slice, q0);
+                    let c1_sw = mod_switch_q0_to_q(c1_slice, q0);
+                    pack_20bit(&c0_sw, &mut local_bytes);
+                    pack_20bit(&c1_sw, &mut local_bytes);
+                }
+                Ok(local_bytes)
+            })
+            .collect();
+
+        let chunks_bytes = encoded_chunks?;
+        let body_len: usize = chunks_bytes.iter().map(|c| c.len()).sum();
+        let mut digest = Vec::with_capacity(5 + body_len);
+        digest.push(DIGEST_FORMAT_VERSION);
+        digest.extend_from_slice(&(chunk_count as u32).to_le_bytes());
+        for c in chunks_bytes {
+            digest.extend_from_slice(&c);
+        }
+        Ok(digest)
     }
 
     pub fn evaluate(
@@ -292,100 +635,9 @@ impl UnifOmrDetector {
         detection_key: &[u8],
         messages: &[RlweCiphertext],
     ) -> Result<Vec<u8>, OmrError> {
-        let (key_net, sk_cts) = parse_detection_key(detection_key, &self.params)?;
-        if key_net != self.network {
-            return Err(format!(
-                "detection key network {key_net:#04x} does not match detector network {:#04x}",
-                self.network
-            ));
-        }
-        if sk_cts.len() != CLUE_N {
-            return Err(format!("expected {CLUE_N} sk ciphertexts"));
-        }
-
-        let degree = self.params.degree();
-        let t = self.params.plaintext();
-        let chunk_count = messages.len().div_ceil(degree);
-
-        let mut digest = Vec::new();
-        digest.push(DIGEST_FORMAT_VERSION);
-        digest.extend_from_slice(&(chunk_count as u32).to_le_bytes());
-
-        for chunk in messages.chunks(degree) {
-            let mut slot_clues: Vec<SlotClue> = Vec::with_capacity(degree);
-            for ct in chunk {
-                slot_clues.push(SlotClue::Clue(ct.clone()));
-            }
-            while slot_clues.len() < degree {
-                slot_clues.push(SlotClue::Impertinent);
-            }
-            for bit in 0..CLUE_PLAINTEXT_BITS {
-                let mut ct = Self::partial_decrypt_simd(
-                    &self.params,
-                    &sk_cts,
-                    &slot_clues,
-                    degree,
-                    t,
-                    bit,
-                )?;
-                ct.switch_to_level(ct.max_switchable_level())
-                    .map_err(|e| format!("mod-switch: {e:?}"))?;
-                let bytes = ct.to_bytes();
-                digest.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                digest.extend_from_slice(&bytes);
-            }
-        }
-
-        Ok(digest)
-    }
-
-    fn partial_decrypt_simd(
-        params: &Arc<BfvParameters>,
-        sk_cts: &[Ciphertext],
-        clues: &[SlotClue],
-        degree: usize,
-        t: u64,
-        bit: usize,
-    ) -> Result<Ciphertext, OmrError> {
-        let mut acc: Option<Ciphertext> = None;
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..CLUE_N {
-            let mut a_slots = vec![0u64; degree];
-            for (i, clue) in clues.iter().enumerate().take(degree) {
-                if let SlotClue::Clue(ct) = clue {
-                    let raw = if j <= bit {
-                        ct.a[bit - j] % t
-                    } else {
-                        let v = ct.a[CLUE_N + bit - j] % t;
-                        (t - v) % t
-                    };
-                    a_slots[i] = raw;
-                }
-            }
-            let pt = Plaintext::try_encode(&a_slots, Encoding::simd(), params)
-                .map_err(|e| format!("{e:?}"))?;
-            let term = &sk_cts[j] * &pt;
-            acc = Some(match acc {
-                None => term,
-                Some(prev) => &prev + &term,
-            });
-        }
-        let acc = acc.ok_or_else(|| "empty acc".to_string())?;
-
-        let mut b_slots = vec![0u64; degree];
-        for (i, clue) in clues.iter().enumerate().take(degree) {
-            match clue {
-                SlotClue::Clue(ct) => b_slots[i] = ct.b[bit] % t,
-                SlotClue::Impertinent => b_slots[i] = (t / 2) % t,
-            }
-        }
-        let pt_b = Plaintext::try_encode(&b_slots, Encoding::simd(), params)
-            .map_err(|e| format!("{e:?}"))?;
-
-        let diff = &acc - &pt_b;
-        let neg = Plaintext::try_encode(&vec![t - 1; degree], Encoding::simd(), params)
-            .map_err(|e| format!("{e:?}"))?;
-        Ok(&diff * &neg)
+        let (_, parsed) = parse_detection_key(detection_key, &self.params)?;
+        let prepared = self.prepare_window(messages)?;
+        self.evaluate_prepared(&parsed, &prepared)
     }
 }
 
@@ -510,11 +762,38 @@ pub fn validate_slot_heights(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clue::{
-        clue_keypair_from_wallet, sample_gaussian_sigma_half, serialize_clue, RlwePublicKey,
-    };
+    use crate::clue::{sample_gaussian_sigma_half, serialize_clue, RlwePublicKey};
     use crate::decoy::{decoy_clue_public_key, decoy_key_version};
-    use crate::params::CLUE_VERSION;
+    use crate::params::{CLUE_H, CLUE_VERSION};
+    use fhe::bfv::PublicKey;
+
+    #[test]
+    fn test_ntt_matches_schoolbook_mul() {
+        let mut r = StdRng::seed_from_u64(12345);
+        let a_1024: Vec<u64> = (0..CLUE_N).map(|_| r.next_u64() % CLUE_Q).collect();
+        let s_1024 = sample_sparse_ternary(CLUE_N, CLUE_H, &mut r);
+        let got = crate::ntt::ntt_1024().mul_mod_signed(&a_1024, &s_1024);
+
+        let mut want = vec![0i128; CLUE_N];
+        for i in 0..CLUE_N {
+            for j in 0..CLUE_N {
+                if s_1024[j] == 0 {
+                    continue;
+                }
+                let t = (a_1024[i] as i128) * (s_1024[j] as i128);
+                if i + j < CLUE_N {
+                    want[i + j] += t;
+                } else {
+                    want[i + j - CLUE_N] -= t;
+                }
+            }
+        }
+        let want_u64: Vec<u64> = want
+            .into_iter()
+            .map(|x| x.rem_euclid(CLUE_Q as i128) as u64)
+            .collect();
+        assert_eq!(got, want_u64);
+    }
 
     #[test]
     fn test_rlwe_encrypt_zeros_decrypts_small_error() {
@@ -522,9 +801,11 @@ mod tests {
         let sk = RlweSecretKey::random(&mut r);
         let pk = RlwePublicKey::from_secret(&sk, &mut r);
         let ct = pk.encrypt_zeros(&mut r);
+        assert_eq!(ct.b.len(), CLUE_ELL);
         let err = sk.decrypt_error(&ct);
+        assert_eq!(err.len(), CLUE_ELL);
         let max_abs = err.iter().map(|e| e.unsigned_abs()).max().unwrap();
-        assert!(max_abs < R_PRIME);
+        assert!(max_abs < R_PRIME, "max err {max_abs} >= {R_PRIME}");
     }
 
     #[test]
@@ -534,6 +815,8 @@ mod tests {
         let pk = RlwePublicKey::from_secret(&sk, &mut r);
         let ct = pk.encrypt_zeros(&mut r);
         let bytes = serialize_clue(&ct);
+        assert_eq!(bytes.len(), crate::clue::CLUE_WIRE_LEN);
+        assert_eq!(bytes.len(), 2_573);
         validate_unifomr_clue(&bytes).unwrap();
         let ct2 = deserialize_clue(&bytes).unwrap();
         assert_eq!(ct.a, ct2.a);
@@ -556,39 +839,85 @@ mod tests {
         let mut r = rng();
         let clue = serialize_clue(&pk.encrypt_zeros(&mut r));
         let det_key = client.build_detection_key(0x01).unwrap();
+        assert_eq!(det_key.len(), 31_490_055);
         let detector = UnifOmrDetector::new(0x01).unwrap();
+        assert_eq!(detector.scheme(), "unifomr-v2");
         let notes = vec![(100u32, vec![ClueNote { omr_clue: clue }])];
         let digest = detector.evaluate(&det_key, &notes).unwrap();
+        assert_eq!(digest.len(), 5 + CLUE_ELL * 2 * (BFV_DEGREE * 20).div_ceil(8));
+        assert_eq!(digest.len(), 40_965);
         let (_, slot_heights) = flatten_messages(&notes);
         let slots = client.decrypt_digest_slots(&digest).unwrap();
         let matches = UnifOmrClient::range_check_matches(&slots, &slot_heights).unwrap();
-        assert!(matches.contains(&100));
+        assert_eq!(matches, vec![100]);
     }
 
     #[test]
-    fn test_unifomr_multi_clue_second_matches() {
+    fn test_unifomr_multi_clue_and_no_false_positives() {
         let alice = [0xAAu8; 32];
         let bob = [0xBBu8; 32];
         let alice_client = UnifOmrClient::from_wallet(&alice, 0x01).unwrap();
         let (_, alice_pk) = clue_keypair_from_wallet(&alice, 0x01).unwrap();
         let (_, bob_pk) = clue_keypair_from_wallet(&bob, 0x01).unwrap();
         let mut r = rng();
-        let bob_clue = serialize_clue(&bob_pk.encrypt_zeros(&mut r));
-        let alice_clue = serialize_clue(&alice_pk.encrypt_zeros(&mut r));
+        let mut notes = Vec::new();
+        for h in 1u32..=32 {
+            let mut day_notes = Vec::new();
+            for _ in 0..3 {
+                day_notes.push(ClueNote {
+                    omr_clue: serialize_clue(&bob_pk.encrypt_zeros(&mut r)),
+                });
+            }
+            if h == 7 || h == 23 {
+                day_notes.push(ClueNote {
+                    omr_clue: serialize_clue(&alice_pk.encrypt_zeros(&mut r)),
+                });
+            }
+            notes.push((h, day_notes));
+        }
         let det_key = alice_client.build_detection_key(0x01).unwrap();
         let detector = UnifOmrDetector::new(0x01).unwrap();
-        let notes = vec![(
-            77u32,
-            vec![
-                ClueNote { omr_clue: bob_clue },
-                ClueNote { omr_clue: alice_clue },
-            ],
-        )];
-        let digest = detector.evaluate(&det_key, &notes).unwrap();
-        let (_, slot_heights) = flatten_messages(&notes);
-        let slots = alice_client.decrypt_digest_slots(&digest).unwrap();
-        let matches = UnifOmrClient::range_check_matches(&slots, &slot_heights).unwrap();
-        assert_eq!(matches, vec![77]);
+        let (messages, slot_heights) = flatten_messages(&notes);
+        let (_, parsed) = parse_detection_key(&det_key, &detector.params).unwrap();
+        let prepared = detector.prepare_window(&messages).unwrap();
+        let digest = detector.evaluate_prepared(&parsed, &prepared).unwrap();
+        let matches = alice_client
+            .decrypt_matching_heights(&digest, &slot_heights)
+            .unwrap();
+        assert_eq!(matches, vec![7, 23]);
+    }
+
+    #[test]
+    fn test_unifomr_multichunk_5000_clues() {
+        let alice = [0x51u8; 32];
+        let bob = [0x52u8; 32];
+        let alice_client = UnifOmrClient::from_wallet(&alice, 0x01).unwrap();
+        let (_, alice_pk) = clue_keypair_from_wallet(&alice, 0x01).unwrap();
+        let (_, bob_pk) = clue_keypair_from_wallet(&bob, 0x01).unwrap();
+        let mut r = StdRng::seed_from_u64(0x987654);
+        let sample_bob = serialize_clue(&bob_pk.encrypt_zeros(&mut r));
+        let target_slots = [0usize, 4095, 4096, 4999];
+        let mut notes = Vec::with_capacity(5000);
+        for idx in 0..5000usize {
+            let clue = if target_slots.contains(&idx) {
+                serialize_clue(&alice_pk.encrypt_zeros(&mut r))
+            } else {
+                sample_bob.clone()
+            };
+            notes.push((10_000 + idx as u32, vec![ClueNote { omr_clue: clue }]));
+        }
+        let det_key = alice_client.build_detection_key(0x01).unwrap();
+        let detector = UnifOmrDetector::new(0x01).unwrap();
+        let (messages, slot_heights) = flatten_messages(&notes);
+        let (_, parsed) = parse_detection_key(&det_key, &detector.params).unwrap();
+        assert!(parsed.approx_bytes() > 60 * 1024 * 1024);
+        let prepared = detector.prepare_window(&messages).unwrap();
+        assert_eq!(prepared.chunk_count(), 2);
+        let digest = detector.evaluate_prepared(&parsed, &prepared).unwrap();
+        let matches = alice_client
+            .decrypt_matching_heights(&digest, &slot_heights)
+            .unwrap();
+        assert_eq!(matches, vec![10_000, 14_095, 14_096, 14_999]);
     }
 
     #[test]
@@ -608,26 +937,36 @@ mod tests {
     }
 
     #[test]
-    fn test_detection_key_rejects_non_fresh_ciphertext() {
+    fn test_detection_key_rejects_bad_length_and_poison() {
         let params = bfv_params().unwrap();
+        let mut bad = vec![DET_KEY_VERSION, 0x01, SCHEME_UNIFOMR];
+        bad.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
+        bad.extend_from_slice(&(BFV_DEGREE as u16).to_le_bytes());
+        bad.extend_from_slice(&[0xFFu8; 64]);
+        assert!(parse_detection_key(&bad, &params).is_err());
+
+        // Also test check_fresh_ciphertext rejects level-switched PIR ciphertexts.
+        let pir_params = crate::params::pir_bfv_params().unwrap();
         let mut r = StdRng::seed_from_u64(5);
-        let sk = SecretKey::random(&params, &mut r);
-        let pt = Plaintext::try_encode(&[1u64], Encoding::simd(), &params).unwrap();
-        let fresh: Ciphertext = sk.try_encrypt(&pt, &mut r).unwrap();
-        let mut key = vec![0x02, 0x01, SCHEME_UNIFOMR];
-        key.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
-        let mut switched = fresh.clone();
+        let sk = SecretKey::random(&pir_params, &mut r);
+        let pk = PublicKey::new(&sk, &mut r);
+        let pt = Plaintext::try_encode(&[1u64], Encoding::simd(), &pir_params).unwrap();
+        let mut switched: Ciphertext =
+            <PublicKey as fhe_traits::FheEncrypter<Plaintext, Ciphertext>>::try_encrypt(
+                &pk, &pt, &mut r,
+            )
+            .unwrap();
         switched.switch_to_level(1).unwrap();
-        let b = switched.to_bytes();
-        key.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        key.extend_from_slice(&b);
-        assert!(parse_detection_key(&key, &params).unwrap_err().contains("level"));
+        assert!(check_fresh_ciphertext(&switched, &pir_params)
+            .unwrap_err()
+            .contains("level"));
     }
 
     #[test]
     fn test_decoy_helpers_and_validate_slot_heights() {
         let d = decoy_clue_public_key(&[0x11u8; 32], &[0x22u8; 32]);
         assert_eq!(d.len(), crate::decoy::clue_public_key_wire_len());
+        assert_eq!(d.len(), 2_596);
         assert_eq!(decoy_key_version(), 1);
         assert!(validate_slot_heights(&[10, 10, 15, 20], 10, 20).is_ok());
         assert!(validate_slot_heights(&[12, 11], 10, 20).is_err());
