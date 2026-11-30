@@ -378,7 +378,7 @@ pub(crate) async fn resolve_outgoing_omr_clue(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            "UnifOMR clue requires a lightwallet URL (GetCluePublicKey); no PerfOMR fallback"
+            "UnifOMR clue requires a lightwallet URL (GetCluePublicKey)"
                 .to_string()
         })?;
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(

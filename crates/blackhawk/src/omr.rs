@@ -121,18 +121,14 @@ impl OmrNetwork {
 
 /// Supported OMR detection schemes.
 ///
-/// UnifOMR is the sole supported scheme. It provides:
-/// /// - BFV lattice-based FHE (degree=2048, 2 moduli)
-/// - Uniform communication cost independent of message count
-///
-/// See: "UnifOMR: Oblivious Message Retrieval with Near-optimal
-/// Concrete Efficiency" — ePrint 2025.
+/// UnifOMR v2 (ePrint 2026/910 Param2) is the only scheme. Wire bytes for any
+/// other scheme are rejected. Parameters live in `blackhawk-unifomr`
+/// (`BFV_DEGREE` 4096, scheme name `unifomr-v2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OmrScheme {
-    /// UnifOMR — sole deployed scheme. Wire material is a BFV **ciphertext**
-    /// (~37 KB query, degree=2048). Inherently unlinkable (fresh randomness
-    /// per encrypt).
+    /// UnifOMR v2. Detection-key material is the seeded raw-NTT BFV key from
+    /// `blackhawk-unifomr`.
     UnifOmr = 0x05,
 }
 
@@ -153,7 +149,7 @@ impl OmrScheme {
     /// Human-readable name matching the proto `OmrCapabilities.scheme` field.
     pub fn proto_name(&self) -> &'static str {
         match self {
-            Self::UnifOmr => "unifomr",
+            Self::UnifOmr => blackhawk_unifomr::UNIFOMR_SCHEME_NAME,
         }
     }
 }
@@ -194,8 +190,8 @@ pub struct OmrDetectionKey {
     /// Epoch number for pool-based key management.
     ///
     /// For UnifOMR: pool epoch assigned during key pool registration.
-    /// Epoch 0 is used for inline (non-pool) detection queries.
-    /// V1 keys deserialize with epoch=0.
+    /// Epoch 0 is the inline (non-pool) detection query.
+    /// `deserialize` accepts only [`OMR_KEY_VERSION`].
     pub epoch: u32,
     /// Raw key material (scheme-dependent encoding)
     pub key_material: Vec<u8>,
@@ -320,8 +316,8 @@ pub struct OmrDigest {
 ///   └─ blake3-keyed-hash(master_seed[0..32], context)
 ///      context = "DarkFi-UnifOMR-DetectionKey-v1" || "-KeyGen" || network || scheme
 ///      └─ omr_secret (32 bytes)
-///          └─ [UnifOMR] FHE keygen from omr_secret seed
-///                       → BFV query ciphertext (~37 KB, degree=2048)
+///          └─ [UnifOMR v2] seeded raw-NTT BFV detection key
+///             (see `blackhawk-unifomr` WIRE.md; degree 4096)
 /// ```
 ///
 /// ## Security properties
@@ -569,7 +565,7 @@ mod tests {
 
     #[test]
     fn test_scheme_proto_name() {
-        assert_eq!(OmrScheme::UnifOmr.proto_name(), "unifomr");
+        assert_eq!(OmrScheme::UnifOmr.proto_name(), "unifomr-v2");
     }
 
     #[test]

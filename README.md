@@ -39,56 +39,50 @@ parent/
 
 ---
 
-## Publishing & Consuming Blackhawk
+## One UnifOMR
 
-### 1. Publish `blackhawk-unifomr` to crates.io
+UnifOMR v2 is the only OMR implementation. Scheme byte `0x05`, name `unifomr-v2`. Constants and domain strings are in [`crates/blackhawk-unifomr/WIRE.md`](crates/blackhawk-unifomr/WIRE.md). Trial decryption is the compact-block scan, not another OMR scheme.
 
-`blackhawk-unifomr` uses only crates.io dependencies (`fhe`, `fhe-math`, `fhe-traits`, `rand`, `blake3`, `zeroize`, `rayon`) and can be published directly:
+No end-user build has shipped. Do not reintroduce PerfOMR, BFV-OMR, or a second clue format. Leftover names to delete when DarkFi `breaking-darkfid` merges to `master` are listed in [`docs/tasks/single-unifomr.md`](docs/tasks/single-unifomr.md). That merge replaces `third_party/darkfi` in one update. Do not vendor a second DarkFi tree ahead of it.
+
+## Publishing and consuming
+
+Crate version, `bridge_version()`, and git tag are `v0.4.0`. Light-wallet proto is `2.2.0` (see [`CHANGELOG.md`](CHANGELOG.md)).
+
+### 1. `blackhawk-unifomr` (no DarkFi, MIT)
 
 ```bash
-cargo test --offline -p blackhawk-unifomr
+cargo test -p blackhawk-unifomr
 cargo package -p blackhawk-unifomr
-cargo publish -p blackhawk-unifomr
 ```
 
-Downstream Rust projects can then depend on it directly:
+`cargo publish -p blackhawk-unifomr` is intentionally not part of this tag. Publish after the `breaking-darkfid` client update if `WIRE.md` is unchanged. Until then:
 
 ```toml
 [dependencies]
-blackhawk-unifomr = "0.4.0"
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.0" }
 ```
 
-### 2. Include `blackhawk` in Rust projects (Cargo Git + Optional Sparse Registry)
+### 2. `blackhawk` Rust wallet
 
-`crates.io` rejects crates that contain git or path dependencies (`darkfi`, `halo2_proofs`, `nym-smolmix`, `kvdb-overlay`). Any Rust application can include `blackhawk` directly from GitHub by tag or commit, together with the `[patch.crates-io]` block from this repo's root `Cargo.toml`:
+`publish = false`. DarkFi is the submodule `https://github.com/nighthawk24/darkfi.git` at `b87318e80968ea071fbd3a56eb1ea17110252753`. Clone with submodules. Cargo ignores `[patch]` inside a dependency, and this repo's patches use `path` entries under `vendor/`, so a third-party git dependency does not build from the README snippet alone. Nighthawk desktop, Android, and iOS build from a sibling checkout or from the Android submodule. A relocatable patch file lands with the DarkFi update, not before it.
 
-```toml
-[dependencies]
-blackhawk = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.0" }
-```
+One wallet runtime per process. Transport, Arti, Nym, and DarkIRC are process-wide.
 
-If you want `cargo add blackhawk` / versioned registry resolution without crates.io restrictions, host a **Cargo sparse registry** (e.g. GitHub Pages via [`cargo-index`](https://github.com/rust-lang/cargo-index) or self-hosted [Kellnr](https://kellnr.io) / Cloudsmith) pointing at the vendored/tagged release tarball.
+### 3. iOS and Android binaries
 
-### 3. Publish for iOS / macOS (Swift Package Manager)
-
-1. Build the release XCFramework on macOS (see `nighthawk-ios-wallet/scripts/build-darkfi-mobile-ffi-ios.sh`), zip `blackhawkFFI.xcframework` as `blackhawkFFI.xcframework.zip`, and compute its checksum (`swift package compute-checksum blackhawkFFI.xcframework.zip`).
-2. Attach `blackhawkFFI.xcframework.zip` to a GitHub Release (`v0.4.0`) and update the `url` + `checksum` in [`Package.swift`](Package.swift), copying the generated `blackhawk.swift` wrapper into `swift/Sources/Blackhawk/`.
-3. Any iOS/macOS app can add `https://github.com/nighthawk-apps/blackhawk.git` directly in Xcode / `Package.swift`.
-
-### 4. Publish for Android (Maven Central / GitHub Packages / JitPack AAR)
-
-Package `libblackhawk.so` (`arm64-v8a`, `x86_64`) and the generated UniFFI Kotlin bindings (`com.nighthawkapps.lib.uniffi.blackhawk`) inside an Android library module (`darkfi-android-sdk`) and publish the `.aar` via `maven-publish` to GitHub Packages, Maven Central, or JitPack.
+Not published on this tag. [`Package.swift`](Package.swift) has a zero checksum and no Swift sources. iOS builds with `nighthawk-ios-wallet/scripts/build-darkfi-mobile-ffi-ios.sh`. Android builds with `nighthawk-android-wallet/scripts/build-darkfi-mobile-ffi-android.sh` against its `third_party/blackhawk` submodule. Kotlin package `com.nighthawkapps.lib.uniffi.blackhawk` stays the ABI. Those scripts move into this repo in the task above.
 
 ---
 
 ## Build & Test
 
 ```bash
-# Pure UnifOMR crate
-cargo test --offline -p blackhawk-unifomr
+# Pure UnifOMR crate (no DarkFi submodule required)
+cargo test -p blackhawk-unifomr
 
-# Full Blackhawk FFI crate (host)
-cargo test --offline -p blackhawk
+# Full Blackhawk FFI crate (host). Needs `git submodule update --init --recursive`.
+cargo test -p blackhawk
 
 # Regenerate UniFFI bindings (Kotlin or Swift)
 cargo run -p blackhawk --bin uniffi-bindgen -- generate \

@@ -4,14 +4,16 @@ version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "Pure-Rust UnifOMR Param2 (ePrint 2026/910) RLWE clue cryptography and BFV partial-decryption detector."
+description = "Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clue cryptography and BFV partial-decryption detector."
 repository = "https://github.com/nighthawk-apps/blackhawk"
 homepage = "https://nighthawkapps.com"
+readme = "README.md"
 keywords = ["omr", "unifomr", "fhe", "privacy", "darkfi"]
 categories = ["cryptography"]
 
 [dependencies]
 blake3 = "1.8"
+thiserror = "2"
 fhe = "0.1.1"
 fhe-math = "0.1.1"
 fhe-traits = "0.1.1"

@@ -319,7 +319,8 @@ impl UnifOmrClient {
                 slots.len(),
                 slot_heights.len(),
                 slot_heights.len().div_ceil(degree)
-            ));
+            )
+            .into());
         }
         let pairs: Vec<(u64, u32)> = slot_heights
             .iter()
@@ -557,10 +558,11 @@ impl UnifOmrDetector {
             return Err(format!(
                 "detection key network {:#04x} does not match detector network {:#04x}",
                 parsed_key.network, self.network
-            ));
+            )
+            .into());
         }
         if parsed_key.b_polys.len() != CLUE_N || parsed_key.a_polys.len() != CLUE_N {
-            return Err(format!("expected {CLUE_N} detection-key polynomials"));
+            return Err(format!("expected {CLUE_N} detection-key polynomials").into());
         }
 
         let degree = self.params.degree();

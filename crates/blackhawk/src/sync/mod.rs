@@ -14,7 +14,8 @@
 //! 2. **Experimental UnifOMR** — opt-in (`strict_omr_only` /
 //!    Advanced → Experimental UnifOMR). Server FHE filtering returns a sparse
 //!    match set; commitments + nullifiers still cover the full scan window for
-//!    Merkle completeness. Requires an `fhe-omr` lightwalletd; otherwise sync
+//!    Merkle completeness. Requires a lightwalletd built with UnifOMR v2
+//!    (crate feature `fhe-omr`, advertised scheme `unifomr-v2`); otherwise sync
 //!    halts rather than falling back to trial decrypt.
 //!
 //! 3. **Direct darkfid** — DISABLED in production. Only available behind

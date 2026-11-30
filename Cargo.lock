@@ -1418,6 +1418,7 @@ dependencies = [
  "fhe-traits",
  "rand 0.9.5",
  "rayon",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 

@@ -1,0 +1,17 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unifomr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test blackhawk-unifomr
+        run: cargo test -p blackhawk-unifomr
+      - name: Package blackhawk-unifomr
+        run: cargo package -p blackhawk-unifomr --allow-dirty

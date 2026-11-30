@@ -10,7 +10,12 @@ homepage = "https://nighthawkapps.com"
 publish = false
 
 [features]
-default = ["darkirc", "nym"]
+# `wallet` is sync, transfer, DAO, tokens, trial decrypt, and the UnifOMR
+# client. It is always compiled. `darkirc` and `nym` stay in `default` until
+# the breaking-darkfid client update moves the wallet build scripts.
+# See docs/tasks/single-unifomr.md.
+default = ["wallet", "darkirc", "nym"]
+wallet = []
 darkirc = ["dep:darkirc"]
 # Core Nym (iOS + Android + Desktop). Android adds JNI TLS via `nym-android`.
 nym = ["dep:nym-smolmix", "dep:hickory-proto"]

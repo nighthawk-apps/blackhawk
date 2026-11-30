@@ -1,6 +1,7 @@
 // swift-tools-version: 5.9
-// Swift Package Manager manifest for distributing Blackhawk prebuilt XCFrameworks.
-// Release artifacts are published on GitHub Releases (`BlackhawkFFI.xcframework.zip`).
+// Not a working package on v0.4.0. The checksum is a placeholder and
+// swift/Sources/Blackhawk does not exist. Restore this manifest when a
+// release attaches blackhawkFFI.xcframework.zip. See docs/tasks/single-unifomr.md.
 import PackageDescription
 
 let package = Package(

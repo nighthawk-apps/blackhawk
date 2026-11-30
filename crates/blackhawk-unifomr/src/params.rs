@@ -1,7 +1,8 @@
 use fhe::bfv::{BfvParameters, BfvParametersBuilder};
 use std::sync::{Arc, OnceLock};
 
-/// UnifOMR scheme byte — distinct from BFV-OMR (0x03) and PerfOMR (0x02).
+/// UnifOMR v2 scheme byte. This crate implements this byte only.
+/// Callers must reject any other scheme byte.
 pub const SCHEME_UNIFOMR: u8 = 0x05;
 
 /// Human-readable scheme identifier advertised to wallets and RPCs.
@@ -67,7 +68,31 @@ pub struct ClueNote {
     pub omr_clue: Vec<u8>,
 }
 
-pub type OmrError = String;
+/// Error from UnifOMR parameter setup, clue parsing, detection, or Batch PIR.
+///
+/// The message is the whole error. Variants can be added before the first
+/// crates.io publish without preserving a `String` alias.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct OmrError(pub String);
+
+impl From<String> for OmrError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for OmrError {
+    fn from(message: &str) -> Self {
+        Self(message.to_string())
+    }
+}
+
+impl From<OmrError> for String {
+    fn from(error: OmrError) -> Self {
+        error.0
+    }
+}
 
 static UNIFOMR_BFV_PARAMS: OnceLock<Arc<BfvParameters>> = OnceLock::new();
 static UNIFOMR_PIR_BFV_PARAMS: OnceLock<Arc<BfvParameters>> = OnceLock::new();
