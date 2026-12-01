@@ -79,12 +79,13 @@ pub enum DarkircTransport {
 #[cfg(feature = "darkirc")]
 pub use darkirc_daemon::{
     clear_dm_contacts, configure_darkirc, darkirc_connection_phase, darkirc_outbound_slots,
-    darkirc_status, register_dm_contact, register_dm_contact_ex, send_chat_message,
-    start_darkirc, stop_darkirc, unregister_dm_contact,
+    darkirc_status, register_dm_contact, register_dm_contact_ex, send_chat_message, start_darkirc,
+    stop_darkirc, unregister_dm_contact,
 };
 
-// Stubs when darkirc feature is disabled (e.g. iOS builds with --no-default-features).
-// The UDL unconditionally declares these functions, so we provide no-op stubs.
+// Fail-closed stubs when the `darkirc` feature is not compiled (default wallet-only build).
+// The UDL unconditionally declares these functions, so throwing entry points return
+// `FeatureDisabled("darkirc")`.
 #[cfg(not(feature = "darkirc"))]
 pub fn register_dm_contact(
     _nick: String,
@@ -668,9 +669,7 @@ pub fn nym_status() -> String {
 
 #[cfg(not(feature = "nym"))]
 pub fn start_nym_proxy(_socks_listen: String) -> Result<bool, DarkfiWalletNativeError> {
-    Err(DarkfiWalletNativeError::FeatureDisabled(
-        "nym".to_string(),
-    ))
+    Err(DarkfiWalletNativeError::FeatureDisabled("nym".to_string()))
 }
 
 #[cfg(not(feature = "nym"))]
@@ -936,19 +935,12 @@ impl DarkfiWalletHandle {
             ));
         }
         let route = if remote_lwd && config.use_nym {
-            sync::RouteGate::Nym
-        } else if remote_lwd && config.use_tor {
-            sync::RouteGate::Tor
-        } else {
-            sync::RouteGate::Direct
-        };
-        crate::transport_manager::note_wallet_route(
-            route,
-            config.nym_socks_port,
-            config.tor_socks_port,
-        );
-        if remote_lwd && config.use_nym {
             let port = start_nym_route(config.nym_socks_port)?;
+            crate::transport_manager::note_wallet_route(
+                sync::RouteGate::Nym,
+                port,
+                config.tor_socks_port,
+            );
             crate::lightwallet_client::set_default_socks5_proxy(Some((
                 "127.0.0.1".to_string(),
                 port,
@@ -956,6 +948,7 @@ impl DarkfiWalletHandle {
             tracing::info!(
                 "Nym routing enabled: remote lightwalletd traffic via mixnet SOCKS5 on 127.0.0.1:{port}"
             );
+            sync::RouteGate::Nym
         } else if remote_lwd && config.use_tor {
             stop_nym_proxy();
             let port = if config.tor_socks_port == 0 {
@@ -964,6 +957,11 @@ impl DarkfiWalletHandle {
                 config.tor_socks_port
             };
             crate::tor::start_arti_proxy(port)?;
+            crate::transport_manager::note_wallet_route(
+                sync::RouteGate::Tor,
+                config.nym_socks_port,
+                port,
+            );
             // Circuit bootstrap can take ~2 minutes on first launch. The sync
             // thread waits on `RouteGate::Tor` before its first dial.
             crate::lightwallet_client::set_default_socks5_proxy(Some((
@@ -973,9 +971,16 @@ impl DarkfiWalletHandle {
             tracing::info!(
                 "Tor routing enabled: remote lightwalletd traffic via arti SOCKS5 on 127.0.0.1:{port}"
             );
+            sync::RouteGate::Tor
         } else {
+            crate::transport_manager::note_wallet_route(
+                sync::RouteGate::Direct,
+                config.nym_socks_port,
+                config.tor_socks_port,
+            );
             crate::lightwallet_client::set_default_socks5_proxy(None);
-        }
+            sync::RouteGate::Direct
+        };
 
         let ex = try_shared_executor().map_err(DarkfiWalletNativeError::native)?;
         // Seeding dials lightwalletd. Before the tunnel is up it would only time
@@ -1008,14 +1013,9 @@ impl DarkfiWalletHandle {
             }
         }
         crate::zkas_cache::set_disk_cache_dir(std::path::PathBuf::from(&config.cache_path));
-        let sync_thread = sync::start_background_sync(
-            drk.clone(),
-            ex,
-            sync_engine.clone(),
-            route,
-            deferred_seed,
-        )
-        .map_err(DarkfiWalletNativeError::native)?;
+        let sync_thread =
+            sync::start_background_sync(drk.clone(), ex, sync_engine.clone(), route, deferred_seed)
+                .map_err(DarkfiWalletNativeError::native)?;
         crate::mesh::set_lwd_splice(Some(std::sync::Arc::new({
             let sync_engine = sync_engine.clone();
             move |method: &str, body: &[u8]| {
@@ -2000,7 +2000,7 @@ mod tests {
     }
 
     // ========================================================================
-    // Error enum tests — verify all 13 variants
+    // Error enum tests — verify all 14 variants
     // ========================================================================
 
     #[test]
@@ -2086,6 +2086,45 @@ mod tests {
         assert_error(DarkfiWalletNativeError::TransactionBuildFailed("x".into()));
         assert_error(DarkfiWalletNativeError::OmrDetectionFailed("x".into()));
         assert_error(DarkfiWalletNativeError::TrialDecryptFailed("x".into()));
+        assert_error(DarkfiWalletNativeError::FeatureDisabled("x".into()));
+    }
+
+    #[test]
+    fn error_feature_disabled_display() {
+        let e = DarkfiWalletNativeError::FeatureDisabled("darkirc".into());
+        assert!(e.to_string().contains("darkirc"));
+    }
+
+    #[cfg(not(feature = "darkirc"))]
+    #[test]
+    fn darkirc_disabled_fails_closed() {
+        assert!(matches!(
+            start_darkirc(String::new(), DarkircTransport::Direct, 0, None),
+            Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "darkirc"
+        ));
+        assert!(matches!(
+            register_dm_contact("alice".into(), vec![], vec![]),
+            Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "darkirc"
+        ));
+        assert!(matches!(
+            send_chat_message("#test".into(), "alice".into(), "hi".into()),
+            Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "darkirc"
+        ));
+        assert_eq!(darkirc_status(), "disabled");
+    }
+
+    #[cfg(not(feature = "nym"))]
+    #[test]
+    fn nym_disabled_fails_closed_without_mutating_transport() {
+        assert!(matches!(
+            start_nym_proxy("127.0.0.1:1080".into()),
+            Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "nym"
+        ));
+        let before = transport_snapshot_json();
+        assert!(
+            transport_manager::apply(transport_manager::TransportKind::Nym, 1080, 9050).is_err()
+        );
+        assert_eq!(transport_snapshot_json(), before);
     }
 
     #[test]

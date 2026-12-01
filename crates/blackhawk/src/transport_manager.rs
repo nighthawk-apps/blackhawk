@@ -348,6 +348,10 @@ pub fn note_proxy_stopped(kind: TransportKind) {
 /// Switch wallet SOCKS, and the recorded DarkIRC/fiat route, without waiting
 /// for Nym or Tor bootstrap. Callers reopen the wallet handle and DarkIRC.
 pub fn apply(kind: TransportKind, nym_port: u16, tor_port: u16) -> Result<(), String> {
+    #[cfg(not(feature = "nym"))]
+    if kind == TransportKind::Nym {
+        return Err("nym feature not compiled".into());
+    }
     {
         let mut guard = lock();
         if guard.direct_disabled && kind == TransportKind::Direct {
@@ -382,7 +386,7 @@ pub fn apply(kind: TransportKind, nym_port: u16, tor_port: u16) -> Result<(), St
             #[cfg(not(feature = "nym"))]
             {
                 let _ = nym_port;
-                return Err("nym feature not compiled".into());
+                unreachable!("nym disabled handled before state mutation");
             }
         }
         TransportKind::Tor => {

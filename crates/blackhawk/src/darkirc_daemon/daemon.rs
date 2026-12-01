@@ -241,9 +241,7 @@ pub(super) fn start_darkirc_inner(
     socks_port: u16,
     callback: Option<Box<dyn DarkircEventCallback>>,
 ) -> Result<(), DarkfiWalletNativeError> {
-    if transport == crate::DarkircTransport::Direct
-        && crate::transport_manager::direct_disabled()
-    {
+    if transport == crate::DarkircTransport::Direct && crate::transport_manager::direct_disabled() {
         return Err(DarkfiWalletNativeError::ConnectionFailed(
             "Direct connections are disabled in Advanced settings".into(),
         ));
@@ -1128,4 +1126,3 @@ pub(super) fn needs_dag_refresh(
     }
     wall_elapsed.is_some_and(|w| w >= threshold || w.saturating_sub(mono_elapsed) >= threshold)
 }
-

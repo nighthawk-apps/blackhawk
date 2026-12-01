@@ -6,7 +6,7 @@
 //! DAG is fully synced, receiving events here proves mobile DAG sync works
 //! against the current live network.
 //!
-//! Usage:  cargo run --example darkirc_live [--tor <socks_port>]
+//! Usage:  cargo run -p blackhawk --features darkirc --example darkirc_live [--tor <socks_port>]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

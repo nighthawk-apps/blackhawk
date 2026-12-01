@@ -126,7 +126,10 @@ pub fn pir_bfv_params() -> Result<Arc<BfvParameters>, OmrError> {
         .map(Arc::new)
         .map_err(|e| format!("UnifOMR PIR BFV parameters: {e}"))?;
     let _ = UNIFOMR_PIR_BFV_PARAMS.set(Arc::clone(&built));
-    Ok(UNIFOMR_PIR_BFV_PARAMS.get().map(Arc::clone).unwrap_or(built))
+    Ok(UNIFOMR_PIR_BFV_PARAMS
+        .get()
+        .map(Arc::clone)
+        .unwrap_or(built))
 }
 
 pub fn packing_degree() -> Result<usize, OmrError> {
@@ -134,8 +137,12 @@ pub fn packing_degree() -> Result<usize, OmrError> {
 }
 
 pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
-    let end = off.checked_add(2).ok_or_else(|| "offset overflow".to_string())?;
-    let slice = bytes.get(off..end).ok_or_else(|| "truncated u16".to_string())?;
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "offset overflow".to_string())?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| "truncated u16".to_string())?;
     let arr: [u8; 2] = slice
         .try_into()
         .map_err(|_| "invalid u16 slice".to_string())?;
@@ -143,8 +150,12 @@ pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
 }
 
 pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
-    let end = off.checked_add(4).ok_or_else(|| "offset overflow".to_string())?;
-    let slice = bytes.get(off..end).ok_or_else(|| "truncated u32".to_string())?;
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "offset overflow".to_string())?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| "truncated u32".to_string())?;
     let arr: [u8; 4] = slice
         .try_into()
         .map_err(|_| "invalid u32 slice".to_string())?;

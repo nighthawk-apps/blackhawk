@@ -612,8 +612,11 @@ impl MeshEngine {
                     self.sync_seen
                         .retain(|_, t| now.saturating_sub(*t) < DEDUP_TTL_MS);
                     if self.sync_seen.len() >= DEDUP_CAP {
-                        if let Some(oldest) =
-                            self.sync_seen.iter().min_by_key(|(_, t)| *t).map(|(k, _)| *k)
+                        if let Some(oldest) = self
+                            .sync_seen
+                            .iter()
+                            .min_by_key(|(_, t)| *t)
+                            .map(|(k, _)| *k)
                         {
                             self.sync_seen.remove(&oldest);
                         }

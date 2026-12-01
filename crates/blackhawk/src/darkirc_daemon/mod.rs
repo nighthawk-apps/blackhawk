@@ -15,12 +15,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DarkfiWalletNativeError, DarkircEventCallback};
 
-
 mod daemon;
 mod dm_crypto;
-mod transport;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 pub use daemon::*;
 pub use dm_crypto::*;
@@ -228,7 +227,10 @@ pub(super) async fn install_shared_session(
 /// task cancels). Upstream darkfi `48e024246` fixed the `outbound_session` spin
 /// loop during `P2p::stop()`, so teardown normally completes promptly; 2s bounds
 /// worst-case OS socket stalls during mobile network switches.
-pub(super) async fn abandon_after<T>(label: &'static str, fut: impl std::future::Future<Output = T>) {
+pub(super) async fn abandon_after<T>(
+    label: &'static str,
+    fut: impl std::future::Future<Output = T>,
+) {
     smol::future::race(
         async move {
             let _ = fut.await;
@@ -269,8 +271,9 @@ pub(super) static STOP_CHANNEL: std::sync::LazyLock<smol::lock::RwLock<Option<St
 /// UI callback registered at `start_darkirc`. Kept globally so
 /// `send_chat_message` can self-echo even if `event_pub` delivery races
 /// across executors (common mobile failure: Connected but own "hi" missing).
-pub(super) static CALLBACK: std::sync::LazyLock<smol::lock::RwLock<Option<Arc<dyn DarkircEventCallback>>>> =
-    std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
+pub(super) static CALLBACK: std::sync::LazyLock<
+    smol::lock::RwLock<Option<Arc<dyn DarkircEventCallback>>>,
+> = std::sync::LazyLock::new(|| smol::lock::RwLock::new(None));
 
 /// Set after static_sync + sync_selected + history replay finish.
 pub(super) static DAG_SYNCED: AtomicU8 = AtomicU8::new(0);
@@ -384,4 +387,3 @@ pub(super) fn publish_outbound_slots() {
         let _ = std::fs::rename(&tmp, dest);
     }
 }
-

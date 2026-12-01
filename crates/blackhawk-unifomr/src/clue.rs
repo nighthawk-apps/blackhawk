@@ -130,8 +130,8 @@ pub fn expand_a_from_seed(seed: &[u8; 32]) -> Vec<u64> {
     let limit = u32::MAX - (u32::MAX % (CLUE_Q as u32));
     while a.len() < CLUE_N {
         reader.fill(&mut buf);
-        for chunk in buf.chunks_exact(4) {
-            let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in buf.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*chunk);
             if v < limit {
                 a.push((v as u64) % CLUE_Q);
                 if a.len() == CLUE_N {

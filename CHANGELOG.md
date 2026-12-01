@@ -23,6 +23,10 @@ DarkFi pin, until `breaking-darkfid` merges to DarkFi `master` and this repo is 
 
 `Package.swift` does not resolve. No XCFramework is attached to this tag.
 
+## 0.3.1
+
+Pre-launch hardening across Double Ratchet, BLE mesh, transport C-ABI panic fences, RFC 1929 SOCKS5 auth, and clue bounds (`v0.3.1`).
+
 ## 0.3.0
 
-First tagged Blackhawk tree (`v0.3.0`). Superseded by `0.4.0` before any end-user release. Tag `v0.3.1` was not created.
+First tagged Blackhawk tree (`v0.3.0`). Superseded by `0.4.0` before any end-user release.

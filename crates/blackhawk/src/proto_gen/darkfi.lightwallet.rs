@@ -9,7 +9,7 @@ pub struct BlockRange {
     /// End height, inclusive
     #[prost(uint32, tag = "2")]
     pub end_height: u32,
-    /// When true on GetCompactOutputBodies / GetCompactOutputsByFunc, omit `omr_clue` bytes
+    /// When true on GetCompactOutputBodies, omit `omr_clue` bytes
     /// so trial-decrypt clients avoid downloading OMR clue data they do not inspect.
     #[prost(bool, tag = "3")]
     pub omit_omr_clues: bool,

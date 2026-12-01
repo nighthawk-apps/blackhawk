@@ -429,10 +429,7 @@ pub struct ParsedLightwalletEndpoint {
 /// True when the URL authority contains `@` userinfo (which can spoof host checks).
 pub(crate) fn url_has_userinfo(url: &str) -> bool {
     let trimmed = url.trim();
-    let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(trimmed);
+    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     authority.contains('@')
 }
@@ -440,10 +437,7 @@ pub(crate) fn url_has_userinfo(url: &str) -> bool {
 /// Extract host (unbracketed for IPv6 literals like `[::1]:9067`) from a URL.
 pub(crate) fn extract_host_from_url(url: &str) -> &str {
     let trimmed = url.trim();
-    let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(trimmed);
+    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority
         .rsplit_once('@')
@@ -566,7 +560,10 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Retries `probe` across `delays_ms` until it returns `Ok(true)`.
-pub(super) async fn confirm_with_probe<F, Fut>(delays_ms: &[u64], mut probe: F) -> Result<(), String>
+pub(super) async fn confirm_with_probe<F, Fut>(
+    delays_ms: &[u64],
+    mut probe: F,
+) -> Result<(), String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, String>>,
@@ -589,4 +586,3 @@ where
     }
     Err(last_err)
 }
-

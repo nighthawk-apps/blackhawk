@@ -23,9 +23,8 @@ impl LightwalletClient {
             } else {
                 Duration::from_secs(10)
             },
-            // Match lightwalletd `request_timeout_s` (1800). UnifOMR Param2
-            // GetUnifOmrDigest streams ~120 MiB detection keys and a per-message
-            // SIMD encode (D=4096) can exceed 5 minutes.
+            // Generous ceiling for UnifOMR v2 detection-key upload (~30 MiB) and
+            // streaming Batch PIR over Tor/Nym mixnet circuits.
             request_timeout: Duration::from_secs(1800),
             tls_pins: Vec::new(),
             socks5_proxy,
@@ -69,9 +68,8 @@ impl LightwalletClient {
             } else {
                 Duration::from_secs(10)
             },
-            // Match lightwalletd `request_timeout_s` (1800). UnifOMR Param2
-            // GetUnifOmrDigest streams ~120 MiB detection keys and a per-message
-            // SIMD encode (D=4096) can exceed 5 minutes.
+            // Generous ceiling for UnifOMR v2 detection-key upload (~30 MiB) and
+            // streaming Batch PIR over Tor/Nym mixnet circuits.
             request_timeout: Duration::from_secs(1800),
             tls_pins: pins,
             socks5_proxy,
@@ -1863,10 +1861,18 @@ impl LightwalletClient {
                         .await);
                 }
             };
-            let mut out = Vec::with_capacity(limb_count as usize);
+            let max_chunks = usize::max(1, limb_count as usize);
+            let mut out = Vec::with_capacity(max_chunks);
             loop {
                 match stream.message().await {
-                    Ok(Some(chunk)) => out.push((chunk.limb_index, chunk.payload_ciphertexts)),
+                    Ok(Some(chunk)) => {
+                        if out.len() >= max_chunks {
+                            return Err(format!(
+                                "FetchPirBatchStream exceeded requested {max_chunks} limb chunk(s)"
+                            ));
+                        }
+                        out.push((chunk.limb_index, chunk.payload_ciphertexts));
+                    }
                     Ok(None) => break,
                     Err(status) => {
                         return Err(self

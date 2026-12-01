@@ -61,8 +61,7 @@ impl SlidingWindowLimiter {
     }
 }
 
-/// UnifOMR GenDetKey wire size (~19MB for n=512); raise tonic's 4MB default.
-// Param2 UnifOMR detection keys are ~120 MiB on the wire.
+/// Raise tonic's 4 MiB default for UnifOMR v2 detection-key uploads (~30 MiB each).
 pub(super) const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 
 pub(super) fn lwd_client(
@@ -217,7 +216,11 @@ pub fn invalidate_lightwallet_client_pool() {
     }
 }
 
-pub(super) fn pool_key(endpoint: &str, pins: &[[u8; 32]], socks: &Option<(String, u16)>) -> ClientPoolKey {
+pub(super) fn pool_key(
+    endpoint: &str,
+    pins: &[[u8; 32]],
+    socks: &Option<(String, u16)>,
+) -> ClientPoolKey {
     let (socks_host, socks_port) = match socks {
         Some((host, port)) => (host.clone(), *port),
         None => (String::new(), 0),
@@ -349,4 +352,3 @@ pub struct CompactOutputBodyDto {
     pub tx_hash: Vec<u8>,
     pub func_code: u32,
 }
-

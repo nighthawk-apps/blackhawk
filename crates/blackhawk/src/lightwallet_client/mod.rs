@@ -24,17 +24,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-
 mod pool;
 mod rpc;
+#[cfg(test)]
+mod tests;
 mod tls;
 mod types;
 mod validation;
-#[cfg(test)]
-mod tests;
 
 pub use pool::*;
-pub use types::*;
-pub use validation::*;
 #[allow(unused_imports)]
 use tls::*;
+pub use types::*;
+pub use validation::*;

@@ -1,478 +1,487 @@
-    use super::*;
-    use darkfi_serial::serialize_async;
+use super::*;
+use darkfi_serial::serialize_async;
 
-    #[test]
-    fn datastore_reopens_after_the_previous_handle_is_dropped() {
-        let dir = std::env::temp_dir().join(format!(
-            "darkirc-reopen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let held = kvdb_overlay::Database::open_default(&dir).expect("first open");
-        assert!(
-            kvdb_overlay::Database::open_default(&dir).is_err(),
-            "a second open must fail while the first handle still holds the lock"
-        );
-        drop(held);
-        kvdb_overlay::Database::open_default(&dir).expect("reopen after drop");
-        let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn datastore_reopens_after_the_previous_handle_is_dropped() {
+    let dir = std::env::temp_dir().join(format!(
+        "darkirc-reopen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = kvdb_overlay::Database::open_default(&dir).expect("first open");
+    assert!(
+        kvdb_overlay::Database::open_default(&dir).is_err(),
+        "a second open must fail while the first handle still holds the lock"
+    );
+    drop(held);
+    kvdb_overlay::Database::open_default(&dir).expect("reopen after drop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_fresh_stop_is_kept_and_a_stuck_stop_can_be_replaced() {
+    assert!(!may_replace_daemon(STATUS_RUNNING, None));
+    assert!(!may_replace_daemon(STATUS_STARTING, Some(60_000)));
+    assert!(!may_replace_daemon(STATUS_STOPPING, Some(0)));
+    assert!(!may_replace_daemon(
+        STATUS_STOPPING,
+        Some(STUCK_STOP_MS - 1)
+    ));
+    assert!(may_replace_daemon(STATUS_STOPPING, Some(STUCK_STOP_MS)));
+    assert!(may_replace_daemon(STATUS_STOPPING, None));
+    assert!(may_replace_daemon(STATUS_FAILED, None));
+    assert!(may_replace_daemon(STATUS_NOT_RUNNING, None));
+}
+
+#[test]
+fn a_late_thread_does_not_own_a_newer_generation() {
+    assert!(daemon_generation_owns(4, 4));
+    assert!(!daemon_generation_owns(4, 5));
+}
+
+/// A public-channel PRIVMSG produced by upstream `darkirc` is serialized as
+/// `version | msg_type | channel | nick | msg`. This buffer is hand-encoded
+/// in that exact layout (u8 + VarInt-prefixed UTF-8 strings) so the test
+/// fails if the struct field order/count ever drifts from upstream.
+fn upstream_public_privmsg_bytes() -> Vec<u8> {
+    let mut bytes = vec![0x00u8, 0x00u8]; // version = 0, msg_type = 0
+    for s in ["#dev", "alice", "hello world"] {
+        bytes.push(s.len() as u8); // VarInt length (single byte for <0xFD)
+        bytes.extend_from_slice(s.as_bytes());
     }
+    bytes
+}
 
-    #[test]
-    fn a_fresh_stop_is_kept_and_a_stuck_stop_can_be_replaced() {
-        assert!(!may_replace_daemon(STATUS_RUNNING, None));
-        assert!(!may_replace_daemon(STATUS_STARTING, Some(60_000)));
-        assert!(!may_replace_daemon(STATUS_STOPPING, Some(0)));
-        assert!(!may_replace_daemon(
-            STATUS_STOPPING,
-            Some(STUCK_STOP_MS - 1)
-        ));
-        assert!(may_replace_daemon(STATUS_STOPPING, Some(STUCK_STOP_MS)));
-        assert!(may_replace_daemon(STATUS_STOPPING, None));
-        assert!(may_replace_daemon(STATUS_FAILED, None));
-        assert!(may_replace_daemon(STATUS_NOT_RUNNING, None));
+#[test]
+fn deserializes_upstream_public_channel_wire_format() {
+    let bytes = upstream_public_privmsg_bytes();
+    let (msg, consumed): (Privmsg, usize) =
+        smol::block_on(deserialize_async_partial(&bytes)).expect("deserialize");
+
+    assert_eq!(msg.version, 0);
+    assert_eq!(msg.msg_type, 0);
+    assert_eq!(msg.channel, "#dev");
+    assert_eq!(msg.nick, "alice");
+    assert_eq!(msg.msg, "hello world");
+    assert_eq!(consumed, bytes.len());
+}
+
+#[test]
+fn serialized_output_matches_upstream_layout() {
+    let msg = new_privmsg("#dev".into(), "alice".into(), "hello world".into());
+    let encoded = smol::block_on(serialize_async(&msg));
+    // The first two bytes MUST be the version/msg_type prefix.
+    assert_eq!(&encoded[..2], &[0x00, 0x00]);
+    assert_eq!(encoded, upstream_public_privmsg_bytes());
+}
+
+#[test]
+fn round_trips_through_serialize_deserialize() {
+    let original = new_privmsg("#math".into(), "bob".into(), "2+2=4".into());
+    let encoded = smol::block_on(serialize_async(&original));
+    let (decoded, _): (Privmsg, usize) =
+        smol::block_on(deserialize_async_partial(&encoded)).expect("deserialize");
+    assert_eq!(decoded.version, original.version);
+    assert_eq!(decoded.msg_type, original.msg_type);
+    assert_eq!(decoded.channel, original.channel);
+    assert_eq!(decoded.nick, original.nick);
+    assert_eq!(decoded.msg, original.msg);
+}
+
+#[test]
+fn tor_socks5_seeds_use_proxy_authority_and_onion_path() {
+    let auth = crate::transport_manager::current_socks_auth();
+    let seeds = tor_socks5_seeds(9050);
+    assert_eq!(seeds.len(), DARKIRC_ONION_SEEDS.len());
+
+    for (seed, onion) in seeds.iter().zip(DARKIRC_ONION_SEEDS.iter()) {
+        // Scheme + proxy authority must point at the local Tor SOCKS proxy
+        // with RFC 1929 credentials so darkfi's socks5 dialer authenticates.
+        assert_eq!(seed.scheme(), "socks5");
+        assert_eq!(seed.username(), auth.username);
+        assert_eq!(seed.password(), Some(auth.password.as_str()));
+        assert_eq!(seed.host_str(), Some("127.0.0.1"));
+        assert_eq!(seed.port(), Some(9050));
+        // The onion destination must live in the path (proxy semantics).
+        assert_eq!(seed.path(), format!("/{onion}"));
+        assert!(seed.path().ends_with(":9601"));
     }
+}
 
-    #[test]
-    fn a_late_thread_does_not_own_a_newer_generation() {
-        assert!(daemon_generation_owns(4, 4));
-        assert!(!daemon_generation_owns(4, 5));
+#[test]
+fn tor_socks5_seeds_honor_custom_proxy_port() {
+    let seeds = tor_socks5_seeds(9150);
+    assert!(seeds.iter().all(|s| s.port() == Some(9150)));
+}
+
+#[test]
+fn nym_plan_proxies_clearnet_seeds_and_peers_through_nym() {
+    let plan = transport_plan(crate::DarkircTransport::Nym, 1080);
+    assert_eq!(plan.profile_name, "socks5+tls");
+    assert_eq!(plan.seeds.len(), DARKIRC_CLEARNET_SEEDS.len());
+    for seed in &plan.seeds {
+        assert_eq!(seed.scheme(), "socks5+tls");
+        assert_eq!(seed.host_str(), Some("127.0.0.1"));
+        assert_eq!(seed.port(), Some(1080));
+        assert!(seed.path().ends_with(".dark.fi:9600"), "{seed}");
     }
+    assert_eq!(plan.mixed_profiles, vec!["tcp+tls".to_string()]);
+    let proxy = plan.nym_socks5_proxy.unwrap();
+    assert_eq!(
+        (proxy.scheme(), proxy.host_str(), proxy.port()),
+        ("socks5", Some("127.0.0.1"), Some(1080))
+    );
+    assert!(plan.tor_socks5_proxy.is_none());
+    assert!(plan.slow_links);
+}
 
-    /// A public-channel PRIVMSG produced by upstream `darkirc` is serialized as
-    /// `version | msg_type | channel | nick | msg`. This buffer is hand-encoded
-    /// in that exact layout (u8 + VarInt-prefixed UTF-8 strings) so the test
-    /// fails if the struct field order/count ever drifts from upstream.
-    fn upstream_public_privmsg_bytes() -> Vec<u8> {
-        let mut bytes = vec![0x00u8, 0x00u8]; // version = 0, msg_type = 0
-        for s in ["#dev", "alice", "hello world"] {
-            bytes.push(s.len() as u8); // VarInt length (single byte for <0xFD)
-            bytes.extend_from_slice(s.as_bytes());
-        }
-        bytes
+#[test]
+fn nym_plan_mixes_discovered_tcp_tls_peers_via_nym_proxy() {
+    let plan = transport_plan(crate::DarkircTransport::Nym, 1080);
+    let peer = url::Url::parse("tcp+tls://203.0.113.7:9600").unwrap();
+    let routes = darkfi::net::hosts::HostContainer::mix_host(
+        &peer,
+        &[plan.profile_name.to_string()],
+        &plan.mixed_profiles,
+        &plan.tor_socks5_proxy,
+        &plan.nym_socks5_proxy,
+    );
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].scheme(), "socks5+tls");
+    assert_eq!(routes[0].port(), Some(1080));
+    assert_eq!(routes[0].path(), "/203.0.113.7:9600");
+    let onion = url::Url::parse(
+        "tor://abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefab.onion:9601",
+    )
+    .unwrap();
+    assert!(darkfi::net::hosts::HostContainer::mix_host(
+        &onion,
+        &[plan.profile_name.to_string()],
+        &plan.mixed_profiles,
+        &plan.tor_socks5_proxy,
+        &plan.nym_socks5_proxy,
+    )
+    .is_empty());
+}
+
+#[test]
+fn tor_and_direct_plans_are_unchanged() {
+    let tor = transport_plan(crate::DarkircTransport::Tor, 9050);
+    assert_eq!(tor.profile_name, "socks5");
+    assert_eq!(tor.mixed_profiles, vec!["tor".to_string()]);
+    assert!(tor.nym_socks5_proxy.is_none());
+    let direct = transport_plan(crate::DarkircTransport::Direct, 0);
+    assert_eq!(direct.profile_name, "tcp+tls");
+    assert!(direct.seeds.iter().all(|s| s.scheme() == "tcp+tls"));
+    assert!(direct.mixed_profiles.is_empty() && !direct.slow_links);
+}
+
+#[test]
+fn outbound_hud_json_pads_three_sleeping_slots() {
+    let json = format_outbound_slots_json(0, false);
+    assert_eq!(
+        json,
+        r#"[{"slot":0,"state":"sleeping"},{"slot":1,"state":"sleeping"},{"slot":2,"state":"sleeping"}]"#
+    );
+}
+
+#[test]
+fn outbound_hud_json_never_includes_peer_urls() {
+    let json = format_outbound_slots_json(1, true);
+    assert!(!json.contains("url"));
+    assert!(json.contains(r#""state":"connected""#));
+    assert!(json.contains(r#""state":"handshake""#));
+}
+
+#[test]
+fn outbound_slots_api_when_daemon_stopped_is_sleeping_hud() {
+    let json = darkirc_outbound_slots();
+    assert!(json.contains("sleeping"));
+    assert!(json.contains("\"slot\":2"));
+}
+
+#[test]
+fn public_channel_privmsg_stays_plaintext() {
+    let mut msg = new_privmsg("#dev".into(), "alice".into(), "hello".into());
+    try_encrypt_privmsg(&mut msg).unwrap();
+    assert_eq!(msg.channel, "#dev");
+    assert_eq!(msg.msg, "hello");
+}
+
+static DM_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+#[test]
+fn dm_encrypts_channel_nick_and_message() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    let kp = crate::generate_dm_keypair();
+    let sk = bs58::decode(&kp.secret_b58).into_vec().unwrap();
+    let pk = bs58::decode(&kp.public_b58).into_vec().unwrap();
+    register_dm_contact("bob".into(), sk, pk).unwrap();
+    let mut msg = new_privmsg("bob".into(), "alice".into(), "hello".into());
+    try_encrypt_privmsg(&mut msg).unwrap();
+    assert_ne!(msg.channel, "bob");
+    assert_ne!(msg.nick, "alice");
+    assert_ne!(msg.msg, "hello");
+    clear_dm_contacts();
+}
+
+#[test]
+fn dm_register_encrypt_decrypt_unregister_clear_in_memory_only() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    // Ensure zero disk datastore path is needed or touched.
+    assert!(current_datastore_path().is_none());
+
+    let alice = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
+    let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
+    let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+
+    // Alice registers Bob, encrypts a DM in memory.
+    register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
+    let mut wire = new_privmsg("bob".into(), "alice".into(), "secret hello".into());
+    try_encrypt_privmsg(&mut wire).unwrap();
+
+    // Now unregister Bob on Alice's side -> cannot send or decrypt.
+    unregister_dm_contact("bob".into());
+    let mut blocked = new_privmsg("bob".into(), "alice".into(), "blocked".into());
+    assert!(try_encrypt_privmsg(&mut blocked).is_err());
+    assert!(present_privmsg(wire.clone()).is_none());
+
+    // Bob registers Alice in memory -> decrypts Alice's wire message cleanly.
+    register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
+    let decrypted = present_privmsg(wire.clone()).expect("bob decrypts alice DM");
+    assert_eq!(decrypted.channel, "alice");
+    assert_eq!(decrypted.nick, "alice");
+    assert_eq!(decrypted.msg, "secret hello");
+    assert!(!decrypted.is_outgoing);
+
+    // clear_dm_contacts wipes everything from memory.
+    clear_dm_contacts();
+    assert!(present_privmsg(wire).is_none());
+}
+
+#[test]
+fn undecryptable_foreign_dm_is_dropped_not_forwarded_raw() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+
+    let alice = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let carol = crate::generate_dm_keypair();
+    let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+    let carol_sk = bs58::decode(&carol.secret_b58).into_vec().unwrap();
+    let carol_pk = bs58::decode(&carol.public_b58).into_vec().unwrap();
+
+    // Alice encrypts to Bob.
+    register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
+    let mut wire = new_privmsg("bob".into(), "alice".into(), "for bob only".into());
+    try_encrypt_privmsg(&mut wire).unwrap();
+    clear_dm_contacts();
+
+    // Carol only has a contact with herself; foreign DM for Bob MUST drop cleanly.
+    register_dm_contact("dave".into(), carol_sk, carol_pk).unwrap();
+    assert!(present_privmsg(wire).is_none());
+    clear_dm_contacts();
+}
+
+#[test]
+fn dm_register_rejects_empty_nick_and_short_key() {
+    let empty = register_dm_contact(String::new(), vec![0; 32], vec![0; 32]);
+    assert!(empty.is_err());
+    let hash_prefix = register_dm_contact("#bob".into(), vec![1; 32], vec![2; 32]);
+    assert!(hash_prefix.is_err());
+    let short = register_dm_contact("bob".into(), vec![1; 16], vec![0; 32]);
+    assert!(short.is_err());
+}
+
+#[test]
+fn bounded_id_set_caps_size_and_evicts_oldest() {
+    let mut set = BoundedIdSet::new(3);
+    assert!(set.insert("e1".into()));
+    assert!(!set.insert("e1".into()));
+    assert!(set.insert("e2".into()));
+    assert!(set.insert("e3".into()));
+    assert!(set.insert("e4".into()));
+    assert_eq!(set.set.len(), 3);
+    assert!(!set.set.contains("e1"));
+    assert!(set.set.contains("e2"));
+    assert!(set.set.contains("e4"));
+}
+
+#[test]
+fn configure_darkirc_clamps_dags_and_sets_fast_mode() {
+    configure_darkirc(0, true);
+    assert_eq!(
+        DARKIRC_DAGS_COUNT.load(Ordering::Relaxed),
+        DARKIRC_MAX_DAGS as u32
+    );
+    assert!(DARKIRC_FAST_MODE.load(Ordering::Relaxed));
+
+    configure_darkirc(6, false);
+    assert_eq!(DARKIRC_DAGS_COUNT.load(Ordering::Relaxed), 6);
+    assert!(!DARKIRC_FAST_MODE.load(Ordering::Relaxed));
+
+    configure_darkirc(999, false);
+    assert_eq!(
+        DARKIRC_DAGS_COUNT.load(Ordering::Relaxed),
+        DARKIRC_MAX_DAGS as u32
+    );
+}
+
+#[test]
+fn dm_decrypt_rejects_non_zero_channel_sentinel() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    let alice = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
+    let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
+    let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+
+    let a_sk = crypto_box::SecretKey::from_slice(&alice_sk).unwrap();
+    let b_pk = crypto_box::PublicKey::from_slice(&bob_pk).unwrap();
+    let saltbox = crypto_box::ChaChaBox::new(&b_pk, &a_sk);
+    let self_box = crypto_box::ChaChaBox::new(&a_sk.public_key(), &a_sk);
+    let bad_channel = Privmsg {
+        version: PRIVMSG_VERSION,
+        msg_type: PRIVMSG_MSG_TYPE,
+        channel: irc2::crypto::saltbox::encrypt(&saltbox, b"not-zero-sentinel"),
+        nick: irc2::crypto::saltbox::encrypt(&self_box, &[0x00; MAX_NICK_LEN]),
+        msg: irc2::crypto::saltbox::encrypt(&saltbox, b"hello"),
+    };
+
+    register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
+    assert!(present_privmsg(bad_channel).is_none());
+    clear_dm_contacts();
+}
+
+#[test]
+fn needs_dag_refresh_detects_wall_clock_suspend_skew() {
+    let threshold = std::time::Duration::from_secs(3600);
+    // Short monotonic and short wall -> no refresh
+    assert!(!needs_dag_refresh(
+        std::time::Duration::from_secs(30),
+        Some(std::time::Duration::from_secs(30)),
+        threshold,
+    ));
+    // Suspended > 1h: monotonic barely moved, wall jumped > 1h -> refresh
+    assert!(needs_dag_refresh(
+        std::time::Duration::from_secs(30),
+        Some(std::time::Duration::from_secs(3700)),
+        threshold,
+    ));
+    // Normal uptime >= 1h with backwards wall clock -> still refreshes on monotonic
+    assert!(needs_dag_refresh(
+        std::time::Duration::from_secs(3600),
+        None,
+        threshold,
+    ));
+}
+
+#[test]
+fn dm_ratchet_auto_upgrade_forward_secrecy_and_stock_interop() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    crate::ratchet::clear_outgoing_echo_cache();
+
+    let alice = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
+    let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
+    let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+
+    // 1. Alice has ratchet_capable = true (&dr=1 QR), Bob starts as stock default (false)
+    //    and auto-upgrades upon receiving Alice's first NHDR1: DM.
+    register_dm_contact_ex("bob".into(), alice_sk, bob_pk, true).unwrap();
+    let mut outgoing = new_privmsg("bob".into(), "alice_nick".into(), "secret #1".into());
+    try_encrypt_privmsg(&mut outgoing).unwrap();
+
+    // Outgoing echo from Alice recovers her plaintext even though ratchet encrypted it.
+    if let Ok(mut slot) = LAST_SELF_NICK.lock() {
+        *slot = "alice_nick".into();
     }
-
-    #[test]
-    fn deserializes_upstream_public_channel_wire_format() {
-        let bytes = upstream_public_privmsg_bytes();
-        let (msg, consumed): (Privmsg, usize) =
-            smol::block_on(deserialize_async_partial(&bytes)).expect("deserialize");
-
-        assert_eq!(msg.version, 0);
-        assert_eq!(msg.msg_type, 0);
-        assert_eq!(msg.channel, "#dev");
-        assert_eq!(msg.nick, "alice");
-        assert_eq!(msg.msg, "hello world");
-        assert_eq!(consumed, bytes.len());
-    }
-
-    #[test]
-    fn serialized_output_matches_upstream_layout() {
-        let msg = new_privmsg("#dev".into(), "alice".into(), "hello world".into());
-        let encoded = smol::block_on(serialize_async(&msg));
-        // The first two bytes MUST be the version/msg_type prefix.
-        assert_eq!(&encoded[..2], &[0x00, 0x00]);
-        assert_eq!(encoded, upstream_public_privmsg_bytes());
-    }
-
-    #[test]
-    fn round_trips_through_serialize_deserialize() {
-        let original = new_privmsg("#math".into(), "bob".into(), "2+2=4".into());
-        let encoded = smol::block_on(serialize_async(&original));
-        let (decoded, _): (Privmsg, usize) =
-            smol::block_on(deserialize_async_partial(&encoded)).expect("deserialize");
-        assert_eq!(decoded.version, original.version);
-        assert_eq!(decoded.msg_type, original.msg_type);
-        assert_eq!(decoded.channel, original.channel);
-        assert_eq!(decoded.nick, original.nick);
-        assert_eq!(decoded.msg, original.msg);
-    }
-
-    #[test]
-    fn tor_socks5_seeds_use_proxy_authority_and_onion_path() {
-        let auth = crate::transport_manager::current_socks_auth();
-        let seeds = tor_socks5_seeds(9050);
-        assert_eq!(seeds.len(), DARKIRC_ONION_SEEDS.len());
-
-        for (seed, onion) in seeds.iter().zip(DARKIRC_ONION_SEEDS.iter()) {
-            // Scheme + proxy authority must point at the local Tor SOCKS proxy
-            // with RFC 1929 credentials so darkfi's socks5 dialer authenticates.
-            assert_eq!(seed.scheme(), "socks5");
-            assert_eq!(seed.username(), auth.username);
-            assert_eq!(seed.password(), Some(auth.password.as_str()));
-            assert_eq!(seed.host_str(), Some("127.0.0.1"));
-            assert_eq!(seed.port(), Some(9050));
-            // The onion destination must live in the path (proxy semantics).
-            assert_eq!(seed.path(), format!("/{onion}"));
-            assert!(seed.path().ends_with(":9601"));
-        }
-    }
-
-    #[test]
-    fn tor_socks5_seeds_honor_custom_proxy_port() {
-        let seeds = tor_socks5_seeds(9150);
-        assert!(seeds.iter().all(|s| s.port() == Some(9150)));
-    }
-
-    #[test]
-    fn nym_plan_proxies_clearnet_seeds_and_peers_through_nym() {
-        let plan = transport_plan(crate::DarkircTransport::Nym, 1080);
-        assert_eq!(plan.profile_name, "socks5+tls");
-        assert_eq!(plan.seeds.len(), DARKIRC_CLEARNET_SEEDS.len());
-        for seed in &plan.seeds {
-            assert_eq!(seed.scheme(), "socks5+tls");
-            assert_eq!(seed.host_str(), Some("127.0.0.1"));
-            assert_eq!(seed.port(), Some(1080));
-            assert!(seed.path().ends_with(".dark.fi:9600"), "{seed}");
-        }
-        assert_eq!(plan.mixed_profiles, vec!["tcp+tls".to_string()]);
-        let proxy = plan.nym_socks5_proxy.unwrap();
-        assert_eq!(
-            (proxy.scheme(), proxy.host_str(), proxy.port()),
-            ("socks5", Some("127.0.0.1"), Some(1080))
-        );
-        assert!(plan.tor_socks5_proxy.is_none());
-        assert!(plan.slow_links);
-    }
-
-    #[test]
-    fn nym_plan_mixes_discovered_tcp_tls_peers_via_nym_proxy() {
-        let plan = transport_plan(crate::DarkircTransport::Nym, 1080);
-        let peer = url::Url::parse("tcp+tls://203.0.113.7:9600").unwrap();
-        let routes = darkfi::net::hosts::HostContainer::mix_host(
-            &peer,
-            &[plan.profile_name.to_string()],
-            &plan.mixed_profiles,
-            &plan.tor_socks5_proxy,
-            &plan.nym_socks5_proxy,
-        );
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].scheme(), "socks5+tls");
-        assert_eq!(routes[0].port(), Some(1080));
-        assert_eq!(routes[0].path(), "/203.0.113.7:9600");
-        let onion = url::Url::parse(
-            "tor://abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefab.onion:9601",
+    // Bob registers Alice WITHOUT ratchet_capable first (simulating legacy contact book)
+    // Wait: DM_CONTACTS is shared per process, so simulate sequential endpoints:
+    // First check Alice's outgoing echo path:
+    {
+        let a_sk =
+            crypto_box::SecretKey::from_slice(&bs58::decode(&alice.secret_b58).into_vec().unwrap())
+                .unwrap();
+        let b_pk =
+            crypto_box::PublicKey::from_slice(&bs58::decode(&bob.public_b58).into_vec().unwrap())
+                .unwrap();
+        let inner = irc2::crypto::saltbox::try_decrypt(
+            &crypto_box::ChaChaBox::new(&b_pk, &a_sk),
+            &bs58::decode(&outgoing.msg).into_vec().unwrap(),
         )
         .unwrap();
-        assert!(darkfi::net::hosts::HostContainer::mix_host(
-            &onion,
-            &[plan.profile_name.to_string()],
-            &plan.mixed_profiles,
-            &plan.tor_socks5_proxy,
-            &plan.nym_socks5_proxy,
-        )
-        .is_empty());
+        assert!(String::from_utf8_lossy(&inner).starts_with(crate::ratchet::NHDR_PREFIX));
     }
 
-    #[test]
-    fn tor_and_direct_plans_are_unchanged() {
-        let tor = transport_plan(crate::DarkircTransport::Tor, 9050);
-        assert_eq!(tor.profile_name, "socks5");
-        assert_eq!(tor.mixed_profiles, vec!["tor".to_string()]);
-        assert!(tor.nym_socks5_proxy.is_none());
-        let direct = transport_plan(crate::DarkircTransport::Direct, 0);
-        assert_eq!(direct.profile_name, "tcp+tls");
-        assert!(direct.seeds.iter().all(|s| s.scheme() == "tcp+tls"));
-        assert!(direct.mixed_profiles.is_empty() && !direct.slow_links);
-    }
+    // Now register Bob's side as `ratchet_capable = false` (plain contact) and receive Alice's NHDR1:
+    clear_dm_contacts();
+    register_dm_contact("alice".into(), bob_sk.clone(), alice_pk.clone()).unwrap();
+    let shown = present_privmsg(outgoing).expect("bob decrypts NHDR1 and auto-upgrades");
+    assert_eq!(shown.channel, "alice");
+    assert_eq!(shown.msg, "secret #1");
+    assert!(!shown.is_outgoing);
 
-    #[test]
-    fn outbound_hud_json_pads_three_sleeping_slots() {
-        let json = format_outbound_slots_json(0, false);
-        assert_eq!(
-            json,
-            r#"[{"slot":0,"state":"sleeping"},{"slot":1,"state":"sleeping"},{"slot":2,"state":"sleeping"}]"#
-        );
-    }
+    // Because Bob auto-upgraded, Bob's reply is also NHDR1: (ratcheted).
+    let mut bob_reply = new_privmsg("alice".into(), "bob_nick".into(), "bob reply 1".into());
+    try_encrypt_privmsg(&mut bob_reply).unwrap();
+    let b_sk = crypto_box::SecretKey::from_slice(&bob_sk).unwrap();
+    let a_pk = crypto_box::PublicKey::from_slice(&alice_pk).unwrap();
+    let inner_reply = irc2::crypto::saltbox::try_decrypt(
+        &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
+        &bs58::decode(&bob_reply.msg).into_vec().unwrap(),
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&inner_reply).starts_with(crate::ratchet::NHDR_PREFIX));
 
-    #[test]
-    fn outbound_hud_json_never_includes_peer_urls() {
-        let json = format_outbound_slots_json(1, true);
-        assert!(!json.contains("url"));
-        assert!(json.contains(r#""state":"connected""#));
-        assert!(json.contains(r#""state":"handshake""#));
-    }
+    // 2. Plain stock contact (`ratchet_capable = false`) still sends plain saltbox for upstream darkirc.
+    clear_dm_contacts();
+    register_dm_contact(
+        "stock_bob".into(),
+        bs58::decode(&alice.secret_b58).into_vec().unwrap(),
+        bs58::decode(&bob.public_b58).into_vec().unwrap(),
+    )
+    .unwrap();
+    let mut stock_msg = new_privmsg("stock_bob".into(), "alice".into(), "plain hello".into());
+    try_encrypt_privmsg(&mut stock_msg).unwrap();
+    let inner_stock = irc2::crypto::saltbox::try_decrypt(
+        &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
+        &bs58::decode(&stock_msg.msg).into_vec().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&inner_stock), "plain hello");
+    clear_dm_contacts();
+    crate::ratchet::clear_outgoing_echo_cache();
+}
 
-    #[test]
-    fn outbound_slots_api_when_daemon_stopped_is_sleeping_hud() {
-        let json = darkirc_outbound_slots();
-        assert!(json.contains("sleeping"));
-        assert!(json.contains("\"slot\":2"));
-    }
-
-    #[test]
-    fn public_channel_privmsg_stays_plaintext() {
-        let mut msg = new_privmsg("#dev".into(), "alice".into(), "hello".into());
-        try_encrypt_privmsg(&mut msg).unwrap();
-        assert_eq!(msg.channel, "#dev");
-        assert_eq!(msg.msg, "hello");
-    }
-
-    static DM_TEST_MUTEX: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn dm_encrypts_channel_nick_and_message() {
-        let _guard = DM_TEST_MUTEX.lock().unwrap();
-        clear_dm_contacts();
-        let kp = crate::generate_dm_keypair();
-        let sk = bs58::decode(&kp.secret_b58).into_vec().unwrap();
-        let pk = bs58::decode(&kp.public_b58).into_vec().unwrap();
-        register_dm_contact("bob".into(), sk, pk).unwrap();
-        let mut msg = new_privmsg("bob".into(), "alice".into(), "hello".into());
-        try_encrypt_privmsg(&mut msg).unwrap();
-        assert_ne!(msg.channel, "bob");
-        assert_ne!(msg.nick, "alice");
-        assert_ne!(msg.msg, "hello");
-        clear_dm_contacts();
-    }
-
-    #[test]
-    fn dm_register_encrypt_decrypt_unregister_clear_in_memory_only() {
-        let _guard = DM_TEST_MUTEX.lock().unwrap();
-        clear_dm_contacts();
-        // Ensure zero disk datastore path is needed or touched.
-        assert!(current_datastore_path().is_none());
-
-        let alice = crate::generate_dm_keypair();
-        let bob = crate::generate_dm_keypair();
-        let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
-        let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
-        let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
-        let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
-
-        // Alice registers Bob, encrypts a DM in memory.
-        register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
-        let mut wire = new_privmsg("bob".into(), "alice".into(), "secret hello".into());
-        try_encrypt_privmsg(&mut wire).unwrap();
-
-        // Now unregister Bob on Alice's side -> cannot send or decrypt.
-        unregister_dm_contact("bob".into());
-        let mut blocked = new_privmsg("bob".into(), "alice".into(), "blocked".into());
-        assert!(try_encrypt_privmsg(&mut blocked).is_err());
-        assert!(present_privmsg(wire.clone()).is_none());
-
-        // Bob registers Alice in memory -> decrypts Alice's wire message cleanly.
-        register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
-        let decrypted = present_privmsg(wire.clone()).expect("bob decrypts alice DM");
-        assert_eq!(decrypted.channel, "alice");
-        assert_eq!(decrypted.nick, "alice");
-        assert_eq!(decrypted.msg, "secret hello");
-        assert!(!decrypted.is_outgoing);
-
-        // clear_dm_contacts wipes everything from memory.
-        clear_dm_contacts();
-        assert!(present_privmsg(wire).is_none());
-    }
-
-    #[test]
-    fn undecryptable_foreign_dm_is_dropped_not_forwarded_raw() {
-        let _guard = DM_TEST_MUTEX.lock().unwrap();
-        clear_dm_contacts();
-
-        let alice = crate::generate_dm_keypair();
-        let bob = crate::generate_dm_keypair();
-        let carol = crate::generate_dm_keypair();
-        let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
-        let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
-        let carol_sk = bs58::decode(&carol.secret_b58).into_vec().unwrap();
-        let carol_pk = bs58::decode(&carol.public_b58).into_vec().unwrap();
-
-        // Alice encrypts to Bob.
-        register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
-        let mut wire = new_privmsg("bob".into(), "alice".into(), "for bob only".into());
-        try_encrypt_privmsg(&mut wire).unwrap();
-        clear_dm_contacts();
-
-        // Carol only has a contact with herself; foreign DM for Bob MUST drop cleanly.
-        register_dm_contact("dave".into(), carol_sk, carol_pk).unwrap();
-        assert!(present_privmsg(wire).is_none());
-        clear_dm_contacts();
-    }
-
-    #[test]
-    fn dm_register_rejects_empty_nick_and_short_key() {
-        let empty = register_dm_contact(String::new(), vec![0; 32], vec![0; 32]);
-        assert!(empty.is_err());
-        let hash_prefix = register_dm_contact("#bob".into(), vec![1; 32], vec![2; 32]);
-        assert!(hash_prefix.is_err());
-        let short = register_dm_contact("bob".into(), vec![1; 16], vec![0; 32]);
-        assert!(short.is_err());
-    }
-
-    #[test]
-    fn bounded_id_set_caps_size_and_evicts_oldest() {
-        let mut set = BoundedIdSet::new(3);
-        assert!(set.insert("e1".into()));
-        assert!(!set.insert("e1".into()));
-        assert!(set.insert("e2".into()));
-        assert!(set.insert("e3".into()));
-        assert!(set.insert("e4".into()));
-        assert_eq!(set.set.len(), 3);
-        assert!(!set.set.contains("e1"));
-        assert!(set.set.contains("e2"));
-        assert!(set.set.contains("e4"));
-    }
-
-    #[test]
-    fn configure_darkirc_clamps_dags_and_sets_fast_mode() {
-        configure_darkirc(0, true);
-        assert_eq!(
-            DARKIRC_DAGS_COUNT.load(Ordering::Relaxed),
-            DARKIRC_MAX_DAGS as u32
-        );
-        assert!(DARKIRC_FAST_MODE.load(Ordering::Relaxed));
-
-        configure_darkirc(6, false);
-        assert_eq!(DARKIRC_DAGS_COUNT.load(Ordering::Relaxed), 6);
-        assert!(!DARKIRC_FAST_MODE.load(Ordering::Relaxed));
-
-        configure_darkirc(999, false);
-        assert_eq!(
-            DARKIRC_DAGS_COUNT.load(Ordering::Relaxed),
-            DARKIRC_MAX_DAGS as u32
-        );
-    }
-
-    #[test]
-    fn dm_decrypt_rejects_non_zero_channel_sentinel() {
-        let _guard = DM_TEST_MUTEX.lock().unwrap();
-        clear_dm_contacts();
-        let alice = crate::generate_dm_keypair();
-        let bob = crate::generate_dm_keypair();
-        let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
-        let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
-        let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
-        let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
-
-        let a_sk = crypto_box::SecretKey::from_slice(&alice_sk).unwrap();
-        let b_pk = crypto_box::PublicKey::from_slice(&bob_pk).unwrap();
-        let saltbox = crypto_box::ChaChaBox::new(&b_pk, &a_sk);
-        let self_box = crypto_box::ChaChaBox::new(&a_sk.public_key(), &a_sk);
-        let bad_channel = Privmsg {
-            version: PRIVMSG_VERSION,
-            msg_type: PRIVMSG_MSG_TYPE,
-            channel: irc2::crypto::saltbox::encrypt(&saltbox, b"not-zero-sentinel"),
-            nick: irc2::crypto::saltbox::encrypt(&self_box, &[0x00; MAX_NICK_LEN]),
-            msg: irc2::crypto::saltbox::encrypt(&saltbox, b"hello"),
-        };
-
-        register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
-        assert!(present_privmsg(bad_channel).is_none());
-        clear_dm_contacts();
-    }
-
-    #[test]
-    fn needs_dag_refresh_detects_wall_clock_suspend_skew() {
-        let threshold = std::time::Duration::from_secs(3600);
-        // Short monotonic and short wall -> no refresh
-        assert!(!needs_dag_refresh(
-            std::time::Duration::from_secs(30),
-            Some(std::time::Duration::from_secs(30)),
-            threshold,
-        ));
-        // Suspended > 1h: monotonic barely moved, wall jumped > 1h -> refresh
-        assert!(needs_dag_refresh(
-            std::time::Duration::from_secs(30),
-            Some(std::time::Duration::from_secs(3700)),
-            threshold,
-        ));
-        // Normal uptime >= 1h with backwards wall clock -> still refreshes on monotonic
-        assert!(needs_dag_refresh(
-            std::time::Duration::from_secs(3600),
-            None,
-            threshold,
-        ));
-    }
-
-    #[test]
-    fn dm_ratchet_auto_upgrade_forward_secrecy_and_stock_interop() {
-        let _guard = DM_TEST_MUTEX.lock().unwrap();
-        clear_dm_contacts();
-        crate::ratchet::clear_outgoing_echo_cache();
-
-        let alice = crate::generate_dm_keypair();
-        let bob = crate::generate_dm_keypair();
-        let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
-        let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
-        let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
-        let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
-
-        // 1. Alice has ratchet_capable = true (&dr=1 QR), Bob starts as stock default (false)
-        //    and auto-upgrades upon receiving Alice's first NHDR1: DM.
-        register_dm_contact_ex("bob".into(), alice_sk, bob_pk, true).unwrap();
-        let mut outgoing = new_privmsg("bob".into(), "alice_nick".into(), "secret #1".into());
-        try_encrypt_privmsg(&mut outgoing).unwrap();
-
-        // Outgoing echo from Alice recovers her plaintext even though ratchet encrypted it.
-        if let Ok(mut slot) = LAST_SELF_NICK.lock() {
-            *slot = "alice_nick".into();
-        }
-        // Bob registers Alice WITHOUT ratchet_capable first (simulating legacy contact book)
-        // Wait: DM_CONTACTS is shared per process, so simulate sequential endpoints:
-        // First check Alice's outgoing echo path:
-        {
-            let a_sk = crypto_box::SecretKey::from_slice(&bs58::decode(&alice.secret_b58).into_vec().unwrap()).unwrap();
-            let b_pk = crypto_box::PublicKey::from_slice(&bs58::decode(&bob.public_b58).into_vec().unwrap()).unwrap();
-            let inner = irc2::crypto::saltbox::try_decrypt(
-                &crypto_box::ChaChaBox::new(&b_pk, &a_sk),
-                &bs58::decode(&outgoing.msg).into_vec().unwrap(),
-            )
-            .unwrap();
-            assert!(String::from_utf8_lossy(&inner).starts_with(crate::ratchet::NHDR_PREFIX));
-        }
-
-        // Now register Bob's side as `ratchet_capable = false` (plain contact) and receive Alice's NHDR1:
-        clear_dm_contacts();
-        register_dm_contact("alice".into(), bob_sk.clone(), alice_pk.clone()).unwrap();
-        let shown = present_privmsg(outgoing).expect("bob decrypts NHDR1 and auto-upgrades");
-        assert_eq!(shown.channel, "alice");
-        assert_eq!(shown.msg, "secret #1");
-        assert!(!shown.is_outgoing);
-
-        // Because Bob auto-upgraded, Bob's reply is also NHDR1: (ratcheted).
-        let mut bob_reply = new_privmsg("alice".into(), "bob_nick".into(), "bob reply 1".into());
-        try_encrypt_privmsg(&mut bob_reply).unwrap();
-        let b_sk = crypto_box::SecretKey::from_slice(&bob_sk).unwrap();
-        let a_pk = crypto_box::PublicKey::from_slice(&alice_pk).unwrap();
-        let inner_reply = irc2::crypto::saltbox::try_decrypt(
-            &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
-            &bs58::decode(&bob_reply.msg).into_vec().unwrap(),
-        )
-        .unwrap();
-        assert!(String::from_utf8_lossy(&inner_reply).starts_with(crate::ratchet::NHDR_PREFIX));
-
-        // 2. Plain stock contact (`ratchet_capable = false`) still sends plain saltbox for upstream darkirc.
-        clear_dm_contacts();
-        register_dm_contact("stock_bob".into(), bs58::decode(&alice.secret_b58).into_vec().unwrap(), bs58::decode(&bob.public_b58).into_vec().unwrap()).unwrap();
-        let mut stock_msg = new_privmsg("stock_bob".into(), "alice".into(), "plain hello".into());
-        try_encrypt_privmsg(&mut stock_msg).unwrap();
-        let inner_stock = irc2::crypto::saltbox::try_decrypt(
-            &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
-            &bs58::decode(&stock_msg.msg).into_vec().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&inner_stock), "plain hello");
-        clear_dm_contacts();
-        crate::ratchet::clear_outgoing_echo_cache();
-    }
-
-    #[test]
-    fn start_darkirc_refuses_direct_when_disabled() {
-        let prev = crate::transport_manager::direct_disabled();
-        crate::transport_manager::set_direct_disabled(true);
-        let res = start_darkirc_inner(
-            "/tmp/nh_unused_darkirc_test".into(),
-            crate::DarkircTransport::Direct,
-            0,
-            None,
-        );
-        crate::transport_manager::set_direct_disabled(prev);
-        assert!(matches!(
-            res,
-            Err(DarkfiWalletNativeError::ConnectionFailed(_))
-        ));
-    }
+#[test]
+fn start_darkirc_refuses_direct_when_disabled() {
+    let prev = crate::transport_manager::direct_disabled();
+    crate::transport_manager::set_direct_disabled(true);
+    let res = start_darkirc_inner(
+        "/tmp/nh_unused_darkirc_test".into(),
+        crate::DarkircTransport::Direct,
+        0,
+        None,
+    );
+    crate::transport_manager::set_direct_disabled(prev);
+    assert!(matches!(
+        res,
+        Err(DarkfiWalletNativeError::ConnectionFailed(_))
+    ));
+}

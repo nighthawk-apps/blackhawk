@@ -5,7 +5,8 @@ use super::*;
 pub(super) const PAYMENT_MEMOS_TREE: &str = "payment_memos";
 pub(super) const PAYMENT_RECIPIENTS_TREE: &str = "payment_recipients";
 
-pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<Option<[u8; 32]>>> = LazyLock::new(|| RwLock::new(None));
+pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<Option<[u8; 32]>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 /// Install the XChaCha20-Poly1305 key used for payment memo/recipient blobs.
 pub(crate) fn set_payment_meta_key(key: [u8; 32]) {
@@ -439,7 +440,11 @@ pub(super) async fn append_commitment_suffix(
     Ok(())
 }
 
-pub(super) fn persist_received_memo_from_tx_hash(drk: &drk::Drk, tx_hash: &[u8], memo_bytes: &[u8]) {
+pub(super) fn persist_received_memo_from_tx_hash(
+    drk: &drk::Drk,
+    tx_hash: &[u8],
+    memo_bytes: &[u8],
+) {
     if memo_bytes.is_empty() || tx_hash.len() != 32 {
         return;
     }
@@ -616,7 +621,11 @@ pub(crate) async fn rewind_wallet_after_reorg(
             target: "wallet-sync",
             "reset_to_height failed (no inverse diffs); clearing Merkle/SMT state to rebuild to {rollback_height}"
         );
-        if let Ok(tree) = drk.cache.kvdb.open_tree_default(drk::cache::KVDB_MONEY_SMT_TREE) {
+        if let Ok(tree) = drk
+            .cache
+            .kvdb
+            .open_tree_default(drk::cache::KVDB_MONEY_SMT_TREE)
+        {
             let _ = tree.clear();
         }
         for tree_name in [

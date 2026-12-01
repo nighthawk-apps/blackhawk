@@ -365,7 +365,11 @@ impl SyncEngine {
     }
 
     fn load_chain_identity_from_disk(&self) {
-        let dir = self.data_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(dir) = dir else {
             return;
         };
@@ -373,13 +377,20 @@ impl SyncEngine {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let name = raw.trim().to_ascii_lowercase();
             if !name.is_empty() {
-                *self.verified_chain_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+                *self
+                    .verified_chain_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(name);
             }
         }
     }
 
     fn persist_chain_identity(&self, name: &str) {
-        let dir = self.data_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(dir) = dir else {
             return;
         };
@@ -388,7 +399,11 @@ impl SyncEngine {
     }
 
     fn clear_chain_identity_file(&self) {
-        let dir = self.data_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(dir) = dir else {
             return;
         };
@@ -402,7 +417,10 @@ impl SyncEngine {
         if normalized.is_empty() {
             return Err("lightwalletd chain_name is empty".into());
         }
-        let mut guard = self.verified_chain_name.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .verified_chain_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             None => {
                 *guard = Some(normalized.clone());
@@ -419,11 +437,17 @@ impl SyncEngine {
     }
 
     pub fn last_accepted_block(&self) -> Option<(u32, [u8; 32])> {
-        *self.last_accepted_block.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .last_accepted_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn recent_accepted_blocks(&self) -> Vec<(u32, [u8; 32])> {
-        self.accepted_blocks.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.accepted_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn record_accepted_block(&self, height: u32, hash: &[u8]) {
@@ -432,8 +456,14 @@ impl SyncEngine {
         }
         let mut h = [0u8; 32];
         h.copy_from_slice(hash);
-        *self.last_accepted_block.lock().unwrap_or_else(|e| e.into_inner()) = Some((height, h));
-        let mut ring = self.accepted_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .last_accepted_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((height, h));
+        let mut ring = self
+            .accepted_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if ring.last().is_some_and(|(prev_h, _)| *prev_h >= height) {
             ring.retain(|(existing_h, _)| *existing_h < height);
         }
@@ -445,12 +475,21 @@ impl SyncEngine {
     }
 
     pub fn clear_last_accepted_block(&self) {
-        *self.last_accepted_block.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.accepted_blocks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self
+            .last_accepted_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.accepted_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn mark_reorg_detected(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).reorg_detected = true;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reorg_detected = true;
     }
 
     /// Record pipeline prefetch / apply heights for UI / tracing.
@@ -531,7 +570,11 @@ impl SyncEngine {
 
     /// Get current sync status.
     pub fn status(&self) -> LightSyncStatus {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
     }
 
     /// Update scanned height.
@@ -584,12 +627,18 @@ impl SyncEngine {
 
     /// Get current chain tip height.
     pub fn chain_tip(&self) -> u32 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).chain_tip
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chain_tip
     }
 
     /// Get the last locally scanned height.
     pub fn scanned_height(&self) -> u32 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).scanned_height
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scanned_height
     }
 
     /// Whether the wallet is still behind the chain tip (more blocks to scan).
@@ -623,13 +672,13 @@ impl SyncEngine {
 
         // Detect reorg case 3: server tip matches a previously accepted height
         // with a different block hash.
-        let accepted_mismatch =
-            self.last_accepted_block
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|(ah, ahash)| {
-                    ah == height && !hash.is_empty() && ahash.as_slice() != hash
-                });
+        let accepted_mismatch = self
+            .last_accepted_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(ah, ahash)| {
+                ah == height && !hash.is_empty() && ahash.as_slice() != hash
+            });
 
         let reorg_detected = same_height_reorg || tip_regression || accepted_mismatch;
 
@@ -909,12 +958,18 @@ impl SyncEngine {
 
     /// Whether a reorg has been detected and needs handling.
     pub fn needs_reorg_recovery(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).reorg_detected
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reorg_detected
     }
 
     /// Clear the reorg flag without rewinding (e.g. after manual rescan).
     pub fn clear_reorg_flag(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).reorg_detected = false;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reorg_detected = false;
     }
 
     /// Reset all server-dependent state when switching lightwalletd servers
@@ -943,7 +998,10 @@ impl SyncEngine {
         // Reset atomic counters for backend catch-up detection
         self.prev_chain_tip.store(0, Ordering::Relaxed);
         self.last_tip_update.store(0, Ordering::Relaxed);
-        *self.verified_chain_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .verified_chain_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.clear_last_accepted_block();
         self.clear_chain_identity_file();
         crate::lightwallet_client::clear_detection_key_pool();
@@ -956,12 +1014,18 @@ impl SyncEngine {
 
     /// Whether the OMR downgrade warning should be shown in the UI.
     pub fn has_omr_downgrade_warning(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).omr_downgrade_warning
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .omr_downgrade_warning
     }
 
     /// Acknowledge the OMR downgrade warning (user dismissed the banner).
     pub fn acknowledge_omr_downgrade(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).omr_downgrade_warning = false;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .omr_downgrade_warning = false;
     }
 }
 

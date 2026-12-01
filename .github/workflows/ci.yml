@@ -11,6 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt -p blackhawk-unifomr -p blackhawk -- --check
+      - name: Clippy blackhawk-unifomr
+        run: cargo clippy -p blackhawk-unifomr --all-targets --no-deps -- -D warnings
       - name: Test blackhawk-unifomr
         run: cargo test -p blackhawk-unifomr
       - name: Package blackhawk-unifomr

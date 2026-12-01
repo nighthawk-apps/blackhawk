@@ -121,7 +121,8 @@ impl PreparedClueWindow {
 fn scalar_pt_factor(q0: u64, t: u64) -> Result<(u64, u64), String> {
     let q_mod_t = q0 % t;
     let neg_t = q0 - (t % q0);
-    let delta = mod_inv(neg_t, q0).ok_or_else(|| "plaintext modulus not coprime to Q_0".to_string())?;
+    let delta =
+        mod_inv(neg_t, q0).ok_or_else(|| "plaintext modulus not coprime to Q_0".to_string())?;
     Ok((q_mod_t, delta))
 }
 
@@ -185,7 +186,8 @@ impl UnifOmrClient {
                 let mut local_rng = rng();
                 let m_u64 = coeff.rem_euclid(t as i64) as u64;
                 // Constant poly in NTT has all coefficients equal to scaled constant term.
-                let pt_const = (((m_u64 * q_mod_t) % t) as u128 * delta as u128 % q0 as u128) as u64;
+                let pt_const =
+                    (((m_u64 * q_mod_t) % t) as u128 * delta as u128 % q0 as u128) as u64;
 
                 let mut seed = [0u8; 32];
                 local_rng.fill_bytes(&mut seed);
@@ -276,10 +278,8 @@ impl UnifOmrClient {
                 for bit in 0..CLUE_ELL {
                     let b_off = c_off + bit * 2 * poly_bytes;
                     let c0 = unpack_20bit(&digest[b_off..b_off + poly_bytes], degree)?;
-                    let c1 = unpack_20bit(
-                        &digest[b_off + poly_bytes..b_off + 2 * poly_bytes],
-                        degree,
-                    )?;
+                    let c1 =
+                        unpack_20bit(&digest[b_off + poly_bytes..b_off + 2 * poly_bytes], degree)?;
                     let prod = plan.mul_mod_signed(&c1, &self.det_sk_coeffs);
                     let mut dec = Vec::with_capacity(degree);
                     for i in 0..degree {
@@ -470,7 +470,10 @@ impl UnifOmrDetector {
     }
 
     /// Precompute BFV-NTT clue matrices once for a whole window (shared across detection keys).
-    pub fn prepare_window(&self, messages: &[RlweCiphertext]) -> Result<PreparedClueWindow, OmrError> {
+    pub fn prepare_window(
+        &self,
+        messages: &[RlweCiphertext],
+    ) -> Result<PreparedClueWindow, OmrError> {
         let degree = self.params.degree();
         let ctx0 = self
             .params
@@ -575,16 +578,10 @@ impl UnifOmrDetector {
             .map(|chunk| {
                 let mut local_bytes = Vec::with_capacity(CLUE_ELL * 2 * (degree * 20).div_ceil(8));
                 for bit in 0..CLUE_ELL {
-                    let c0 = dot_product(
-                        parsed_key.b_polys.iter(),
-                        chunk.a_polys_ntt[bit].iter(),
-                    )
-                    .map_err(|e| format!("BFV c0 dot_product: {e:?}"))?;
-                    let c1 = dot_product(
-                        parsed_key.a_polys.iter(),
-                        chunk.a_polys_ntt[bit].iter(),
-                    )
-                    .map_err(|e| format!("BFV c1 dot_product: {e:?}"))?;
+                    let c0 = dot_product(parsed_key.b_polys.iter(), chunk.a_polys_ntt[bit].iter())
+                        .map_err(|e| format!("BFV c0 dot_product: {e:?}"))?;
+                    let c1 = dot_product(parsed_key.a_polys.iter(), chunk.a_polys_ntt[bit].iter())
+                        .map_err(|e| format!("BFV c1 dot_product: {e:?}"))?;
                     let acc = Ciphertext::new(vec![c0, c1], &self.params)
                         .map_err(|e| format!("build acc ciphertext: {e:?}"))?;
                     let mut out_ct = &chunk.b_pts[bit] - &acc;
@@ -846,7 +843,10 @@ mod tests {
         assert_eq!(detector.scheme(), "unifomr-v2");
         let notes = vec![(100u32, vec![ClueNote { omr_clue: clue }])];
         let digest = detector.evaluate(&det_key, &notes).unwrap();
-        assert_eq!(digest.len(), 5 + CLUE_ELL * 2 * (BFV_DEGREE * 20).div_ceil(8));
+        assert_eq!(
+            digest.len(),
+            5 + CLUE_ELL * 2 * (BFV_DEGREE * 20).div_ceil(8)
+        );
         assert_eq!(digest.len(), 40_965);
         let (_, slot_heights) = flatten_messages(&notes);
         let slots = client.decrypt_digest_slots(&digest).unwrap();
@@ -953,11 +953,11 @@ mod tests {
         let sk = SecretKey::random(&pir_params, &mut r);
         let pk = PublicKey::new(&sk, &mut r);
         let pt = Plaintext::try_encode(&[1u64], Encoding::simd(), &pir_params).unwrap();
-        let mut switched: Ciphertext =
-            <PublicKey as fhe_traits::FheEncrypter<Plaintext, Ciphertext>>::try_encrypt(
-                &pk, &pt, &mut r,
-            )
-            .unwrap();
+        let mut switched: Ciphertext = <PublicKey as fhe_traits::FheEncrypter<
+            Plaintext,
+            Ciphertext,
+        >>::try_encrypt(&pk, &pt, &mut r)
+        .unwrap();
         switched.switch_to_level(1).unwrap();
         assert!(check_fresh_ciphertext(&switched, &pir_params)
             .unwrap_err()
@@ -986,7 +986,10 @@ mod tests {
         let mut messages = vec![empty; n];
         let mut slot_heights = vec![1u32; MAX_OMR_MESSAGES - 5];
         slot_heights.extend(std::iter::repeat_n(2u32, 15));
-        assert!(cap_messages_to_whole_heights(&mut messages, &mut slot_heights));
+        assert!(cap_messages_to_whole_heights(
+            &mut messages,
+            &mut slot_heights
+        ));
         assert_eq!(slot_heights.len(), MAX_OMR_MESSAGES - 5);
     }
 }

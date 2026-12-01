@@ -12,7 +12,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLACKHAWK_ROOT="${BLACKHAWK_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 ROOT="${WALLET_ROOT:-$(cd "$BLACKHAWK_ROOT/../nighthawk-android-wallet" && pwd)}"
 ARTIFACTS="$ROOT/artifacts/mobile-ffi"
-JNILIBS="$ROOT/darkfi-android-sdk/src/main/jniLibs"
 ANDROID_API="${ANDROID_API:-27}"
 
 pinned_ndk_version() {
@@ -219,7 +218,7 @@ done
   cargo ndk "${ndk_args[@]}" build --release -p blackhawk --lib --features nym-android,darkirc
 )
 
-T="$BLACKHAWK_ROOT/target"
+T="${CARGO_TARGET_DIR:-$BLACKHAWK_ROOT/target}"
 copy_one() {
   local triple="$1"
   local abi="$2"

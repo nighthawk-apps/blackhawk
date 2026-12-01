@@ -77,7 +77,11 @@ impl NttPlan {
     fn new(n: usize, psi: u64) -> Self {
         let q = CLUE_Q;
         assert!(n.is_power_of_two() && n >= 2);
-        assert_eq!(mod_pow(psi, n as u64, q), q - 1, "psi^(n) must equal -1 mod q");
+        assert_eq!(
+            mod_pow(psi, n as u64, q),
+            q - 1,
+            "psi^(n) must equal -1 mod q"
+        );
 
         let omega = ((psi as u128 * psi as u128) % q as u128) as u64;
         let psi_inv = mod_inv(psi, q).expect("psi invertible mod q");
@@ -186,10 +190,7 @@ impl NttPlan {
         let q = self.q;
         let q_i = q as i64;
         let mut a_ntt: Vec<u64> = a.iter().map(|&v| v % q).collect();
-        let mut s_ntt: Vec<u64> = s
-            .iter()
-            .map(|&v| v.rem_euclid(q_i) as u64)
-            .collect();
+        let mut s_ntt: Vec<u64> = s.iter().map(|&v| v.rem_euclid(q_i) as u64).collect();
         self.forward(&mut a_ntt);
         self.forward(&mut s_ntt);
         for (x, y) in a_ntt.iter_mut().zip(&s_ntt) {

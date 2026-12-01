@@ -29,7 +29,8 @@ pub(super) fn tor_socks5_seeds(tor_socks_port: u16) -> Vec<url::Url> {
 }
 
 /// Clearnet darkirc seeds (upstream `bin/darkirc/darkirc_config.toml`).
-pub(super) const DARKIRC_CLEARNET_SEEDS: [&str; 2] = ["lilith0.dark.fi:9600", "lilith1.dark.fi:9600"];
+pub(super) const DARKIRC_CLEARNET_SEEDS: [&str; 2] =
+    ["lilith0.dark.fi:9600", "lilith1.dark.fi:9600"];
 
 /// Seeds, active profile, and transport mixing for one [`crate::DarkircTransport`].
 pub(super) struct TransportPlan {
@@ -109,4 +110,3 @@ pub(super) async fn sleep_or_stop(stop_rx: &smol::channel::Receiver<()>, dur: st
     })
     .await;
 }
-

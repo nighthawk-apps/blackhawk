@@ -26,7 +26,10 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     !label.is_empty() && !label.contains('.') && rest.eq_ignore_ascii_case(suffix)
 }
 
-pub(super) fn cert_hostname_matches(cert: &x509_parser::certificate::X509Certificate<'_>, host: &str) -> bool {
+pub(super) fn cert_hostname_matches(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+    host: &str,
+) -> bool {
     use x509_parser::extensions::GeneralName;
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for name in &san.value.general_names {

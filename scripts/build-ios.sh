@@ -13,7 +13,7 @@ ROOT="${WALLET_ROOT:-$(cd "$BLACKHAWK_ROOT/../nighthawk-ios-wallet" && pwd)}"
 FFI_SRC="$BLACKHAWK_ROOT/crates/blackhawk"
 MODULES="$ROOT/modules/Sources/DarkfiCore"
 XCFRAMEWORK="$MODULES/DarkfiCore.xcframework"
-export CARGO_HOME="$ROOT/.cargo-home"
+export CARGO_HOME="${CARGO_HOME:-$ROOT/.cargo-home}"
 # Keep artifacts under the iOS tree.
 export CARGO_TARGET_DIR="$ROOT/rust/target"
 
@@ -31,8 +31,18 @@ fi
 cd "$BLACKHAWK_ROOT"
 
 DARKFI_PROOF_DIR="$BLACKHAWK_ROOT/third_party/darkfi/src/event_graph/proof"
-if [ ! -f "$DARKFI_PROOF_DIR/rlnv2-diff-register.zk.bin" ] && [ -x "$ROOT/../nighthawk-android-wallet/scripts/compile-darkfi-zkas-proofs.sh" ]; then
-  DARKFI_SRC="$BLACKHAWK_ROOT/third_party/darkfi" "$ROOT/../nighthawk-android-wallet/scripts/compile-darkfi-zkas-proofs.sh"
+if [ ! -f "$DARKFI_PROOF_DIR/rlnv2-diff-register.zk.bin" ]; then
+  if [ -x "$ROOT/../nighthawk-android-wallet/scripts/compile-darkfi-zkas-proofs.sh" ]; then
+    DARKFI_SRC="$BLACKHAWK_ROOT/third_party/darkfi" "$ROOT/../nighthawk-android-wallet/scripts/compile-darkfi-zkas-proofs.sh"
+  elif [ -d "$BLACKHAWK_ROOT/third_party/darkfi" ]; then
+    (
+      cd "$BLACKHAWK_ROOT/third_party/darkfi"
+      cargo build --release -p zkas
+      for zk in src/event_graph/proof/*.zk; do
+        ./target/release/zkas "$zk" -o "${zk}.bin"
+      done
+    )
+  fi
 fi
 
 # --lib: skip localnet_tx (required-features = ["localnet"]).

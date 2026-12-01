@@ -419,7 +419,7 @@ pub(super) async fn try_omr_sync(
     // Register UnifOMR clue PK for every wallet payment address (same wallet-level
     // sk_clue). Senders look up by payment pubkey — default-only registration missed
     // secondary addresses. Each registration is Schnorr-signed under the payment key.
-    if sync_engine.strict_omr_only() && scheme.contains("unifomr") {
+    if sync_engine.strict_omr_only() && scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
         if let Ok((_sk, pk)) =
             crate::unifomr::clue_keypair_from_wallet(&secret_bytes[..], omr_network.to_byte())
         {
@@ -490,8 +490,11 @@ pub(super) async fn try_omr_sync(
         }
     }
 
-    if !scheme.contains("unifomr") {
-        return Err(format!("Unsupported OMR scheme from server: {scheme}"));
+    if scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+        return Err(format!(
+            "Unsupported OMR scheme from server: {scheme} (expected {})",
+            blackhawk_unifomr::UNIFOMR_SCHEME_NAME
+        ));
     }
     let trial_decrypt_all = !sync_engine.strict_omr_only();
     if trial_decrypt_all {
@@ -802,7 +805,10 @@ pub(super) async fn insert_compact_tx_history_row(
 
 /// Sparse OMR window apply. Callers fetch commitments, nullifiers, and blocks
 /// before taking the wallet write lock.
-pub(super) async fn apply_omr_sparse_window(drk: &drk::Drk, window: &PreparedOmrWindow) -> Result<(), String> {
+pub(super) async fn apply_omr_sparse_window(
+    drk: &drk::Drk,
+    window: &PreparedOmrWindow,
+) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
     use darkfi_money_contract::model::Coin;
@@ -1424,7 +1430,10 @@ pub(super) fn decrypt_unif_omr_heights(
     let mut heights = BTreeSet::new();
     let mut off = 0usize;
     for (i, client_crypto) in clients.iter().enumerate() {
-        if off.checked_add(4).is_none_or(|e| e > encrypted_digest.len()) {
+        if off
+            .checked_add(4)
+            .is_none_or(|e| e > encrypted_digest.len())
+        {
             return Err(format!("truncated multi-key UnifOMR digest at key[{i}]"));
         }
         let len = u32::from_le_bytes([
@@ -1486,8 +1495,7 @@ pub fn redact_sync_error(error: &str) -> String {
         redacted = onion.replace_all(&redacted, "[redacted-addr]").into_owned();
     }
     if let Some(url) = RE_URL.get_or_init(|| {
-        Regex::new(r"(https?://|tcp://|tcp\+tls://|socks5(?:\+tls)?://|grpc://|wss?://)[^\s]+")
-            .ok()
+        Regex::new(r"(https?://|tcp://|tcp\+tls://|socks5(?:\+tls)?://|grpc://|wss?://)[^\s]+").ok()
     }) {
         redacted = url.replace_all(&redacted, "[redacted-url]").into_owned();
     }
@@ -1537,4 +1545,3 @@ pub(crate) fn append_commitment_leaves(
     }
     Ok(n)
 }
-

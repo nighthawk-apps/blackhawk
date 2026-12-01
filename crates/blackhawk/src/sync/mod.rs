@@ -15,7 +15,7 @@
 //!    Advanced → Experimental UnifOMR). Server FHE filtering returns a sparse
 //!    match set; commitments + nullifiers still cover the full scan window for
 //!    Merkle completeness. Requires a lightwalletd built with UnifOMR v2
-//!    (crate feature `fhe-omr`, advertised scheme `unifomr-v2`); otherwise sync
+//!    (crate feature `unifomr`, advertised scheme `unifomr-v2`); otherwise sync
 //!    halts rather than falling back to trial decrypt.
 //!
 //! 3. **Direct darkfid** — DISABLED in production. Only available behind
@@ -39,13 +39,12 @@ use smol::Executor;
 use crate::lightwallet_sync::{LightSyncStatus, LightSyncType, SyncEngine};
 use crate::DrkPtr;
 
-
 mod block_apply;
 mod merkle;
 mod omr;
-mod trial;
 #[cfg(test)]
 mod tests;
+mod trial;
 
 use block_apply::*;
 pub use merkle::*;
@@ -540,7 +539,12 @@ pub(super) static CLUE_PK_REGISTERED: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
 > = std::sync::OnceLock::new();
 
-pub(super) fn clue_registration_id(server: &str, network: u8, pay_pk: &[u8; 32], clue_pk: &[u8]) -> [u8; 32] {
+pub(super) fn clue_registration_id(
+    server: &str,
+    network: u8,
+    pay_pk: &[u8; 32],
+    clue_pk: &[u8],
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("darkfi-mobile-ffi clue-reg v1");
     h.update(&(server.len() as u64).to_le_bytes());
     h.update(server.as_bytes());
@@ -609,7 +613,10 @@ pub(super) fn ensure_chain_matches_wallet(
 /// Returns Ok(()) on successful sync cycle, Err on server/connection failure.
 /// Run one sync cycle, converting a panic into a cycle error so the
 /// background sync thread keeps running.
-pub(super) async fn run_sync_cycle_fenced(drk: &DrkPtr, sync_engine: &SyncEngine) -> Result<(), String> {
+pub(super) async fn run_sync_cycle_fenced(
+    drk: &DrkPtr,
+    sync_engine: &SyncEngine,
+) -> Result<(), String> {
     use futures::FutureExt;
     match std::panic::AssertUnwindSafe(try_lightwallet_sync(drk, sync_engine))
         .catch_unwind()
@@ -644,7 +651,10 @@ pub(super) async fn discover_reorg_rollback_height(
     fallback
 }
 
-pub(super) async fn try_lightwallet_sync(drk: &DrkPtr, sync_engine: &SyncEngine) -> Result<(), String> {
+pub(super) async fn try_lightwallet_sync(
+    drk: &DrkPtr,
+    sync_engine: &SyncEngine,
+) -> Result<(), String> {
     {
         let guard = drk.read().await;
         ensure_no_dangling_coin_tx(&guard).await;

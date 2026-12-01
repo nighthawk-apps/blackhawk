@@ -1043,7 +1043,7 @@ mod tests {
         assert!(wait_until_running(Duration::from_millis(10)).is_err());
     }
 
-    /// Live mainnet round trip: `cargo test -p darkfi-mobile-ffi nym_live -- --ignored`.
+    /// Live mainnet round trip: `cargo test -p blackhawk --features nym nym_live -- --ignored`.
     #[test]
     #[ignore]
     fn nym_live_http_through_socks() {

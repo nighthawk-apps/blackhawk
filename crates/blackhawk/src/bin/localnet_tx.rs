@@ -70,7 +70,7 @@ async fn probe_or_recover(wallet: &DrkWalletPtr, recover: bool) -> Result<(), St
     use darkfi_sdk::crypto::note::AeadEncryptedNote;
     use darkfi_serial::Decodable;
 
-    let (secrets, known, scanned_keys, balance) = {
+    let (secrets, known, _scanned_keys, balance) = {
         let drk = wallet.read().await;
         let secrets = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
         let coins = drk.get_coins(true).await.map_err(|e| e.to_string())?;
@@ -119,10 +119,8 @@ async fn probe_or_recover(wallet: &DrkWalletPtr, recover: bool) -> Result<(), St
     };
     println!("BALANCE={balance}");
 
-    let client = blackhawk::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lwd(),
-        None,
-    );
+    let client =
+        blackhawk::lightwallet_client::LightwalletClient::from_endpoint_and_pin(&lwd(), None);
     let info = client.get_light_info().await?;
     let tip = info.chain_tip_height;
     println!("TIP={tip}");
@@ -202,10 +200,8 @@ async fn sync_wallet(wallet: &DrkWalletPtr) -> Result<u64, String> {
 async fn ensure_genesis_tree(wallet: &DrkWalletPtr) -> Result<(), String> {
     let stamp = env_dir().join("merkle-rebuilt");
     let _ = sync_wallet(wallet).await?;
-    let client = blackhawk::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        &lwd(),
-        None,
-    );
+    let client =
+        blackhawk::lightwallet_client::LightwalletClient::from_endpoint_and_pin(&lwd(), None);
     let tip = client.get_light_info().await?.chain_tip_height;
     let drk = wallet.read().await;
     let height = sync::spendable_rebuild_height(&drk, tip)?;

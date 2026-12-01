@@ -311,4 +311,3 @@ pub(crate) fn assert_contiguous_heights(
     }
     Ok(())
 }
-

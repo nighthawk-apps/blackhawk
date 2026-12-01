@@ -87,7 +87,8 @@ pub fn decode(bytes: &[u8]) -> Result<MeshPacket, CodecError> {
     if bytes.len() < off + 4 {
         return Err(CodecError::TooShort);
     }
-    let plen = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+    let plen =
+        u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
     off += 4;
     if plen > typ.payload_limit() || plen > MAX_PAYLOAD {
         return Err(CodecError::PayloadTooLarge);

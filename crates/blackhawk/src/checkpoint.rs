@@ -172,7 +172,12 @@ pub async fn download_and_apply_checkpoint(
     let tree_state = client
         .get_authenticated_tree_state(checkpoint.height)
         .await
-        .map_err(|e| format!("GetTreeState verification failed for checkpoint {}: {e}", checkpoint.height))?;
+        .map_err(|e| {
+            format!(
+                "GetTreeState verification failed for checkpoint {}: {e}",
+                checkpoint.height
+            )
+        })?;
     if tree_state.state_root.len() != 32 || checkpoint.state_root.len() != 32 {
         return Err(format!(
             "Checkpoint {} missing 32-byte state_root",
@@ -229,8 +234,7 @@ pub async fn download_and_apply_checkpoint(
         if !nfs.is_empty() {
             let overlay = drk::cache::CacheOverlay::new(&drk.cache)
                 .map_err(|e| format!("Checkpoint SMT overlay: {e}"))?;
-            let store =
-                drk::cache::CacheSmtStorage::new(overlay, drk::cache::KVDB_MONEY_SMT_TREE);
+            let store = drk::cache::CacheSmtStorage::new(overlay, drk::cache::KVDB_MONEY_SMT_TREE);
             let mut smt = drk::cache::CacheSmt::new(
                 store,
                 darkfi_sdk::crypto::smt::PoseidonFp::new(),

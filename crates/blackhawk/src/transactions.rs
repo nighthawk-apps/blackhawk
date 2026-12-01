@@ -155,8 +155,10 @@ pub async fn prefetch_contract_zkas(
     else {
         return Ok(());
     };
-    let client =
-        crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(url, lightwallet_tls_pin);
+    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
+        url,
+        lightwallet_tls_pin,
+    );
     let warmed = crate::zkas_cache::warm_zkas_cache(&client, contract_ids).await?;
     if warmed == 0 {
         let missing = contract_ids.iter().any(|id| {
@@ -377,10 +379,7 @@ pub(crate) async fn resolve_outgoing_omr_clue(
     let lw_url = lightwallet_server_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "UnifOMR clue requires a lightwallet URL (GetCluePublicKey)"
-                .to_string()
-        })?;
+        .ok_or_else(|| "UnifOMR clue requires a lightwallet URL (GetCluePublicKey)".to_string())?;
     let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
         lw_url,
         lightwallet_tls_pin,

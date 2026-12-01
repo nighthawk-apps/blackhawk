@@ -140,8 +140,10 @@ pub fn unpad_frame(padded: &[u8]) -> Result<Vec<u8>, LwdCtrlError> {
     if padded.len() < 4 {
         return Err(LwdCtrlError::Empty);
     }
-    let n = usize::try_from(u32::from_be_bytes([padded[0], padded[1], padded[2], padded[3]]))
-        .map_err(|_| LwdCtrlError::TooLarge)?;
+    let n = usize::try_from(u32::from_be_bytes([
+        padded[0], padded[1], padded[2], padded[3],
+    ]))
+    .map_err(|_| LwdCtrlError::TooLarge)?;
     let end = 4usize.checked_add(n).ok_or(LwdCtrlError::TooLarge)?;
     if n > EVENT_INNER_MAX || end > padded.len() {
         return Err(LwdCtrlError::TooLarge);
