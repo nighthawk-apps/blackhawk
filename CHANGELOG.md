@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+Crate version `0.4.2`. Git tag `v0.4.2`.
+
+Ships the post-`v0.4.1` tree: feature-gated transport, PIR stream bounds, the `unifomr-v2` scheme check, and TLS tests aimed at `testnet.lightwalletd.com`. Light-wallet proto stays `2.2.0`.
+
 ## 0.4.1
 
 Crate version `0.4.1`. Git tag `v0.4.1`.

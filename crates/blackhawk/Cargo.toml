@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -36,7 +36,7 @@ path = "src/bin/localnet_tx.rs"
 required-features = ["localnet"]
 
 [dependencies]
-blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.1" }
+blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.2" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }

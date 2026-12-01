@@ -1,5 +1,5 @@
 // swift-tools-version: 5.9
-// Not a working package on v0.4.1. The checksum is a placeholder and
+// Not a working package on v0.4.2. The checksum is a placeholder and
 // swift/Sources/Blackhawk does not exist. Restore this manifest when a
 // release attaches blackhawkFFI.xcframework.zip. See docs/tasks/single-unifomr.md.
 import PackageDescription
@@ -25,7 +25,7 @@ let package = Package(
         .binaryTarget(
             name: "blackhawkFFI",
             // Replace tag + checksum when publishing a GitHub Release archive.
-            url: "https://github.com/nighthawk-apps/blackhawk/releases/download/v0.4.1/blackhawkFFI.xcframework.zip",
+            url: "https://github.com/nighthawk-apps/blackhawk/releases/download/v0.4.2/blackhawkFFI.xcframework.zip",
             checksum: "0000000000000000000000000000000000000000000000000000000000000000"
         ),
     ]

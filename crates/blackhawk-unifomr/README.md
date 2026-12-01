@@ -8,10 +8,10 @@ Wire bytes are specified in [`WIRE.md`](WIRE.md). Light-wallet protocol version 
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.1" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.2" }
 ```
 
-Until this crate is on crates.io, use the git tag above. After publication the crates.io line is `blackhawk-unifomr = "0.4.1"`.
+Until this crate is on crates.io, use the git tag above. After publication the crates.io line is `blackhawk-unifomr = "0.4.2"`.
 
 ```bash
 cargo test -p blackhawk-unifomr
