@@ -417,7 +417,7 @@ pub struct OmrCapabilities {
     /// Whether OMR is currently enabled and operational
     #[prost(bool, tag = "1")]
     pub enabled: bool,
-    /// Supported OMR scheme name ("unifomr" when enabled)
+    /// Supported OMR scheme name ("unifomr-v2" when enabled)
     #[prost(string, tag = "2")]
     pub scheme: ::prost::alloc::string::String,
     /// Server-side false positive rate (informational)
@@ -1244,7 +1244,7 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Get server OMR capabilities (scheme is always "unifomr" when enabled).
+        /// Get server OMR capabilities (scheme is always "unifomr-v2" when enabled).
         pub async fn get_omr_capabilities(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,

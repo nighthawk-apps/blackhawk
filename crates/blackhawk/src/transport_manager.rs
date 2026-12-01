@@ -374,16 +374,16 @@ pub fn apply(kind: TransportKind, nym_port: u16, tor_port: u16) -> Result<(), St
             #[cfg(feature = "nym")]
             {
                 crate::nym::start_nym_proxy(nym_port).map_err(|e| format!("{e}"))?;
+                crate::lightwallet_client::set_default_socks5_proxy(Some((
+                    "127.0.0.1".into(),
+                    nym_port,
+                )));
             }
             #[cfg(not(feature = "nym"))]
             {
                 let _ = nym_port;
                 return Err("nym feature not compiled".into());
             }
-            crate::lightwallet_client::set_default_socks5_proxy(Some((
-                "127.0.0.1".into(),
-                nym_port,
-            )));
         }
         TransportKind::Tor => {
             #[cfg(feature = "nym")]

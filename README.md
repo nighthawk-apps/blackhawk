@@ -47,7 +47,7 @@ No end-user build has shipped. Do not reintroduce PerfOMR, BFV-OMR, or a second 
 
 ## Publishing and consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.0`. Light-wallet proto is `2.2.0` (see [`CHANGELOG.md`](CHANGELOG.md)).
+Crate version, `bridge_version()`, and git tag are `v0.4.1`. Light-wallet proto is `2.2.0` (see [`CHANGELOG.md`](CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` when you want chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (no DarkFi, MIT)
 
@@ -60,7 +60,7 @@ cargo package -p blackhawk-unifomr
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.0" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.1" }
 ```
 
 ### 2. `blackhawk` Rust wallet
@@ -71,7 +71,7 @@ One wallet runtime per process. Transport, Arti, Nym, and DarkIRC are process-wi
 
 ### 3. iOS and Android binaries
 
-Not published on this tag. [`Package.swift`](Package.swift) has a zero checksum and no Swift sources. iOS builds with `nighthawk-ios-wallet/scripts/build-darkfi-mobile-ffi-ios.sh`. Android builds with `nighthawk-android-wallet/scripts/build-darkfi-mobile-ffi-android.sh` against its `third_party/blackhawk` submodule. Kotlin package `com.nighthawkapps.lib.uniffi.blackhawk` stays the ABI. Those scripts move into this repo in the task above.
+Not published as an XCFramework or AAR on this tag. [`Package.swift`](Package.swift) stays a placeholder until those binaries exist. Wallet builds call [`scripts/build-ios.sh`](scripts/build-ios.sh) and [`scripts/build-android.sh`](scripts/build-android.sh). The Android repo may still keep a `third_party/blackhawk` submodule pinned to this tag for F-Droid, which clones submodules. A local sibling `../blackhawk` wins when it is present. Kotlin package `com.nighthawkapps.lib.uniffi.blackhawk` stays the ABI.
 
 ---
 

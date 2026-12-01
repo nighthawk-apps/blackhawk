@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+Crate version `0.4.1`. Git tag `v0.4.1`.
+
+`wallet` is the only default feature. Nighthawk Android, iOS, and desktop builds pass `darkirc` and `nym` explicitly. UniFFI error `FeatureDisabled` is returned when a throwing DarkIRC or Nym entry point is called and that feature was not compiled. `register_dm_contact` no longer reports success in that build.
+
+`OmrCapabilities` comments say `unifomr-v2`. Android and iOS build scripts live in `scripts/`.
+
 ## 0.4.0
 
 Crate version `0.4.0`. Git tag `v0.4.0`.

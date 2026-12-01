@@ -15,15 +15,15 @@ Do this cleanup in the same client update that picks up DarkFi `master` after `b
 
 ## Remove or rename when the DarkFi tree is replaced
 
-- [ ] Rename lightwalletd’s `fhe-omr` feature to `unifomr`. The feature already enables `blackhawk-unifomr` and advertises `unifomr-v2`.
-- [ ] Point Moonshine and lightwalletd at the published `blackhawk-unifomr` crate instead of a path re-export, once `cargo publish -p blackhawk-unifomr` has run for the tag.
-- [ ] Delete leftover comments that still describe PerfOMR, BFV-OMR, degree 2048, a 37 KiB query, or ePrint 2025 as if they were this build. `crates/blackhawk/src/omr.rs` was updated for the v0.4.0 tag; re-check after the DarkFi swap, including Moonshine’s “No PerfOMR fallback” string.
-- [ ] Regenerate `proto_gen` comments that still say the scheme is `"unifomr"` rather than `unifomr-v2`. `OmrScheme::proto_name` now returns `unifomr-v2`. Matchers use `contains("unifomr")`, so both strings still match.
-- [ ] Drop `nighthawk-android-wallet`’s `third_party/blackhawk` submodule and build from tag `v0.4.0` (or the tag cut with the DarkFi update).
-- [ ] Move `build-darkfi-mobile-ffi-android.sh` and `build-darkfi-mobile-ffi-ios.sh` into this repo under `scripts/`, then have the wallets call them.
-- [ ] Make `wallet` the only default Cargo feature. Pass `darkirc`, `nym`, and `nym-android` explicitly from the wallet build scripts. Today they stay in `default` so a pull does not drop chat or Nym before those scripts move.
-- [ ] Return `FeatureDisabled` from UDL functions whose Cargo feature is off. `register_dm_contact` currently returns success when `darkirc` is off. Regenerating Kotlin and Swift belongs with that change, not before it.
-- [ ] Publish the XCFramework and AAR on the tag, then restore `Package.swift`. The manifest on this tag is a placeholder and is not a working Swift package.
+- [x] Rename lightwalletd’s `fhe-omr` feature to `unifomr`. Default `cargo test --lib` is 118 passed. `cargo test --lib --features unifomr` is 136 passed, 1 ignored.
+- [ ] Point Moonshine and lightwalletd at a crates.io `blackhawk-unifomr`. They still path-depend on `../blackhawk/crates/blackhawk-unifomr` at `0.4.1`. Publish is blocked on a crates.io token, and `Package.swift` still has no XCFramework.
+- [x] Moonshine no longer says “No PerfOMR fallback.” Historical audit notes still mention PerfOMR and degree 2048 as past findings.
+- [x] Proto comments in blackhawk, lightwalletd, and Moonshine say `unifomr-v2`. `proto_gen` in blackhawk matches.
+- [ ] Android `third_party/blackhawk` stays a submodule so F-Droid can clone it. Local builds prefer the sibling `../blackhawk`. Pin that submodule to tag `v0.4.1` when the tag exists.
+- [x] `scripts/build-android.sh` and `scripts/build-ios.sh` live in this repo. The wallet scripts exec them and pass `darkirc` plus `nym` or `nym-android`.
+- [x] `wallet` is the only default feature. Desktop Cargo.toml and the build scripts opt into `darkirc` and `nym`. `cargo check -p blackhawk --no-default-features --tests` passes. `cargo test -p blackhawk --lib --features darkirc,nym` passes the scheme-name test.
+- [x] Throwing DarkIRC and Nym entry points return `FeatureDisabled` when that feature is off. Kotlin and Swift stay on the previous generated bindings until the native library is rebuilt, because a new binding checksum would not match the shipped `.so` and XCFramework.
+- [ ] XCFramework and AAR are not on a release yet. `Package.swift` stays a placeholder.
 
 ## Do not do in that update
 

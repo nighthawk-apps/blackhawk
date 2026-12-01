@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -11,10 +11,9 @@ publish = false
 
 [features]
 # `wallet` is sync, transfer, DAO, tokens, trial decrypt, and the UnifOMR
-# client. It is always compiled. `darkirc` and `nym` stay in `default` until
-# the breaking-darkfid client update moves the wallet build scripts.
-# See docs/tasks/single-unifomr.md.
-default = ["wallet", "darkirc", "nym"]
+# client. Chat and Nym are opt-in so a third-party build does not link them
+# unless the wallet script asks. Nighthawk builds pass `darkirc` and `nym`.
+default = ["wallet"]
 wallet = []
 darkirc = ["dep:darkirc"]
 # Core Nym (iOS + Android + Desktop). Android adds JNI TLS via `nym-android`.
@@ -37,7 +36,7 @@ path = "src/bin/localnet_tx.rs"
 required-features = ["localnet"]
 
 [dependencies]
-blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.0" }
+blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.1" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }

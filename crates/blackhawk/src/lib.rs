@@ -91,7 +91,9 @@ pub fn register_dm_contact(
     _my_secret: Vec<u8>,
     _their_public: Vec<u8>,
 ) -> Result<(), DarkfiWalletNativeError> {
-    Ok(())
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "darkirc".to_string(),
+    ))
 }
 
 #[cfg(not(feature = "darkirc"))]
@@ -101,7 +103,9 @@ pub fn register_dm_contact_ex(
     _their_public: Vec<u8>,
     _ratchet_capable: bool,
 ) -> Result<(), DarkfiWalletNativeError> {
-    Ok(())
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "darkirc".to_string(),
+    ))
 }
 
 #[cfg(not(feature = "darkirc"))]
@@ -134,8 +138,8 @@ pub fn start_darkirc(
     _socks_port: u16,
     _callback: Option<Box<dyn DarkircEventCallback>>,
 ) -> Result<(), DarkfiWalletNativeError> {
-    Err(DarkfiWalletNativeError::CryptoError(
-        "darkirc feature not compiled".to_string(),
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "darkirc".to_string(),
     ))
 }
 
@@ -150,8 +154,8 @@ pub fn send_chat_message(
     _nick: String,
     _message: String,
 ) -> Result<(), DarkfiWalletNativeError> {
-    Err(DarkfiWalletNativeError::CryptoError(
-        "darkirc feature not compiled".to_string(),
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "darkirc".to_string(),
     ))
 }
 
@@ -215,6 +219,8 @@ pub enum DarkfiWalletNativeError {
     OmrDetectionFailed(String),
     #[error("trial decrypt failed: {0}")]
     TrialDecryptFailed(String),
+    #[error("feature not compiled: {0}")]
+    FeatureDisabled(String),
 }
 
 type ResultWallet<T> = Result<T, DarkfiWalletNativeError>;
@@ -662,8 +668,8 @@ pub fn nym_status() -> String {
 
 #[cfg(not(feature = "nym"))]
 pub fn start_nym_proxy(_socks_listen: String) -> Result<bool, DarkfiWalletNativeError> {
-    Err(DarkfiWalletNativeError::NativeDrkUnavailable(
-        "nym feature not compiled".to_string(),
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "nym".to_string(),
     ))
 }
 
@@ -752,9 +758,7 @@ fn start_nym_route(requested_port: u16) -> ResultWallet<u16> {
 
 #[cfg(not(feature = "nym"))]
 fn start_nym_route(_requested_port: u16) -> ResultWallet<u16> {
-    Err(DarkfiWalletNativeError::NativeDrkUnavailable(
-        "Nym routing was requested but the nym feature is not compiled".to_string(),
-    ))
+    Err(DarkfiWalletNativeError::FeatureDisabled("nym".to_string()))
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {

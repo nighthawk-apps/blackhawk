@@ -259,6 +259,7 @@ enum DarkfiWalletNativeError {
     "TransactionBuildFailed",
     "OmrDetectionFailed",
     "TrialDecryptFailed",
+    "FeatureDisabled",
 };
 
 interface DarkfiWalletHandle {
