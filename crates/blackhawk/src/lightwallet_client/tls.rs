@@ -7,9 +7,8 @@ pub(super) struct PinnedVerifier {
     pub(super) pinned_sha256: Vec<[u8; 32]>,
 }
 
-/// RFC 6125 §6.4.3 single-label wildcard: `*.ngrok-free.dev` matches
-/// `epidermis-sandbox-marshland.ngrok-free.dev`, but not nested labels or the
-/// bare registrable domain.
+/// RFC 6125 §6.4.3 single-label wildcard: `*.lightwalletd.com` matches
+/// `testnet.lightwalletd.com`, but not nested labels or the bare registrable domain.
 pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     if pattern.eq_ignore_ascii_case(host) {
         return true;
