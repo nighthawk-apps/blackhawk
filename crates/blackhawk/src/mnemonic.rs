@@ -251,7 +251,9 @@ impl DarkfiMnemonic {
 
         let mut nonce = BigUint::zero();
         let mut seed;
-        loop {
+        // Version byte matches ~1/256 phrases; distinct words match ~9/10.
+        // Cap so a bad wordlist cannot spin forever inside wallet creation.
+        for _ in 0..50_000 {
             nonce += 1u32;
             let i = &entropy + &nonce;
 
@@ -259,11 +261,21 @@ impl DarkfiMnemonic {
             if i != self.mnemonic_decode(&seed)? {
                 return Err(MnemonicError::EntropyMismatch);
             }
-            if is_new_seed(&seed, prefix) && seed.split_whitespace().count() == 22 {
-                break;
+            // DarkFi's encoder (Electrum-style base-2048 in
+            // `script/research/mnemonic`) allows the same word more than once.
+            // That is a repeated digit, not a second wordlist entry. Nighthawk
+            // resamples so a new 22-word phrase has distinct words; restore of
+            // an older phrase that repeats a word stays valid.
+            if is_new_seed(&seed, prefix)
+                && seed.split_whitespace().count() == 22
+                && !has_duplicate_words(&seed)
+            {
+                return Ok(seed);
             }
         }
-        Ok(seed)
+        Err(MnemonicError::Other(
+            "could not sample a 22-word phrase with distinct words".into(),
+        ))
     }
 }
 
@@ -288,6 +300,11 @@ fn hmac_oneshot(key: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(msg);
     mac.finalize().into_bytes().to_vec()
+}
+
+fn has_duplicate_words(seed: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    seed.split_whitespace().any(|word| !seen.insert(word))
 }
 
 fn is_new_seed(seed: &str, prefix: SeedPrefix) -> bool {
@@ -364,7 +381,34 @@ fn normalize_text(seed: &str) -> String {
 
 #[cfg(test)]
 mod hd_tests {
-    use super::{derivation_seed_from_mnemonic, secret_key_from_seed_index};
+    use super::{
+        derivation_seed_from_mnemonic, has_duplicate_words, is_valid_darkfi_seed,
+        secret_key_from_seed_index, DarkfiMnemonic,
+    };
+
+    #[test]
+    fn generated_phrase_has_22_distinct_words() {
+        let phrase = DarkfiMnemonic::default()
+            .make_seed(None, None)
+            .expect("seed");
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        assert_eq!(words.len(), 22);
+        assert!(!has_duplicate_words(&phrase));
+        assert!(is_valid_darkfi_seed(&phrase));
+    }
+
+    #[test]
+    fn repeated_word_still_decodes() {
+        // Upstream rejects a phrase only for length, unknown words, or the
+        // Electrum version byte — not for a repeated word.
+        let engine = DarkfiMnemonic::default();
+        let phrase = engine.make_seed(None, None).expect("seed");
+        let mut words: Vec<String> = phrase.split_whitespace().map(str::to_string).collect();
+        words[12] = words[6].clone();
+        let repeated = words.join(" ");
+        assert!(has_duplicate_words(&repeated));
+        assert!(engine.mnemonic_decode(&repeated).is_ok());
+    }
 
     #[test]
     fn hd_index_keys_are_stable_and_distinct() {
