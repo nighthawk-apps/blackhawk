@@ -13,14 +13,9 @@ fn parse_socks5_tor_url() {
 
 #[test]
 fn parse_socks5_tls_terminator_uses_https() {
-    let p = parse_socks5_lightwallet_url(
-        "socks5://127.0.0.1:9050/testnet.lightwalletd.com:443",
-    )
-    .unwrap();
-    assert_eq!(
-        p.grpc_url,
-        "https://testnet.lightwalletd.com:443"
-    );
+    let p = parse_socks5_lightwallet_url("socks5://127.0.0.1:9050/testnet.lightwalletd.com:443")
+        .unwrap();
+    assert_eq!(p.grpc_url, "https://testnet.lightwalletd.com:443");
     assert_eq!(p.socks5_proxy, Some(("127.0.0.1".into(), 9050)));
 }
 
@@ -33,7 +28,10 @@ fn dns_name_matches_exact_and_single_label_wildcard() {
     assert!(dns_name_matches("lw.example.com", "lw.example.com"));
     assert!(dns_name_matches("LW.EXAMPLE.COM", "lw.example.com"));
     assert!(!dns_name_matches("*.lightwalletd.com", "lightwalletd.com"));
-    assert!(!dns_name_matches("*.lightwalletd.com", "a.b.lightwalletd.com"));
+    assert!(!dns_name_matches(
+        "*.lightwalletd.com",
+        "a.b.lightwalletd.com"
+    ));
     assert!(!dns_name_matches("lw.example.com", "other.example.com"));
 }
 
