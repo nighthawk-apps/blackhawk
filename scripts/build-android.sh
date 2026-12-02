@@ -141,8 +141,12 @@ configure_ndk_link_for_abi() {
     flags+=" --remap-path-prefix=${root_real}=/buildroot"
     flags+=" --remap-path-prefix=${blackhawk_real}=/blackhawk"
     flags+=" --remap-path-prefix=${HOME}=/home"
+    flags+=" --remap-path-prefix=/home/build=/buildroot"
+    flags+=" -C strip=none"
     prefix_maps="-ffile-prefix-map=${cargo_home}=/cargo -ffile-prefix-map=${sysroot}=/sysroot -ffile-prefix-map=${root_real}=/buildroot -ffile-prefix-map=${blackhawk_real}=/blackhawk -ffile-prefix-map=${HOME}=/home"
+    prefix_maps+=" -ffile-prefix-map=/home/build=/buildroot"
     prefix_maps+=" -fdebug-prefix-map=${cargo_home}=/cargo -fdebug-prefix-map=${sysroot}=/sysroot -fdebug-prefix-map=${root_real}=/buildroot -fdebug-prefix-map=${blackhawk_real}=/blackhawk -fdebug-prefix-map=${HOME}=/home"
+    prefix_maps+=" -fdebug-prefix-map=/home/build=/buildroot"
     export "CFLAGS_${target_prefix}=${prefix_maps}"
     export "CXXFLAGS_${target_prefix}=${prefix_maps}"
   fi
@@ -178,6 +182,7 @@ if [[ "${FDROID_BUILD:-0}" == "1" ]]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
   # Thin LTO codegen is not stable across two otherwise identical builds.
   export CARGO_PROFILE_RELEASE_LTO=off
+  export CARGO_PROFILE_RELEASE_STRIP=false
   if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
     SOURCE_DATE_EPOCH="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)"
     export SOURCE_DATE_EPOCH
@@ -213,6 +218,9 @@ done
 
 (
   cd "$BLACKHAWK_ROOT"
+  if [[ "${FDROID_BUILD:-0}" == "1" ]]; then
+  cargo clean -p blackhawk --release
+  fi
   # Build library only (skip workspace `uniffi-bindgen` bin).
   # nym-android enables JNI + rustls-platform-verifier (Android-only).
   cargo ndk "${ndk_args[@]}" build --release -p blackhawk --lib --features nym-android,darkirc
