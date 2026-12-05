@@ -1025,10 +1025,11 @@ pub(super) async fn apply_omr_sparse_window(
             }
         }
 
-        let append_height = match append_after {
-            Some(floor) => height > floor,
-            None => true,
-        };
+        let append_height = !trial_decrypt_all
+            && match append_after {
+                Some(floor) => height > floor,
+                None => true,
+            };
         for coin_bytes in &coins {
             if coin_bytes.len() != 32 {
                 continue;
@@ -1222,7 +1223,11 @@ pub(super) async fn apply_omr_sparse_window(
                     for (tx_hash, (owncoins_nullifiers, matched_nullifiers)) in grouped_matches {
                         if let Err(e) = drk
                             .mark_spent_coins(
-                                Some(&mut tree),
+                                if trial_decrypt_all {
+                                    None
+                                } else {
+                                    Some(&mut tree)
+                                },
                                 &owncoins_nullifiers,
                                 &matched_nullifiers,
                                 &Some(height),
@@ -1294,9 +1299,6 @@ pub(super) async fn apply_omr_sparse_window(
             if !trial_decrypt_all {
                 flush_tree_and_cursor(drk, &tree, height)?;
             } else {
-                drk.cache
-                    .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
-                    .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
                 persist_scanned_height(drk, height)?;
             }
             heights_since_flush = 0;
@@ -1305,9 +1307,11 @@ pub(super) async fn apply_omr_sparse_window(
     commit_coin_inserts(drk, &insert_sql, &mut pending_inserts).await?;
     commit_money_smt(&mut money_smt)?;
 
-    drk.cache
-        .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
-        .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
+    if !trial_decrypt_all {
+        drk.cache
+            .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
+            .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
+    }
     // Persist the scan cursor in the same flush so a later supplemental
     // failure cannot leave the tree ahead of the cursor.
     persist_scanned_height(drk, tip)?;
@@ -1318,9 +1322,11 @@ pub(super) async fn apply_omr_sparse_window(
         }
     }
     if needs_rebuild {
-        // A coin turned up in a height the tree already held, so its leaf is a
-        // placeholder. The next cycle rebuilds the tree and rewrites it.
+        // A coin turned up in a height the tree already held, or during trial
+        // decryption, so its leaf is a placeholder. Clear spendable flags so
+        // the next spend rebuilds and rewrites it.
         set_merkle_from_genesis(drk, false)?;
+        clear_merkle_rebuild_height(drk)?;
     }
 
     if found > 0 {

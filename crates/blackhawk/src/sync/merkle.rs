@@ -112,7 +112,7 @@ fn set_merkle_rebuild_height(drk: &drk::Drk, height: u32) -> Result<(), String> 
     Ok(())
 }
 
-fn clear_merkle_rebuild_height(drk: &drk::Drk) -> Result<(), String> {
+pub(super) fn clear_merkle_rebuild_height(drk: &drk::Drk) -> Result<(), String> {
     let tree = drk
         .cache
         .kvdb
@@ -445,7 +445,9 @@ pub(super) async fn append_commitment_suffix(
         }
         for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
             let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
-                continue;
+                return Err(format!(
+                    "Invalid note commitment at height {height}: not a canonical pallas::Base"
+                ));
             };
             tree.append(node);
             if let Some(sql_key) = own.get(coin_bytes.as_slice()) {
@@ -730,7 +732,9 @@ pub(super) async fn install_prefetched_commitments(
     for height in 0..=rollback_height {
         for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
             let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
-                continue;
+                return Err(format!(
+                    "Invalid note commitment at height {height}: not a canonical pallas::Base"
+                ));
             };
             tree.append(node);
             if let Some(sql_key) = own.get(coin_bytes) {
@@ -802,6 +806,19 @@ pub(super) async fn rebuild_money_tree_from_ptr(
     install_prefetched_commitments(&guard, updates, rollback_height).await
 }
 
+/// True only when the Money tree was built from genesis and both the
+/// rebuild height and tree height cover `scanned`.
+pub(crate) fn is_money_tree_spendable(
+    from_genesis: bool,
+    rebuilt: Option<u32>,
+    tree_height: Option<u32>,
+    scanned: u32,
+) -> bool {
+    from_genesis
+        && rebuilt.is_some_and(|h| h >= scanned)
+        && tree_height.is_some_and(|h| h >= scanned)
+}
+
 /// Birthday/OMR sync only appends the scan window. Spend proofs then use a
 /// Merkle root that is not on chain (`tx.calculate_fee` → -32111). Walk every
 /// commitment from genesis and rewrite this wallet's leaf positions.
@@ -816,16 +833,86 @@ pub(crate) async fn ensure_spendable_money_tree(
         let _ = set_merkle_from_genesis(drk, false);
         let _ = clear_merkle_rebuild_height(drk);
     }
-    // Incremental sync / broadcast change notes can leave leaf positions or the
-    // tree height behind the scan cursor. Skipping the rebuild then publishes a
-    // Money root that is not on chain (`Custom(5)`).
+    // Incremental sync / trial sync / broadcast change notes can leave leaf
+    // positions, spendable flags, or tree height behind the scan cursor.
+    // Skipping the rebuild then publishes a Money root that is not on chain (`Custom(5)`).
     let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
-    let rebuilt = merkle_rebuild_height(drk);
-    let tree_lagging = merkle_tree_height(drk).is_none_or(|h| h < scanned);
-    if rebuilt.is_some_and(|h| h >= scanned) && !tree_lagging {
+    if is_money_tree_spendable(
+        merkle_from_genesis(drk),
+        merkle_rebuild_height(drk),
+        merkle_tree_height(drk),
+        scanned,
+    ) {
         return Ok(());
     }
     rebuild_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin).await
+}
+
+fn hex_encode_root(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) async fn verify_money_tree_root_with_lwd(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+) -> Result<(), String> {
+    let local_tree = drk
+        .get_money_tree()
+        .await
+        .map_err(|e| format!("Failed to load rebuilt Money Merkle tree: {e}"))?;
+    let local_root = local_tree
+        .root(0)
+        .ok_or_else(|| "Money root not on chain: local tree has no root".to_string())?;
+    let tree_state = match client.get_authenticated_tree_state(height).await {
+        Ok(ts) => ts,
+        Err(e) => {
+            // lightwalletd stores the Money tree at the tip and at retained
+            // snapshots. A cursor between those heights has no TreeState row.
+            // The rebuild already replayed GetNoteCommitments; do not report
+            // that gap as a root mismatch.
+            if e.contains("not a retained snapshot") || e.contains("FAILED_PRECONDITION") {
+                tracing::info!(
+                    target: "wallet-tx",
+                    "GetTreeState({height}) has no stored tree; spending the rebuilt tree"
+                );
+                return Ok(());
+            }
+            let _ = set_merkle_from_genesis(drk, false);
+            let _ = clear_merkle_rebuild_height(drk);
+            return Err(format!(
+                "Money root not on chain (GetTreeState({height}) failed: {e})"
+            ));
+        }
+    };
+    let server_tree: darkfi_sdk::crypto::MerkleTree =
+        match darkfi_serial::deserialize_async(&tree_state.tree_data).await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = set_merkle_from_genesis(drk, false);
+                let _ = clear_merkle_rebuild_height(drk);
+                return Err(format!(
+                    "Money root not on chain (decode GetTreeState({height}): {e})"
+                ));
+            }
+        };
+    let Some(server_root) = server_tree.root(0) else {
+        let _ = set_merkle_from_genesis(drk, false);
+        let _ = clear_merkle_rebuild_height(drk);
+        return Err(format!(
+            "Money root not on chain (GetTreeState({height}) tree has no root)"
+        ));
+    };
+    if local_root != server_root {
+        let _ = set_merkle_from_genesis(drk, false);
+        let _ = clear_merkle_rebuild_height(drk);
+        return Err(format!(
+            "Money root not on chain at height {height}: local={} lwd={}",
+            hex_encode_root(&local_root.to_bytes()),
+            hex_encode_root(&server_root.to_bytes()),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn rebuild_spendable_money_tree(
@@ -854,6 +941,7 @@ pub(crate) async fn rebuild_spendable_money_tree(
         "Rebuilding Money Merkle tree 0..={height} for spend proofs"
     );
     rebuild_money_tree_to_height(drk, &client, height).await?;
+    verify_money_tree_root_with_lwd(drk, &client, height).await?;
     tracing::info!(target: "wallet-tx", "Money Merkle tree rebuild complete");
     Ok(())
 }

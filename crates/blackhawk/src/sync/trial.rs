@@ -263,9 +263,6 @@ pub(super) async fn try_trial_decryption_sync(
         let reached =
             trial_decrypt_range(drk, sync_engine, client, td_start, window_end, tip).await?;
         let wallet = drk.write().await;
-        if td_start == 0 {
-            set_merkle_from_genesis(&wallet, true)?;
-        }
         if let Some(last) = reached {
             persist_scanned_height(&wallet, last)?;
             // Do not stamp merkle_tree_height from the trial cursor. Trial

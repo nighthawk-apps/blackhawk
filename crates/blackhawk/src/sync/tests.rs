@@ -429,3 +429,90 @@ fn record_window_accepted_block_records_all_valid_blocks_in_height_order() {
     assert_eq!(history[2], (12, [0xCCu8; 32]));
     assert_eq!(engine.last_accepted_block(), Some((12, [0xCCu8; 32])));
 }
+
+#[test]
+fn is_money_tree_spendable_requires_genesis_rebuild_and_tree_height() {
+    assert!(is_money_tree_spendable(true, Some(100), Some(100), 100));
+    assert!(is_money_tree_spendable(true, Some(105), Some(105), 100));
+    assert!(!is_money_tree_spendable(false, Some(100), Some(100), 100));
+    assert!(!is_money_tree_spendable(true, None, Some(100), 100));
+    assert!(!is_money_tree_spendable(true, Some(99), Some(100), 100));
+    assert!(!is_money_tree_spendable(true, Some(100), Some(99), 100));
+    assert!(!is_money_tree_spendable(true, Some(100), None, 100));
+}
+
+#[test]
+fn trial_window_does_not_append_or_mark_tree_spendable() {
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+    use darkfi_sdk::pasta::pallas;
+
+    let dir = std::env::temp_dir().join(format!("nh-trial-merkle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+
+        let c0 = pallas::Base::from(11u64).to_repr().to_vec();
+        let c1 = pallas::Base::from(22u64).to_repr().to_vec();
+        let c2 = pallas::Base::from(33u64).to_repr().to_vec();
+
+        // Install a valid 0..=0 tree first.
+        install_prefetched_commitments(&drk, vec![(0, vec![c0])], 0)
+            .await
+            .unwrap();
+        let root_at_0 = drk.get_money_tree().await.unwrap().root(0).unwrap();
+        assert!(merkle_from_genesis(&drk));
+        assert_eq!(merkle_tree_height(&drk), Some(0));
+
+        // Run a trial-decrypt window over 1..=2 with commitments.
+        let window = omr::PreparedOmrWindow {
+            scan_start: 1,
+            scan_end: 2,
+            matching_heights: Vec::new(),
+            commitment_updates: vec![(1, vec![c1]), (2, vec![c2])],
+            nullifier_updates: Vec::new(),
+            blocks: Vec::new(),
+            birthday: 0,
+            trial_decrypt_all: true,
+            dao_calls: Vec::new(),
+            func_events: Vec::new(),
+            precomputed_hits: Some(std::collections::HashMap::new()),
+        };
+        omr::apply_omr_sparse_window(&drk, &window).await.unwrap();
+
+        // Trial decryption must not mutate the Money tree or stamp merkle_tree_height.
+        assert_eq!(
+            drk.get_money_tree().await.unwrap().root(0).unwrap(),
+            root_at_0
+        );
+        assert_eq!(merkle_tree_height(&drk), Some(0));
+        assert_eq!(drk.get_last_scanned_block().unwrap().0, 2);
+        assert!(!is_money_tree_spendable(
+            merkle_from_genesis(&drk),
+            None,
+            merkle_tree_height(&drk),
+            2
+        ));
+
+        // Non-canonical coin bytes must fail closed in install_prefetched_commitments.
+        let err = install_prefetched_commitments(&drk, vec![(0, vec![vec![0xffu8; 32]])], 0)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Invalid note commitment"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
