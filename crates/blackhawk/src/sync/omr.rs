@@ -57,23 +57,26 @@ pub(super) async fn fetch_detection_digest(
     padded_end: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
     use crate::lightwallet_client::{
-        clear_detection_key_pool, fresh_detection_handle, pool_digest_needs_reregister,
+        clear_detection_key_pool_entry, fresh_detection_handle, pool_digest_needs_reregister,
         store_detection_handle, unix_now,
     };
-    if let Some(handle) = fresh_detection_handle(unix_now()) {
+    let endpoint = client.grpc_endpoint();
+    if let Some(handle) = fresh_detection_handle(&endpoint, network, unix_now()) {
         match client
             .get_unif_omr_digest_from_pool(&handle, padded_start, padded_end)
             .await
         {
             Ok(resp) => return Ok(resp),
-            Err(e) if pool_digest_needs_reregister(&e) => clear_detection_key_pool(),
+            Err(e) if pool_digest_needs_reregister(&e) => {
+                clear_detection_key_pool_entry(&endpoint, network)
+            }
             Err(e) => return Err(e),
         }
     }
     let key = cached_or_build_detection_key(crypto, &[0u8; 32], network)?;
     match client.register_detection_key(key).await {
         Ok((handle, expires)) => {
-            store_detection_handle(handle.clone(), expires);
+            store_detection_handle(&endpoint, network, handle.clone(), expires);
             match client
                 .get_unif_omr_digest_from_pool(&handle, padded_start, padded_end)
                 .await
@@ -82,7 +85,7 @@ pub(super) async fn fetch_detection_digest(
                 Err(e) if pool_digest_needs_reregister(&e) => {
                     // Handle just registered but pool missed — clear and
                     // let the next cycle rebuild (fresh BFV randomness).
-                    clear_detection_key_pool();
+                    clear_detection_key_pool_entry(&endpoint, network);
                     Err(format!("detection-key pool miss after register: {e}"))
                 }
                 Err(e) => Err(e),
@@ -92,46 +95,48 @@ pub(super) async fn fetch_detection_digest(
     }
 }
 
-/// PIR first when the match set is sparse. Compact output bodies cover the
-/// padded window when PIR is not used or does not return.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn load_window_blocks(
-    client: &crate::lightwallet_client::LightwalletClient,
-    wallet_secret: &[u8; 32],
-    network: u8,
-    padded_start: u32,
-    padded_end: u32,
+pub(super) async fn load_window_blocks_with<FP, FutP, FD, FutD, FB, FutB>(
     matching_heights: &[u32],
     use_pir: bool,
     trial_decrypt_all: bool,
-) -> Result<Vec<crate::lightwallet_client::LightCompactBlock>, String> {
-    if !trial_decrypt_all && matching_heights.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !trial_decrypt_all && use_pir && !matching_heights.is_empty() {
-        match fetch_blocks_via_pir(
-            client,
-            wallet_secret,
-            network,
-            padded_start,
-            padded_end,
-            matching_heights,
-        )
-        .await
-        {
-            Ok(blocks) => return Ok(blocks),
-            Err(e) => {
-                tracing::warn!(
-                    target: "wallet-sync",
-                    "PIR batch failed after retries; using compact output bodies: {}",
-                    redact_sync_error(&e)
-                );
-            }
+    fetch_pir: FP,
+    fetch_dummy_pir: FD,
+    fetch_bodies: FB,
+) -> Result<Vec<crate::lightwallet_client::LightCompactBlock>, String>
+where
+    FP: FnOnce() -> FutP,
+    FutP: std::future::Future<
+        Output = Result<Vec<crate::lightwallet_client::LightCompactBlock>, String>,
+    >,
+    FD: FnOnce() -> FutD,
+    FutD: std::future::Future<Output = Result<(), String>>,
+    FB: FnOnce() -> FutB,
+    FutB: std::future::Future<
+        Output = Result<Vec<crate::lightwallet_client::CompactOutputBodyDto>, String>,
+    >,
+{
+    if !trial_decrypt_all {
+        if !use_pir {
+            return Err(
+                "strict OMR-only mode requires PIR (refusing compact output bodies fallback)"
+                    .into(),
+            );
         }
+        if matching_heights.is_empty() {
+            // Best-effort within unifomr-v2: still issue a minimal dummy PIR batch so
+            // lightwalletd cannot distinguish empty vs non-empty match sets by RPC absence.
+            fetch_dummy_pir().await?;
+            return Ok(Vec::new());
+        }
+        return fetch_pir().await.inspect_err(|e| {
+            tracing::warn!(
+                target: "wallet-sync",
+                "PIR batch failed in strict OMR-only mode; refusing compact output bodies fallback: {}",
+                redact_sync_error(e)
+            );
+        });
     }
-    let bodies = client
-        .get_compact_output_bodies(padded_start, padded_end)
-        .await?;
+    let bodies = fetch_bodies().await?;
     let blocks = crate::lightwallet_client::compact_bodies_to_blocks(bodies);
     if let Some(block) = blocks
         .iter()
@@ -143,6 +148,41 @@ pub(super) async fn load_window_blocks(
         ));
     }
     Ok(blocks)
+}
+
+/// Strict OMR-only (`!trial_decrypt_all`) fetches exclusively via Batch PIR
+/// (including a minimal dummy query when `matching_heights` is empty) and never
+/// falls back to `GetCompactOutputBodies`. Trial-decrypt mode fetches compact
+/// output bodies for the padded window.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn load_window_blocks(
+    client: &crate::lightwallet_client::LightwalletClient,
+    wallet_secret: &[u8; 32],
+    network: u8,
+    padded_start: u32,
+    padded_end: u32,
+    matching_heights: &[u32],
+    use_pir: bool,
+    trial_decrypt_all: bool,
+) -> Result<Vec<crate::lightwallet_client::LightCompactBlock>, String> {
+    load_window_blocks_with(
+        matching_heights,
+        use_pir,
+        trial_decrypt_all,
+        || {
+            fetch_blocks_via_pir(
+                client,
+                wallet_secret,
+                network,
+                padded_start,
+                padded_end,
+                matching_heights,
+            )
+        },
+        || fetch_dummy_pir_batch(client, wallet_secret, network, padded_start, padded_end),
+        || client.get_compact_output_bodies(padded_start, padded_end),
+    )
+    .await
 }
 
 /// Digest, then padded commitments, nullifiers, and blocks for one window.
@@ -1408,15 +1448,16 @@ pub(super) fn window_note_hits(
 /// - Request frequency reveals wallet activity level.
 ///   Mitigation: jittered polling intervals (implemented above).
 /// - The server cannot see trial decryption results (client-side only).
-pub(super) fn publish_scan_status(sync_engine: &SyncEngine, drk: &drk::Drk) {
+pub(super) fn publish_scan_status(sync_engine: &SyncEngine, _drk: &drk::Drk) {
     let tip = sync_engine.chain_tip();
     let scanned = sync_engine.scanned_height();
-    let ready = merkle_from_genesis(drk) && scanned >= tip;
-    if !ready {
+    let current = sync_engine.status();
+    if current == LightSyncStatus::Error {
+        return;
+    }
+    if scanned < tip {
         sync_engine.set_status(LightSyncStatus::Scanning);
-    } else if sync_engine.status() != LightSyncStatus::Degraded
-        && sync_engine.status() != LightSyncStatus::Error
-    {
+    } else if current != LightSyncStatus::Degraded {
         sync_engine.set_status(LightSyncStatus::Synced);
     }
 }

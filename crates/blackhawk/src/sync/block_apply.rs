@@ -393,3 +393,27 @@ pub(super) async fn fetch_blocks_via_pir(
     }
     Ok(out)
 }
+
+/// Issue a minimal all-zero Round-2 PIR query in strict OMR mode when a window
+/// has no matching heights, so lightwalletd cannot distinguish empty vs non-empty
+/// match sets by RPC absence alone (best-effort within `unifomr-v2`).
+pub(super) async fn fetch_dummy_pir_batch(
+    client: &crate::lightwallet_client::LightwalletClient,
+    wallet_secret: &[u8; 32],
+    network: u8,
+    window_start: u32,
+    window_end: u32,
+) -> Result<(), String> {
+    let pir = crate::batch_pir::BatchPirClient::from_wallet(wallet_secret, network)?;
+    let window_size = window_end
+        .checked_sub(window_start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| format!("invalid PIR window [{window_start}, {window_end}]"))?
+        as usize;
+    let queries = pir.generate_dummy_sealpir_queries(window_size)?;
+    let resp = client
+        .fetch_pir_batch(queries, window_start, window_end, 0)
+        .await?;
+    let _ = pir.decrypt_sealpir_stripes(&resp, window_size)?;
+    Ok(())
+}

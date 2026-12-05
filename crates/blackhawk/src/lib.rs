@@ -456,7 +456,12 @@ impl From<crate::lightwallet_sync::LightSyncState> for DrkLightSyncState {
         let sync_method = SyncMethod::from_light_sync_type(&s.sync_type);
 
         // Determine fallback reason from sync engine state.
-        let fallback_reason = if sync_method == SyncMethod::TrialDecrypt && s.omr_available {
+        let trial_by_choice = !s.strict_omr_only
+            && s.sync_type == crate::lightwallet_sync::LightSyncType::TrialDecryption
+            && s.omr_failure_count == 0;
+        let fallback_reason = if trial_by_choice {
+            SyncFallbackReason::None
+        } else if sync_method == SyncMethod::TrialDecrypt && s.omr_available {
             // Server supports OMR but we're in trial decrypt — something went wrong.
             if s.omr_failure_count > 0 {
                 SyncFallbackReason::OmrDetectionFailed
@@ -1550,6 +1555,7 @@ impl DarkfiWalletHandle {
         self.sync_engine.request_stop();
         crate::mesh::set_lwd_splice(None);
         crate::sync::clear_payment_meta_key();
+        crate::sync::clear_detection_key_cache();
         crate::transactions::clear_sent_session_cache();
         Ok(())
     }
@@ -2141,5 +2147,30 @@ mod tests {
             res,
             Err(DarkfiWalletNativeError::NativeDrkUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn drk_light_sync_state_trial_by_choice_is_not_missing_omr_clues() {
+        let engine = crate::lightwallet_sync::SyncEngine::new("http://127.0.0.1:9067".into());
+        assert!(!engine.strict_omr_only());
+        engine.set_omr_available(true);
+        assert_eq!(
+            engine.choose_sync_type(),
+            crate::lightwallet_sync::LightSyncType::TrialDecryption
+        );
+        let dto: DrkLightSyncState = engine.snapshot().into();
+        assert_eq!(dto.sync_method, SyncMethod::TrialDecrypt);
+        assert_eq!(dto.fallback_reason, SyncFallbackReason::None);
+        assert!(dto.fallback_user_message.is_empty());
+
+        // When OMR failures occurred, fallback_reason still reflects OmrDetectionFailed.
+        let mut failed = engine.snapshot();
+        failed.omr_failure_count = 2;
+        let failed_dto: DrkLightSyncState = failed.into();
+        assert_eq!(
+            failed_dto.fallback_reason,
+            SyncFallbackReason::OmrDetectionFailed
+        );
+        assert!(!failed_dto.fallback_user_message.is_empty());
     }
 }

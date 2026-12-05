@@ -826,3 +826,56 @@ async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channe
     assert_eq!(err, "invalid");
     assert_eq!(fatal_calls, 1);
 }
+
+#[test]
+fn detection_key_pool_keys_by_endpoint_network_and_rejects_zero_expiry() {
+    let ep_a = "https://pool-test-a.example:9067";
+    let ep_b = "https://pool-test-b.example:9067";
+    clear_detection_key_pool();
+
+    // expires_unix == 0 must be rejected as expired (not stored, and rejected on read).
+    store_detection_handle(ep_a, 0x01, vec![1, 2, 3], 0);
+    assert!(fresh_detection_handle(ep_a, 0x01, 0).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, 100).is_none());
+
+    // Valid future expiry is isolated by (endpoint, network).
+    store_detection_handle(ep_a, 0x01, vec![0xAA; 16], 1_000);
+    store_detection_handle(ep_a, 0x02, vec![0xBB; 16], 1_000);
+    store_detection_handle(ep_b, 0x01, vec![0xCC; 16], 1_000);
+
+    assert_eq!(
+        fresh_detection_handle(ep_a, 0x01, 500),
+        Some(vec![0xAA; 16])
+    );
+    assert_eq!(
+        fresh_detection_handle(ep_a, 0x02, 500),
+        Some(vec![0xBB; 16])
+    );
+    assert_eq!(
+        fresh_detection_handle(ep_b, 0x01, 500),
+        Some(vec![0xCC; 16])
+    );
+    // At or past expiry returns None.
+    assert!(fresh_detection_handle(ep_a, 0x01, 1_000).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, 1_001).is_none());
+
+    // Overwriting with expires_unix == 0 clears that entry without touching others.
+    store_detection_handle(ep_a, 0x01, vec![0xDD; 16], 0);
+    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_none());
+    assert_eq!(
+        fresh_detection_handle(ep_a, 0x02, 500),
+        Some(vec![0xBB; 16])
+    );
+
+    // invalidate_lightwallet_client_pool clears the detection key pool.
+    invalidate_lightwallet_client_pool();
+    assert!(fresh_detection_handle(ep_a, 0x02, 500).is_none());
+    assert!(fresh_detection_handle(ep_b, 0x01, 500).is_none());
+
+    // set_strict_omr_only(false) clears the detection key pool.
+    let engine = crate::lightwallet_sync::SyncEngine::new_strict(ep_a.to_string());
+    store_detection_handle(ep_a, 0x01, vec![0xEE; 16], 2_000);
+    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_some());
+    engine.set_strict_omr_only(false);
+    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_none());
+}

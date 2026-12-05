@@ -111,7 +111,7 @@ dictionary DrkBootstrapConfig {
     string? darkfid_rpc_url;
     /// Experimental UnifOMR. Not maintained until DarkFi mainnet contracts are live.
     /// Default false: padded trial decryption, the same scan drk uses on full blocks.
-    boolean strict_omr_only;
+    boolean strict_omr_only = false;
 };
 
 dictionary DrkSyncSnapshot {

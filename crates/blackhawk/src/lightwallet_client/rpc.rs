@@ -184,7 +184,7 @@ impl LightwalletClient {
     }
 
     /// Convert from the tcp:// scheme used in DarkFi configs to http:// for tonic.
-    pub(super) fn grpc_endpoint(&self) -> String {
+    pub(crate) fn grpc_endpoint(&self) -> String {
         // Endpoint is already normalized at construction (including socks5 rewrite).
         normalize_lightwallet_url(&self.endpoint)
     }

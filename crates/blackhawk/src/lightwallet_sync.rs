@@ -136,6 +136,8 @@ pub struct LightSyncState {
     pub pipeline_applying: u32,
     /// Served tip was last refreshed from darkfid more than two minutes ago.
     pub server_tip_stale: bool,
+    /// Whether the wallet opted into strict UnifOMR-only sync.
+    pub strict_omr_only: bool,
 }
 
 impl Default for LightSyncState {
@@ -161,6 +163,7 @@ impl Default for LightSyncState {
             pipeline_ahead: 0,
             pipeline_applying: 0,
             server_tip_stale: false,
+            strict_omr_only: false,
         }
     }
 }
@@ -523,6 +526,9 @@ impl SyncEngine {
         self.strict_omr_only
             .store(strict, std::sync::atomic::Ordering::Relaxed);
         EXPERIMENTAL_UNIFOMR.store(strict, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            state.strict_omr_only = strict;
+        }
         if !strict {
             crate::lightwallet_client::clear_detection_key_pool();
         }
@@ -542,7 +548,9 @@ impl SyncEngine {
 
     /// Get a snapshot of the current sync state.
     pub fn snapshot(&self) -> LightSyncState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        snap.strict_omr_only = self.strict_omr_only();
+        snap
     }
 
     /// Update sync status.

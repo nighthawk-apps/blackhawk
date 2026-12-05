@@ -89,7 +89,7 @@ pub(crate) fn set_merkle_tree_height(drk: &drk::Drk, height: u32) -> Result<(), 
     Ok(())
 }
 
-fn merkle_rebuild_height(drk: &drk::Drk) -> Option<u32> {
+pub(super) fn merkle_rebuild_height(drk: &drk::Drk) -> Option<u32> {
     let tree = drk
         .cache
         .kvdb
@@ -681,6 +681,7 @@ pub(crate) async fn rewind_wallet_after_reorg(
         }
         let _ = set_merkle_from_genesis(drk, false);
         let _ = clear_merkle_tree_height(drk);
+        let _ = clear_merkle_rebuild_height(drk);
         let _ = client;
         scan_height = rollback_height;
     }
@@ -852,67 +853,290 @@ fn hex_encode_root(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(crate) async fn verify_money_tree_root_with_lwd(
-    drk: &drk::Drk,
-    client: &crate::lightwallet_client::LightwalletClient,
+/// Lightwalletd retains Money Merkle tree snapshots on every 1024-block boundary
+/// (plus the current chain tip).
+pub(super) const RETAINED_SNAPSHOT_STRIDE: u32 = 1024;
+
+pub(super) fn is_not_retained_snapshot_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not a retained snapshot")
+        || lower.contains("failed_precondition")
+        || lower.contains("failedprecondition")
+}
+
+fn clear_spendable_merkle_flags(drk: &drk::Drk) {
+    let _ = set_merkle_from_genesis(drk, false);
+    let _ = clear_merkle_rebuild_height(drk);
+}
+
+/// Locate the greatest retained 1024-block snapshot at or below `height`
+/// (excluding `height` itself when `height` is already aligned and just failed).
+///
+/// Transport or unexpected errors return `Err` immediately and are never
+/// treated as missing snapshots.
+pub(super) async fn find_greatest_retained_snapshot<T, F, Fut>(
     height: u32,
+    mut fetch: F,
+) -> Result<Option<(u32, T)>, String>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let aligned = (height / RETAINED_SNAPSHOT_STRIDE) * RETAINED_SNAPSHOT_STRIDE;
+    let Some(hi_height) = (if aligned == height {
+        aligned.checked_sub(RETAINED_SNAPSHOT_STRIDE)
+    } else {
+        Some(aligned)
+    }) else {
+        return Ok(None);
+    };
+    let hi_k = hi_height / RETAINED_SNAPSHOT_STRIDE;
+
+    // Fast path: most servers retain the immediately preceding 1024-block boundary.
+    match fetch(hi_k * RETAINED_SNAPSHOT_STRIDE).await {
+        Ok(ts) => return Ok(Some((hi_k * RETAINED_SNAPSHOT_STRIDE, ts))),
+        Err(e) if is_not_retained_snapshot_err(&e) => {}
+        Err(e) => return Err(e),
+    }
+    if hi_k == 0 {
+        return Ok(None);
+    }
+
+    // Check one stride lower in case the latest boundary has not been snapshotted yet.
+    let prev_k = hi_k - 1;
+    match fetch(prev_k * RETAINED_SNAPSHOT_STRIDE).await {
+        Ok(ts) => return Ok(Some((prev_k * RETAINED_SNAPSHOT_STRIDE, ts))),
+        Err(e) if is_not_retained_snapshot_err(&e) => {}
+        Err(e) => return Err(e),
+    }
+    if prev_k == 0 {
+        return Ok(None);
+    }
+
+    // Binary search remaining 1024-block boundaries [0, prev_k - 1].
+    let mut lo = 0u32;
+    let mut hi = prev_k - 1;
+    let mut best: Option<(u32, T)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = mid * RETAINED_SNAPSHOT_STRIDE;
+        match fetch(cand).await {
+            Ok(ts) => {
+                best = Some((cand, ts));
+                lo = mid + 1;
+            }
+            Err(e) if is_not_retained_snapshot_err(&e) => {
+                let Some(next_hi) = mid.checked_sub(1) else {
+                    break;
+                };
+                hi = next_hi;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(best)
+}
+
+async fn fetch_commitment_range(
+    client: &crate::lightwallet_client::LightwalletClient,
+    start_height: u32,
+    end_height: u32,
+    tip: u32,
+) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+    if start_height > end_height {
+        return Ok(Vec::new());
+    }
+    const CHUNK: u32 = 4096;
+    let pad_tip = tip.max(end_height);
+    let mut start = start_height;
+    let mut all = Vec::new();
+    while start <= end_height {
+        let chunk_end = end_height.min(start.saturating_add(CHUNK.saturating_sub(1)));
+        let updates =
+            crate::sync_pipeline::fetch_padded_note_commitments(client, start, chunk_end, pad_tip)
+                .await?;
+        all.extend(updates);
+        let next = chunk_end.saturating_add(1);
+        if next <= start {
+            break;
+        }
+        start = next;
+    }
+    Ok(all)
+}
+
+/// One block's note commitment list: `(height, [32-byte commitment, ...])`.
+pub(super) type CommitmentUpdate = (u32, Vec<Vec<u8>>);
+
+fn append_commitments_range_to_tree(
+    tree: &mut darkfi_sdk::crypto::MerkleTree,
+    updates: &[CommitmentUpdate],
+    start_height: u32,
+    end_height: u32,
 ) -> Result<(), String> {
+    if start_height > end_height {
+        return Ok(());
+    }
+    let mut by_h: std::collections::BTreeMap<u32, Vec<Vec<u8>>> = std::collections::BTreeMap::new();
+    for (h, coins) in updates {
+        if *h >= start_height && *h <= end_height {
+            by_h.entry(*h).or_default().extend(coins.clone());
+        }
+    }
+    for h in start_height..=end_height {
+        for coin_bytes in by_h.get(&h).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
+                return Err(format!(
+                    "Invalid note commitment at height {h}: not a canonical pallas::Base"
+                ));
+            };
+            tree.append(node);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_money_tree_root_with_fetchers<FT, FutT, FC, FutC>(
+    drk: &drk::Drk,
+    height: u32,
+    tip: u32,
+    prefetched_updates: Option<&[CommitmentUpdate]>,
+    mut fetch_tree_state: FT,
+    mut fetch_commitments: FC,
+) -> Result<(), String>
+where
+    FT: FnMut(u32) -> FutT,
+    FutT: std::future::Future<
+        Output = Result<crate::lightwallet_client::AuthenticatedTreeState, String>,
+    >,
+    FC: FnMut(u32, u32) -> FutC,
+    FutC: std::future::Future<Output = Result<Vec<CommitmentUpdate>, String>>,
+{
+    // Only skip verification when chain tip is 0.
+    if tip == 0 {
+        return Ok(());
+    }
+
     let local_tree = drk
         .get_money_tree()
         .await
         .map_err(|e| format!("Failed to load rebuilt Money Merkle tree: {e}"))?;
-    let local_root = local_tree
-        .root(0)
-        .ok_or_else(|| "Money root not on chain: local tree has no root".to_string())?;
-    let tree_state = match client.get_authenticated_tree_state(height).await {
-        Ok(ts) => ts,
-        Err(e) => {
-            // lightwalletd stores the Money tree at the tip and at retained
-            // snapshots. A cursor between those heights has no TreeState row.
-            // The rebuild already replayed GetNoteCommitments; do not report
-            // that gap as a root mismatch.
-            if e.contains("not a retained snapshot") || e.contains("FAILED_PRECONDITION") {
-                tracing::info!(
-                    target: "wallet-tx",
-                    "GetTreeState({height}) has no stored tree; spending the rebuilt tree"
-                );
-                return Ok(());
+    let Some(local_root) = local_tree.root(0) else {
+        clear_spendable_merkle_flags(drk);
+        return Err("Money root not on chain: local tree has no root".to_string());
+    };
+
+    let (snap_height, tree_state) = match fetch_tree_state(height).await {
+        Ok(ts) => (height, ts),
+        Err(e) if is_not_retained_snapshot_err(&e) => {
+            match find_greatest_retained_snapshot(height, &mut fetch_tree_state).await {
+                Ok(Some((snap_h, ts))) => (snap_h, ts),
+                Ok(None) => {
+                    // If still unavailable, verify at chain tip when scanned == tip.
+                    if height == tip {
+                        match fetch_tree_state(tip).await {
+                            Ok(ts) => (tip, ts),
+                            Err(tip_err) => {
+                                clear_spendable_merkle_flags(drk);
+                                return Err(format!(
+                                    "Money root not on chain (GetTreeState(tip={tip}) failed: {tip_err})"
+                                ));
+                            }
+                        }
+                    } else {
+                        clear_spendable_merkle_flags(drk);
+                        return Err(format!(
+                            "Money root not on chain (no retained snapshot at or below height {height})"
+                        ));
+                    }
+                }
+                Err(snap_err) => {
+                    // Never treat transport errors as a skip.
+                    clear_spendable_merkle_flags(drk);
+                    return Err(format!(
+                        "Money root not on chain (GetTreeState snapshot lookup failed: {snap_err})"
+                    ));
+                }
             }
-            let _ = set_merkle_from_genesis(drk, false);
-            let _ = clear_merkle_rebuild_height(drk);
+        }
+        Err(e) => {
+            // Never treat transport errors as a skip.
+            clear_spendable_merkle_flags(drk);
             return Err(format!(
                 "Money root not on chain (GetTreeState({height}) failed: {e})"
             ));
         }
     };
-    let server_tree: darkfi_sdk::crypto::MerkleTree =
+
+    let mut server_tree: darkfi_sdk::crypto::MerkleTree =
         match darkfi_serial::deserialize_async(&tree_state.tree_data).await {
             Ok(t) => t,
             Err(e) => {
-                let _ = set_merkle_from_genesis(drk, false);
-                let _ = clear_merkle_rebuild_height(drk);
+                clear_spendable_merkle_flags(drk);
                 return Err(format!(
-                    "Money root not on chain (decode GetTreeState({height}): {e})"
+                    "Money root not on chain (decode GetTreeState({snap_height}): {e})"
                 ));
             }
         };
+
+    if snap_height < height {
+        let suffix_start = snap_height.saturating_add(1);
+        let fetched_suffix;
+        let suffix_updates: &[CommitmentUpdate] = if let Some(updates) = prefetched_updates {
+            updates
+        } else {
+            fetched_suffix = match fetch_commitments(suffix_start, height).await {
+                Ok(u) => u,
+                Err(e) => {
+                    clear_spendable_merkle_flags(drk);
+                    return Err(format!(
+                        "Money root not on chain (GetNoteCommitments({suffix_start}..={height}) failed: {e})"
+                    ));
+                }
+            };
+            &fetched_suffix
+        };
+        if let Err(e) =
+            append_commitments_range_to_tree(&mut server_tree, suffix_updates, suffix_start, height)
+        {
+            clear_spendable_merkle_flags(drk);
+            return Err(format!("Money root not on chain ({e})"));
+        }
+    }
+
     let Some(server_root) = server_tree.root(0) else {
-        let _ = set_merkle_from_genesis(drk, false);
-        let _ = clear_merkle_rebuild_height(drk);
+        clear_spendable_merkle_flags(drk);
         return Err(format!(
-            "Money root not on chain (GetTreeState({height}) tree has no root)"
+            "Money root not on chain (GetTreeState({snap_height}) tree has no root)"
         ));
     };
     if local_root != server_root {
-        let _ = set_merkle_from_genesis(drk, false);
-        let _ = clear_merkle_rebuild_height(drk);
+        clear_spendable_merkle_flags(drk);
         return Err(format!(
-            "Money root not on chain at height {height}: local={} lwd={}",
+            "Money root not on chain at height {height} (verified via snapshot {snap_height}): local={} lwd={}",
             hex_encode_root(&local_root.to_bytes()),
             hex_encode_root(&server_root.to_bytes()),
         ));
     }
     Ok(())
+}
+
+pub(crate) async fn verify_money_tree_root_with_lwd(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+    tip: u32,
+    prefetched_updates: Option<&[CommitmentUpdate]>,
+) -> Result<(), String> {
+    verify_money_tree_root_with_fetchers(
+        drk,
+        height,
+        tip,
+        prefetched_updates,
+        |h| client.get_authenticated_tree_state(h),
+        |start, end| fetch_commitment_range(client, start, end, tip),
+    )
+    .await
 }
 
 pub(crate) async fn rebuild_spendable_money_tree(
@@ -940,8 +1164,10 @@ pub(crate) async fn rebuild_spendable_money_tree(
         target: "wallet-tx",
         "Rebuilding Money Merkle tree 0..={height} for spend proofs"
     );
-    rebuild_money_tree_to_height(drk, &client, height).await?;
-    verify_money_tree_root_with_lwd(drk, &client, height).await?;
+    let updates = fetch_commitment_chunks(&client, height).await?;
+    install_prefetched_commitments(drk, updates.clone(), height).await?;
+    verify_money_tree_root_with_lwd(drk, &client, height, info.chain_tip_height, Some(&updates))
+        .await?;
     tracing::info!(target: "wallet-tx", "Money Merkle tree rebuild complete");
     Ok(())
 }
@@ -1010,8 +1236,9 @@ pub async fn remember_own_outputs_from_tx(
             }
         }
     }
-    // Do NOT clear merkle_from_genesis — that forced a full 0..=tip download
-    // after every send. Placeholder leaves are rewritten by incremental sync.
+    // Any coin inserted above used `placeholder_leaf_position()`; `remember_own_output`
+    // cleared `merkle_from_genesis` and `merkle_rebuild_height` so the next spend
+    // rebuilds from genesis and rewrites real leaf positions.
     Ok(())
 }
 
@@ -1033,12 +1260,7 @@ pub async fn remember_own_output(
         MONEY_COINS_COL_VALUE, MONEY_COINS_COL_VALUE_BLIND, MONEY_COINS_TABLE,
     };
 
-    let leaf_position = {
-        let mut placeholder = empty_money_tree();
-        placeholder
-            .mark()
-            .ok_or_else(|| "placeholder merkle mark failed".to_string())?
-    };
+    let leaf_position = placeholder_leaf_position()?;
     let query = format!(
         "INSERT OR IGNORE INTO {} ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
@@ -1079,5 +1301,9 @@ pub async fn remember_own_output(
         .exec_sql(&query, params)
         .await
         .map_err(|e| format!("remember_own_output: {e}"))?;
+    // Coin was stored with a placeholder leaf position; force the next spend
+    // to rebuild the Money tree and rewrite its real leaf position.
+    set_merkle_from_genesis(drk, false)?;
+    clear_merkle_rebuild_height(drk)?;
     Ok(())
 }

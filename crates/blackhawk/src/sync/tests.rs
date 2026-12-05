@@ -516,3 +516,389 @@ fn trial_window_does_not_append_or_mark_tree_spendable() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn publish_scan_status_synced_when_scanned_reaches_tip_without_merkle_from_genesis() {
+    let dir = std::env::temp_dir().join(format!(
+        "nh-publish-scan-status-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+        set_merkle_from_genesis(&drk, false).unwrap();
+        assert!(!merkle_from_genesis(&drk));
+
+        let engine = SyncEngine::new("http://127.0.0.1:9067".into());
+        engine.set_chain_tip(500);
+        engine.set_scanned_height(500);
+        engine.set_status(LightSyncStatus::Syncing);
+        omr::publish_scan_status(&engine, &drk);
+        assert_eq!(engine.status(), LightSyncStatus::Synced);
+
+        // Keep Degraded when already Degraded at tip.
+        engine.set_status(LightSyncStatus::Degraded);
+        omr::publish_scan_status(&engine, &drk);
+        assert_eq!(engine.status(), LightSyncStatus::Degraded);
+
+        // Keep Error when in Error state (at tip or behind tip).
+        engine.set_status(LightSyncStatus::Error);
+        omr::publish_scan_status(&engine, &drk);
+        assert_eq!(engine.status(), LightSyncStatus::Error);
+
+        engine.set_scanned_height(250);
+        omr::publish_scan_status(&engine, &drk);
+        assert_eq!(engine.status(), LightSyncStatus::Error);
+
+        // Behind tip when not Error transitions to Scanning.
+        engine.set_status(LightSyncStatus::Syncing);
+        omr::publish_scan_status(&engine, &drk);
+        assert_eq!(engine.status(), LightSyncStatus::Scanning);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_load_window_blocks_never_falls_back_to_compact_output_bodies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    smol::block_on(async {
+        // 1. Strict mode with non-empty matches: PIR failure must return Err and never fetch bodies.
+        let bodies_calls = AtomicUsize::new(0);
+        let dummy_calls = AtomicUsize::new(0);
+        let res = omr::load_window_blocks_with(
+            &[42],
+            true,
+            false,
+            || async { Err("FetchPirBatch RPC failed".to_string()) },
+            || async {
+                dummy_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || async {
+                bodies_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dummy_calls.load(Ordering::SeqCst), 0);
+
+        // Recording the failure in SyncEngine increments OMR failure state.
+        let engine = SyncEngine::new_strict("http://127.0.0.1:9067".into());
+        assert_eq!(engine.snapshot().omr_failure_count, 0);
+        assert!(!engine.record_omr_failure());
+        assert_eq!(engine.snapshot().omr_failure_count, 1);
+
+        // 2. Strict mode with use_pir=false must also refuse compact output bodies.
+        let bodies_calls = AtomicUsize::new(0);
+        let res = omr::load_window_blocks_with(
+            &[42],
+            false,
+            false,
+            || async { Ok(Vec::new()) },
+            || async { Ok(()) },
+            || async {
+                bodies_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Strict mode with empty matches still issues dummy PIR and never fetches bodies.
+        let bodies_calls = AtomicUsize::new(0);
+        let dummy_calls = AtomicUsize::new(0);
+        let blocks = omr::load_window_blocks_with(
+            &[],
+            true,
+            false,
+            || async { Err("unexpected non-empty pir".to_string()) },
+            || async {
+                dummy_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || async {
+                bodies_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(dummy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
+
+        // Dummy PIR failure in strict mode returns Err without falling back to bodies.
+        let bodies_calls = AtomicUsize::new(0);
+        let res = omr::load_window_blocks_with(
+            &[],
+            true,
+            false,
+            || async { Ok(Vec::new()) },
+            || async { Err("dummy PIR failed".to_string()) },
+            || async {
+                bodies_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Non-strict (trial_decrypt_all=true) fetches compact output bodies directly.
+        let bodies_calls = AtomicUsize::new(0);
+        let blocks = omr::load_window_blocks_with(
+            &[],
+            true,
+            true,
+            || async { Err("should not call pir".to_string()) },
+            || async { Err("should not call dummy pir".to_string()) },
+            || async {
+                bodies_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(bodies_calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn verify_money_tree_root_falls_back_to_retained_snapshot_and_fails_closed() {
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+    use darkfi_sdk::pasta::pallas;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nh-verify-root-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+
+        let c0 = pallas::Base::from(101u64).to_repr().to_vec();
+        let c1024 = pallas::Base::from(202u64).to_repr().to_vec();
+        let c1050 = pallas::Base::from(303u64).to_repr().to_vec();
+        let all_updates = vec![
+            (0u32, vec![c0.clone()]),
+            (1024u32, vec![c1024.clone()]),
+            (1050u32, vec![c1050.clone()]),
+        ];
+
+        // Build local tree through height 1050.
+        install_prefetched_commitments(&drk, all_updates.clone(), 1050)
+            .await
+            .unwrap();
+        assert!(merkle_from_genesis(&drk));
+
+        // Build server's retained snapshot tree at height 1024.
+        let mut snap_1024 = empty_money_tree();
+        snap_1024.append(merkle_node_from_coin_bytes(&c0).unwrap());
+        snap_1024.append(merkle_node_from_coin_bytes(&c1024).unwrap());
+        let snap_1024_bytes = darkfi_serial::serialize(&snap_1024);
+
+        // 1. GetTreeState(1050) returns "not a retained snapshot"; falls back to 1024 + suffix and succeeds.
+        merkle::verify_money_tree_root_with_fetchers(
+            &drk,
+            1050,
+            1100,
+            Some(&all_updates),
+            |h| {
+                let bytes = snap_1024_bytes.clone();
+                async move {
+                    if h == 1024 {
+                        Ok(crate::lightwallet_client::AuthenticatedTreeState {
+                            height: 1024,
+                            tree_data: bytes,
+                            block_hash: vec![0u8; 32],
+                            state_root: vec![0u8; 32],
+                            is_checkpoint: true,
+                        })
+                    } else {
+                        Err(format!("height {h} is not a retained snapshot"))
+                    }
+                }
+            },
+            |_s, _e| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(merkle_from_genesis(&drk));
+
+        // 2. Skip verification ONLY when tip == 0.
+        merkle::verify_money_tree_root_with_fetchers(
+            &drk,
+            1050,
+            0,
+            Some(&all_updates),
+            |_h| async { Err("should not query when tip == 0".to_string()) },
+            |_s, _e| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+
+        // 3. Transport errors must NOT be treated as skip and must clear spendable flags.
+        let err = merkle::verify_money_tree_root_with_fetchers(
+            &drk,
+            1050,
+            1100,
+            Some(&all_updates),
+            |_h| async { Err("Unavailable: connection reset".to_string()) },
+            |_s, _e| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Money root not on chain"), "{err}");
+        assert!(!merkle_from_genesis(&drk));
+        assert!(merkle::merkle_rebuild_height(&drk).is_none());
+
+        // 4. Root mismatch must clear spendable flags and return "Money root not on chain".
+        install_prefetched_commitments(&drk, all_updates.clone(), 1050)
+            .await
+            .unwrap();
+        assert!(merkle_from_genesis(&drk));
+        assert_eq!(merkle::merkle_rebuild_height(&drk), Some(1050));
+        let wrong_snap_bytes = darkfi_serial::serialize(&empty_money_tree());
+        let err = merkle::verify_money_tree_root_with_fetchers(
+            &drk,
+            1050,
+            1100,
+            Some(&all_updates),
+            |h| {
+                let bytes = wrong_snap_bytes.clone();
+                async move {
+                    if h == 1024 {
+                        Ok(crate::lightwallet_client::AuthenticatedTreeState {
+                            height: 1024,
+                            tree_data: bytes,
+                            block_hash: vec![0u8; 32],
+                            state_root: vec![0u8; 32],
+                            is_checkpoint: true,
+                        })
+                    } else {
+                        Err(format!("height {h} is not a retained snapshot"))
+                    }
+                }
+            },
+            |_s, _e| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Money root not on chain"), "{err}");
+        assert!(!merkle_from_genesis(&drk));
+        assert!(merkle::merkle_rebuild_height(&drk).is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remember_own_output_clears_merkle_spendable_flags() {
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{Blind, FuncId};
+    use darkfi_sdk::pasta::group::ff::Field;
+    use darkfi_sdk::pasta::pallas;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nh-remember-output-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+
+        install_prefetched_commitments(&drk, Vec::new(), 10)
+            .await
+            .unwrap();
+        assert!(merkle_from_genesis(&drk));
+        assert_eq!(merkle::merkle_rebuild_height(&drk), Some(10));
+
+        let keypair = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
+        let secret = keypair.secret;
+        let pubkey = keypair.public;
+        let note = MoneyNote {
+            value: 1_000,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::from(pallas::Base::ZERO),
+            user_data: pallas::Base::ZERO,
+            coin_blind: Blind(pallas::Base::from(1u64)),
+            value_blind: Blind(pallas::Scalar::from(2u64)),
+            token_blind: Blind(pallas::Base::from(3u64)),
+            memo: Vec::new(),
+        };
+        let coin = CoinAttributes {
+            public_key: pubkey,
+            value: note.value,
+            token_id: note.token_id,
+            spend_hook: note.spend_hook,
+            user_data: note.user_data,
+            blind: note.coin_blind,
+        }
+        .to_coin();
+        remember_own_output(&drk, 10, &coin, &note, &secret)
+            .await
+            .unwrap();
+        assert!(!merkle_from_genesis(&drk));
+        assert!(merkle::merkle_rebuild_height(&drk).is_none());
+        assert!(!is_money_tree_spendable(
+            merkle_from_genesis(&drk),
+            merkle::merkle_rebuild_height(&drk),
+            merkle_tree_height(&drk),
+            10
+        ));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

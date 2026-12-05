@@ -254,6 +254,7 @@ pub fn invalidate_lightwallet_client_pool() {
         Ok(mut guard) => guard.clear(),
         Err(poisoned) => poisoned.into_inner().clear(),
     }
+    clear_detection_key_pool();
 }
 
 pub(super) fn pool_key(
@@ -279,16 +280,40 @@ pub(super) struct PooledDetectionKey {
     expires_unix: u64,
 }
 
-pub(super) static DETECTION_KEY_POOL: Mutex<Option<PooledDetectionKey>> = Mutex::new(None);
-
-/// Drop the pooled detection-key handle. Called on server switch and when
-/// the server reports the handle missing or expired.
-pub fn clear_detection_key_pool() {
-    if let Ok(mut guard) = DETECTION_KEY_POOL.lock() {
-        if let Some(mut pooled) = guard.take() {
-            pooled.handle.fill(0);
-        }
+impl Drop for PooledDetectionKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.handle.zeroize();
     }
+}
+
+pub(super) fn detection_key_pool() -> &'static Mutex<HashMap<(String, u8), PooledDetectionKey>> {
+    static DETECTION_KEY_POOL: std::sync::OnceLock<
+        Mutex<HashMap<(String, u8), PooledDetectionKey>>,
+    > = std::sync::OnceLock::new();
+    DETECTION_KEY_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn detection_pool_key(endpoint: &str, network: u8) -> (String, u8) {
+    (normalize_lightwallet_url(endpoint), network)
+}
+
+/// Drop all pooled detection-key handles. Called on server switch, wallet close,
+/// pool invalidation, and leaving strict OMR mode.
+pub fn clear_detection_key_pool() {
+    let mut guard = detection_key_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+/// Drop the pooled detection-key handle for one `(endpoint, network)` pair.
+pub(crate) fn clear_detection_key_pool_entry(endpoint: &str, network: u8) {
+    let key = detection_pool_key(endpoint, network);
+    let mut guard = detection_key_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&key);
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -299,29 +324,47 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// Handle for a detection key that has not expired. `None` when this process
-/// has not registered one, or the server-advertised expiry has passed.
-pub(crate) fn fresh_detection_handle(now_unix: u64) -> Option<Vec<u8>> {
-    let guard = DETECTION_KEY_POOL.lock().ok()?;
-    let pooled = guard.as_ref()?;
+/// has not registered one for `(endpoint, network)`, `expires_unix == 0`, or
+/// the server-advertised expiry has passed.
+pub(crate) fn fresh_detection_handle(
+    endpoint: &str,
+    network: u8,
+    now_unix: u64,
+) -> Option<Vec<u8>> {
+    let key = detection_pool_key(endpoint, network);
+    let guard = detection_key_pool().lock().ok()?;
+    let pooled = guard.get(&key)?;
     if pooled.handle.is_empty() {
         return None;
     }
-    if pooled.expires_unix > 0 && pooled.expires_unix <= now_unix {
+    if pooled.expires_unix == 0 || pooled.expires_unix <= now_unix {
         return None;
     }
     Some(pooled.handle.clone())
 }
 
-pub(crate) fn store_detection_handle(handle: Vec<u8>, expires_unix: u64) {
-    if handle.is_empty() {
+pub(crate) fn store_detection_handle(
+    endpoint: &str,
+    network: u8,
+    handle: Vec<u8>,
+    expires_unix: u64,
+) {
+    let key = detection_pool_key(endpoint, network);
+    let mut guard = detection_key_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if handle.is_empty() || expires_unix == 0 {
+        guard.remove(&key);
         return;
     }
-    if let Ok(mut guard) = DETECTION_KEY_POOL.lock() {
-        *guard = Some(PooledDetectionKey {
+    // Overwriting drops the previous `PooledDetectionKey`, zeroizing its handle.
+    guard.insert(
+        key,
+        PooledDetectionKey {
             handle,
             expires_unix,
-        });
-    }
+        },
+    );
 }
 
 /// `GetUnifOmrDigestFromPool` missed the handle or the server expired it.
