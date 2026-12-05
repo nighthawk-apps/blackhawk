@@ -474,6 +474,23 @@ impl UnifOmrDetector {
         &self,
         messages: &[RlweCiphertext],
     ) -> Result<PreparedClueWindow, OmrError> {
+        if messages.len() > MAX_OMR_MESSAGES {
+            return Err(format!(
+                "message count {} exceeds MAX_OMR_MESSAGES ({MAX_OMR_MESSAGES})",
+                messages.len()
+            )
+            .into());
+        }
+        for (idx, ct) in messages.iter().enumerate() {
+            if ct.a.len() != CLUE_N || ct.b.len() != CLUE_ELL {
+                return Err(format!(
+                    "message {idx} has invalid RLWE ciphertext dimensions (a={}, b={}), expected ({CLUE_N}, {CLUE_ELL})",
+                    ct.a.len(),
+                    ct.b.len()
+                )
+                .into());
+            }
+        }
         let degree = self.params.degree();
         let ctx0 = self
             .params
@@ -690,25 +707,35 @@ pub fn flatten_messages(block_notes: &[(u32, Vec<ClueNote>)]) -> (Vec<RlweCipher
 pub fn cap_messages_to_whole_heights(
     messages: &mut Vec<RlweCiphertext>,
     slot_heights: &mut Vec<u32>,
-) -> bool {
-    debug_assert_eq!(messages.len(), slot_heights.len());
+) -> Result<bool, OmrError> {
+    if messages.len() != slot_heights.len() {
+        return Err(format!(
+            "messages length {} != slot_heights length {}",
+            messages.len(),
+            slot_heights.len()
+        )
+        .into());
+    }
     if messages.len() <= MAX_OMR_MESSAGES {
-        return false;
+        return Ok(false);
     }
     let boundary_h = slot_heights[MAX_OMR_MESSAGES - 1];
     let mut cut = MAX_OMR_MESSAGES;
-    while cut > 0 && slot_heights[cut - 1] == boundary_h {
-        cut -= 1;
+    if slot_heights[MAX_OMR_MESSAGES] == boundary_h {
+        while cut > 0 && slot_heights[cut - 1] == boundary_h {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return Err(format!(
+                "single height {boundary_h} exceeds MAX_OMR_MESSAGES ({MAX_OMR_MESSAGES})"
+            )
+            .into());
+        }
     }
-    if cut == 0 {
-        cut = slot_heights
-            .iter()
-            .take_while(|&&h| h == boundary_h)
-            .count();
-    }
+    debug_assert!(cut <= MAX_OMR_MESSAGES);
     messages.truncate(cut);
     slot_heights.truncate(cut);
-    true
+    Ok(true)
 }
 
 pub fn pack_slot_heights(slot_heights: &[u32]) -> Vec<u8> {
@@ -983,13 +1010,62 @@ mod tests {
             a: Vec::new(),
             b: Vec::new(),
         };
-        let mut messages = vec![empty; n];
+        let mut messages = vec![empty.clone(); n];
         let mut slot_heights = vec![1u32; MAX_OMR_MESSAGES - 5];
         slot_heights.extend(std::iter::repeat_n(2u32, 15));
-        assert!(cap_messages_to_whole_heights(
-            &mut messages,
-            &mut slot_heights
-        ));
+        assert!(cap_messages_to_whole_heights(&mut messages, &mut slot_heights).unwrap());
         assert_eq!(slot_heights.len(), MAX_OMR_MESSAGES - 5);
+        assert_eq!(messages.len(), MAX_OMR_MESSAGES - 5);
+
+        // Exact boundary at MAX_OMR_MESSAGES keeps all of height 1 without dropping it.
+        let mut exact_messages = vec![empty.clone(); MAX_OMR_MESSAGES + 3];
+        let mut exact_heights = vec![1u32; MAX_OMR_MESSAGES];
+        exact_heights.extend(std::iter::repeat_n(2u32, 3));
+        assert!(cap_messages_to_whole_heights(&mut exact_messages, &mut exact_heights).unwrap());
+        assert_eq!(exact_heights.len(), MAX_OMR_MESSAGES);
+        assert_eq!(exact_messages.len(), MAX_OMR_MESSAGES);
+
+        // Single height exceeding MAX_OMR_MESSAGES must return Err, never cut > cap.
+        let mut single_messages = vec![empty.clone(); MAX_OMR_MESSAGES + 1];
+        let mut single_heights = vec![7u32; MAX_OMR_MESSAGES + 1];
+        let err =
+            cap_messages_to_whole_heights(&mut single_messages, &mut single_heights).unwrap_err();
+        assert!(err.0.contains("exceeds MAX_OMR_MESSAGES"), "{err}");
+
+        // At or below cap returns Ok(false) untouched.
+        let mut small_messages = vec![empty; 4];
+        let mut small_heights = vec![1u32, 1, 2, 2];
+        assert!(!cap_messages_to_whole_heights(&mut small_messages, &mut small_heights).unwrap());
+        assert_eq!(small_messages.len(), 4);
+    }
+
+    #[test]
+    fn test_prepare_window_rejects_oversize_and_bad_dimensions() {
+        let detector = UnifOmrDetector::new(0x01).unwrap();
+        let valid_ct = RlweCiphertext {
+            a: vec![0u64; CLUE_N],
+            b: vec![0u64; CLUE_ELL],
+        };
+
+        // Oversize message count returns OmrError instead of panicking or OOMing.
+        let oversize = vec![valid_ct.clone(); MAX_OMR_MESSAGES + 1];
+        let err = detector.prepare_window(&oversize).err().unwrap();
+        assert!(err.0.contains("MAX_OMR_MESSAGES"), "{err}");
+
+        // Bad `a` dimension returns OmrError instead of index-out-of-bounds panic.
+        let bad_a = vec![RlweCiphertext {
+            a: vec![0u64; CLUE_N - 1],
+            b: vec![0u64; CLUE_ELL],
+        }];
+        let err = detector.prepare_window(&bad_a).err().unwrap();
+        assert!(err.0.contains("dimensions"), "{err}");
+
+        // Bad `b` dimension returns OmrError instead of index-out-of-bounds panic.
+        let bad_b = vec![RlweCiphertext {
+            a: vec![0u64; CLUE_N],
+            b: vec![0u64; CLUE_ELL - 1],
+        }];
+        let err = detector.prepare_window(&bad_b).err().unwrap();
+        assert!(err.0.contains("dimensions"), "{err}");
     }
 }

@@ -1,7 +1,7 @@
 use crate::clue::{serialize_public_key, RlwePublicKey, RlweSecretKey};
 use crate::params::{read_u16_le, CLUE_N, UNIFOMR_CLUE_DIR_DECOY};
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::SeedableRng;
 
 /// Domain-separated message prefix for clue-PK ownership proofs.
 pub const CLUE_PK_OWNERSHIP_DOMAIN: &[u8] = b"DarkFi-UnifOMR-CluePK";
@@ -63,12 +63,6 @@ pub fn unpad_ownership_proof(wire: &[u8]) -> Result<&[u8], String> {
         return Err("ownership proof length invalid".into());
     }
     Ok(&wire[2..2 + len])
-}
-
-pub fn decoy_ownership_proof() -> Vec<u8> {
-    let mut out = vec![0u8; OWNERSHIP_PROOF_WIRE_LEN];
-    rand::rng().fill_bytes(&mut out);
-    out
 }
 
 pub fn clue_pk_ownership_message(

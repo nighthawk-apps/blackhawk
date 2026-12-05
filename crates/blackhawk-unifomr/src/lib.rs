@@ -28,8 +28,8 @@ pub use clue::{
 };
 pub use decoy::{
     clue_pk_ownership_message, clue_public_key_wire_len, decoy_clue_public_key, decoy_key_version,
-    decoy_ownership_proof, directory_attest_message, pad_ownership_proof, unpad_ownership_proof,
-    CLUE_KEY_VERSION, CLUE_PK_OWNERSHIP_DOMAIN, DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
+    directory_attest_message, pad_ownership_proof, unpad_ownership_proof, CLUE_KEY_VERSION,
+    CLUE_PK_OWNERSHIP_DOMAIN, DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
 };
 pub use detector::{
     cap_messages_to_whole_heights, check_fresh_ciphertext, encode_messages_padded, evaluate_padded,

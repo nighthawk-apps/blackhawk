@@ -155,6 +155,15 @@ impl BatchPirServer {
 
     /// Deserialize and fresh-check stripe queries once so callers can reuse across all limbs.
     pub fn parse_queries(&self, queries: &[Vec<u8>]) -> Result<Vec<Ciphertext>, String> {
+        if queries.is_empty() {
+            return Err("empty PIR query set".into());
+        }
+        if queries.len() > MAX_PIR_STRIPES {
+            return Err(format!(
+                "PIR query has {} stripes (max {MAX_PIR_STRIPES})",
+                queries.len()
+            ));
+        }
         queries
             .par_iter()
             .map(|q_bytes| {
@@ -204,6 +213,11 @@ impl BatchPirServer {
     ) -> Result<Vec<Vec<u8>>, String> {
         let degree = self.params.degree();
         let stripes = sealpir_stripe_count(window_size, degree);
+        if stripes > MAX_PIR_STRIPES {
+            return Err(format!(
+                "window {window_size} needs {stripes} stripes (max {MAX_PIR_STRIPES})"
+            ));
+        }
         if parsed_queries.len() != stripes {
             return Err(format!(
                 "expected {stripes} stripe queries, got {}",
@@ -233,6 +247,25 @@ impl BatchPirServer {
         limb_dbs: &[Vec<u64>],
         window_size: usize,
     ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+        if limb_dbs.len() > MAX_PIR_LIMBS {
+            return Err(format!(
+                "PIR limb count {} exceeds max {MAX_PIR_LIMBS}",
+                limb_dbs.len()
+            ));
+        }
+        let degree = self.params.degree();
+        let stripes = sealpir_stripe_count(window_size, degree);
+        if stripes > MAX_PIR_STRIPES {
+            return Err(format!(
+                "window {window_size} needs {stripes} stripes (max {MAX_PIR_STRIPES})"
+            ));
+        }
+        if parsed_queries.len() != stripes {
+            return Err(format!(
+                "expected {stripes} stripe queries, got {}",
+                parsed_queries.len()
+            ));
+        }
         limb_dbs
             .par_iter()
             .map(|db| self.evaluate_parsed_stripes(parsed_queries, db, window_size))
@@ -319,6 +352,31 @@ impl BatchPirClient {
                         selection[idx % degree] = 1;
                     }
                 }
+                self.encrypt_selection(&selection)
+            })
+            .collect()
+    }
+
+    /// Minimal all-zero SealPIR query covering `window_size` (strict OMR empty-match cover).
+    ///
+    /// Produces valid fresh level-0 BFV ciphertexts with identical stripe count and wire size
+    /// to `generate_sealpir_queries`, allowing strict OMR clients to issue a Round-2 PIR RPC
+    /// even when no heights matched in the window.
+    pub fn generate_dummy_sealpir_queries(
+        &self,
+        window_size: usize,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let degree = self.params.degree();
+        let stripes = sealpir_stripe_count(window_size, degree);
+        if stripes > MAX_PIR_STRIPES {
+            return Err(format!(
+                "window {window_size} needs {stripes} stripes (max {MAX_PIR_STRIPES})"
+            ));
+        }
+        (0..stripes)
+            .into_par_iter()
+            .map(|_| {
+                let selection = vec![0u64; degree];
                 self.encrypt_selection(&selection)
             })
             .collect()
@@ -505,5 +563,47 @@ mod tests {
             .collect();
         let got = assemble_payloads(&[1], &limb_cols);
         assert_eq!(got[0], target);
+    }
+
+    #[test]
+    fn test_server_enforces_max_stripes_and_limbs() {
+        let client = BatchPirClient::from_seed([13u8; 32]).unwrap();
+        let server = BatchPirServer::with_unifomr_params().unwrap();
+
+        assert!(server.parse_queries(&[]).is_err());
+
+        let too_many_queries = vec![vec![0u8; 4]; MAX_PIR_STRIPES + 1];
+        let err = server.parse_queries(&too_many_queries).unwrap_err();
+        assert!(
+            err.contains("MAX_PIR_STRIPES") || err.contains("stripes"),
+            "{err}"
+        );
+
+        let qs = client.generate_sealpir_queries(&[0], 10).unwrap();
+        let parsed = server.parse_queries(&qs).unwrap();
+
+        let oversize_window = client.params.degree() * (MAX_PIR_STRIPES + 1);
+        let err = server
+            .evaluate_parsed_stripes(&parsed, &[0u64; 10], oversize_window)
+            .unwrap_err();
+        assert!(err.contains("stripes"), "{err}");
+
+        let too_many_limbs = vec![Vec::new(); MAX_PIR_LIMBS + 1];
+        let err = server
+            .evaluate_parsed_limb_range(&parsed, &too_many_limbs, 10)
+            .unwrap_err();
+        assert!(err.contains("limb count"), "{err}");
+    }
+
+    #[test]
+    fn test_dummy_sealpir_queries_roundtrip_zeros() {
+        let client = BatchPirClient::from_seed([17u8; 32]).unwrap();
+        let server = BatchPirServer::with_unifomr_params().unwrap();
+        let db = vec![42u64; 64];
+        let qs = client.generate_dummy_sealpir_queries(64).unwrap();
+        assert_eq!(qs.len(), 1);
+        let resp = server.evaluate_sealpir_stripes(&qs, &db, 64).unwrap();
+        let slots = client.decrypt_sealpir_stripes(&resp, 64).unwrap();
+        assert!(slots.iter().all(|&v| v == 0));
     }
 }
