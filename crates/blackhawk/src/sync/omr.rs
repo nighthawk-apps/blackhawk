@@ -1288,7 +1288,17 @@ pub(super) async fn apply_omr_sparse_window(
             commit_coin_inserts(drk, &insert_sql, &mut pending_inserts).await?;
             commit_money_smt(&mut money_smt)?;
             money_smt = open_money_smt(drk)?;
-            flush_tree_and_cursor(drk, &tree, height)?;
+            // Trial decryption appends only the scan window. Advancing
+            // merkle_tree_height through a gap makes the tree look caught up
+            // and the spend root is not on chain (Money Custom(5)).
+            if !trial_decrypt_all {
+                flush_tree_and_cursor(drk, &tree, height)?;
+            } else {
+                drk.cache
+                    .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
+                    .map_err(|e| format!("Failed to persist Money Merkle tree: {e}"))?;
+                persist_scanned_height(drk, height)?;
+            }
             heights_since_flush = 0;
         }
     }
@@ -1301,9 +1311,11 @@ pub(super) async fn apply_omr_sparse_window(
     // Persist the scan cursor in the same flush so a later supplemental
     // failure cannot leave the tree ahead of the cursor.
     persist_scanned_height(drk, tip)?;
-    set_merkle_tree_height(drk, append_after.map_or(tip, |floor| floor.max(tip)))?;
-    if scan_start == 0 {
-        set_merkle_from_genesis(drk, true)?;
+    if !trial_decrypt_all {
+        set_merkle_tree_height(drk, append_after.map_or(tip, |floor| floor.max(tip)))?;
+        if scan_start == 0 {
+            set_merkle_from_genesis(drk, true)?;
+        }
     }
     if needs_rebuild {
         // A coin turned up in a height the tree already held, so its leaf is a

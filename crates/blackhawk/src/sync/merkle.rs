@@ -46,6 +46,11 @@ pub(super) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
 /// Cache flag: Money Merkle tree includes height-0 coins after the dummy ZERO leaf.
 pub(super) const WALLET_MERKLE_META_TREE: &str = "wallet_merkle_meta";
 pub(super) const KEY_MERKLE_FROM_GENESIS: &[u8] = b"merkle_from_genesis";
+/// Highest height passed to a full `0..=height` Money tree rebuild.
+/// Checkpoint and trial sync must not set this; spend skips the rebuild only
+/// when this is at least the scan cursor. Otherwise darkfid returns
+/// `TransferMerkleRootNotFound` (Money Custom(5) / tx.calculate_fee -32111).
+pub(super) const KEY_MERKLE_REBUILD_HEIGHT: &[u8] = b"merkle_rebuild_height";
 
 /// True when this wallet's Money tree was built from genesis (not dummy+post-birthday).
 pub fn merkle_from_genesis(drk: &drk::Drk) -> bool {
@@ -80,6 +85,40 @@ pub(crate) fn set_merkle_tree_height(drk: &drk::Drk, height: u32) -> Result<(), 
         .map_err(|e| format!("open merkle meta: {e}"))?;
     tree.insert(KEY_MERKLE_TREE_HEIGHT, &height.to_le_bytes())
         .map_err(|e| format!("set merkle_tree_height: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+fn merkle_rebuild_height(drk: &drk::Drk) -> Option<u32> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .ok()?;
+    let raw = tree.get(KEY_MERKLE_REBUILD_HEIGHT).ok()??;
+    let bytes: [u8; 4] = raw.as_slice().try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn set_merkle_rebuild_height(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    tree.insert(KEY_MERKLE_REBUILD_HEIGHT, &height.to_le_bytes())
+        .map_err(|e| format!("set merkle_rebuild_height: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+fn clear_merkle_rebuild_height(drk: &drk::Drk) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    let _ = tree.remove(KEY_MERKLE_REBUILD_HEIGHT);
     let _ = drk.cache.kvdb.flush_default_mode();
     Ok(())
 }
@@ -722,6 +761,7 @@ pub(super) async fn install_prefetched_commitments(
     let _ = drk.cache.kvdb.flush_default_mode();
     set_merkle_from_genesis(drk, true)?;
     set_merkle_tree_height(drk, rollback_height)?;
+    set_merkle_rebuild_height(drk, rollback_height)?;
     Ok(())
 }
 
@@ -774,13 +814,15 @@ pub(crate) async fn ensure_spendable_money_tree(
     // Tests set E2E_REBUILD_MERKLE=1 to rebuild before each spend.
     if std::env::var("E2E_REBUILD_MERKLE").ok().as_deref() == Some("1") {
         let _ = set_merkle_from_genesis(drk, false);
+        let _ = clear_merkle_rebuild_height(drk);
     }
     // Incremental sync / broadcast change notes can leave leaf positions or the
     // tree height behind the scan cursor. Skipping the rebuild then publishes a
     // Money root that is not on chain (`Custom(5)`).
     let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    let rebuilt = merkle_rebuild_height(drk);
     let tree_lagging = merkle_tree_height(drk).is_none_or(|h| h < scanned);
-    if merkle_from_genesis(drk) && !tree_lagging {
+    if rebuilt.is_some_and(|h| h >= scanned) && !tree_lagging {
         return Ok(());
     }
     rebuild_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin).await

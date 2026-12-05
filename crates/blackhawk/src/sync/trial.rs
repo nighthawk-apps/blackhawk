@@ -268,8 +268,11 @@ pub(super) async fn try_trial_decryption_sync(
         }
         if let Some(last) = reached {
             persist_scanned_height(&wallet, last)?;
-            let prev_tree_height = merkle_tree_height(&wallet).unwrap_or(0);
-            set_merkle_tree_height(&wallet, last.max(prev_tree_height))?;
+            // Do not stamp merkle_tree_height from the trial cursor. Trial
+            // decryption does not append other people's note commitments.
+            // Marking the tree as caught up makes ensure_spendable_money_tree
+            // skip the rebuild, and darkfid then rejects the spend with
+            // tx.calculate_fee -32111 (Money root not on chain).
             sync_engine.set_scanned_height(last);
             if last < tip {
                 sync_engine.set_status(LightSyncStatus::Syncing);
