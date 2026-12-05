@@ -29,6 +29,7 @@ mod rpc;
 #[cfg(test)]
 mod tests;
 mod tls;
+pub(crate) use tls::ring_crypto_provider;
 mod types;
 mod validation;
 

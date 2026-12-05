@@ -108,7 +108,7 @@ fn take_finished_nym_thread() -> Option<std::thread::JoinHandle<()>> {
 pub fn start_nym_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNativeError> {
     #[cfg(feature = "darkirc")]
     crate::darkirc_daemon::init_logging();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::lightwallet_client::ring_crypto_provider().install_default();
 
     // A pending stop is still winding down the previous proxy; let it exit
     // so this start is not mistaken for a duplicate.
@@ -955,17 +955,28 @@ mod tests {
         assert_eq!(first_a_record(&Message::query()), None);
     }
 
+    // Serialize tests that inspect or clear the process-wide DNS_CACHE.
+    static DNS_CACHE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
     #[test]
     fn dns_cache_round_trip() {
+        let _guard = DNS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear_dns_cache();
         let ip = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
         dns_cache_put("cache-test.example", ip);
         assert_eq!(dns_cache_get("cache-test.example"), Some(ip));
         assert_eq!(dns_cache_get("CACHE-TEST.EXAMPLE"), Some(ip));
         assert_eq!(dns_cache_get("cache-miss.example"), None);
+        clear_dns_cache();
     }
 
     #[test]
     fn dns_cache_is_bounded() {
+        let _guard = DNS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear_dns_cache();
         for i in 0..(MAX_DNS_CACHE_ENTRIES + 32) {
             let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8));

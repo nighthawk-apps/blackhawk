@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -36,7 +36,7 @@ path = "src/bin/localnet_tx.rs"
 required-features = ["localnet"]
 
 [dependencies]
-blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.2" }
+blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.3" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }
@@ -73,22 +73,19 @@ uniffi = { version = "0.32.2", features = ["scaffolding-ffi-buffer-fns", "cli"] 
 thiserror = "2"
 log = "0.4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
-tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }
-prost = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14"
+prost = "0.14"
 async-compat = "0.2"
 async-stream = "0.3"
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
-rustls-pki-types = "1"
 regex-lite = "0.1"
 tokio-rustls = "0.26"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chacha20poly1305 = "0.10"
-fhe = "0.1.1"
-fhe-traits = "0.1.1"
 rayon = "1.12.0"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
-rand09 = { package = "rand", version = "0.9" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-socks = "0.5"
 nym-smolmix = { version = "2.0.0", optional = true }
@@ -102,7 +99,10 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 
 [build-dependencies]
 uniffi = { version = "0.32.2", features = ["build", "scaffolding-ffi-buffer-fns"] }
-tonic-build = "0.12"
+tonic-prost-build = "0.14"
+
+[package.metadata.cargo-machete]
+ignored = ["darkirc"]
 
 [lints.rust]
 warnings = "deny"

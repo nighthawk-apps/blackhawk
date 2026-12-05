@@ -77,7 +77,7 @@ pub fn start_arti_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNati
     crate::darkirc_daemon::init_logging();
     // rustls 0.23 requires an explicit process-level CryptoProvider when both
     // `ring` and `aws-lc-rs` may be pulled in transitively (Arti + tonic).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::lightwallet_client::ring_crypto_provider().install_default();
 
     // A pending stop is still winding down the previous proxy; let it exit
     // so this start is not mistaken for a duplicate.

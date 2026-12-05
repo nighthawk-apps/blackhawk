@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) struct RpcAttemptErr {
+    pub(super) message: String,
+    pub(super) retryable: bool,
+}
+
 impl LightwalletClient {
     /// OMR requests allowed per minute before client-side throttling.
     pub const OMR_RATE_LIMIT_PER_MIN: u32 = 6;
@@ -375,6 +380,71 @@ impl LightwalletClient {
         format!("{label}: {status}")
     }
 
+    pub(super) fn is_server_capacity_unavailable(status: &tonic::Status) -> bool {
+        if status.code() != tonic::Code::Unavailable {
+            return false;
+        }
+        let msg = status.message().to_ascii_lowercase();
+        msg.contains("too many") || msg.contains("retry shortly")
+    }
+
+    pub(super) fn unavailable_retry_delay(base_ms: u64, attempt: u32) -> Duration {
+        let shift = attempt.min(5);
+        let exp_ms = base_ms.saturating_mul(1u64 << shift);
+        let jitter_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()) % 75)
+            .unwrap_or(0);
+        Duration::from_millis(exp_ms.saturating_add(jitter_ms))
+    }
+
+    pub(super) async fn handle_rpc_attempt_status(
+        &self,
+        label: &str,
+        status: tonic::Status,
+    ) -> RpcAttemptErr {
+        let retryable = status.code() == tonic::Code::Unavailable;
+        if Self::is_server_capacity_unavailable(&status) {
+            return RpcAttemptErr {
+                message: format!("{label}: {status}"),
+                retryable: true,
+            };
+        }
+        let message = self.handle_rpc_status(label, status).await;
+        RpcAttemptErr { message, retryable }
+    }
+
+    pub(super) async fn retry_unavailable<T, F, Fut>(
+        &self,
+        label: &str,
+        mut op: F,
+    ) -> Result<T, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcAttemptErr>>,
+    {
+        const MAX_TRIES: u32 = 3;
+        let mut last_err = None;
+        for attempt in 0..MAX_TRIES {
+            match op().await {
+                Ok(val) => return Ok(val),
+                Err(err) if err.retryable && attempt + 1 < MAX_TRIES => {
+                    let delay = Self::unavailable_retry_delay(200, attempt);
+                    tracing::warn!(
+                        target: "lightwallet-client",
+                        "{label} unavailable (try {}/{MAX_TRIES}); backing off {:?}",
+                        attempt + 1,
+                        delay
+                    );
+                    smol::Timer::after(delay).await;
+                    last_err = Some(err.message);
+                }
+                Err(err) => return Err(err.message),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| format!("{label} unavailable")))
+    }
+
     pub(super) async fn connect_channel(&self) -> Result<tonic::transport::Channel, String> {
         let mut guard = self.channel.lock().await;
         if let Some(ch) = guard.as_ref() {
@@ -422,7 +492,7 @@ impl LightwalletClient {
                         pinned_sha256: pins,
                     });
                     let mut rustls_config = rustls::ClientConfig::builder_with_provider(
-                        std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+                        std::sync::Arc::new(super::tls::ring_crypto_provider()),
                     )
                     .with_safe_default_protocol_versions()
                     .map_err(|e| {
@@ -689,42 +759,58 @@ impl LightwalletClient {
     ) -> Result<Vec<LightCompactBlock>, String> {
         let start = Instant::now();
         let timeout = self.stream_rpc_timeout();
-        let blocks: Vec<LightCompactBlock> = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
+        let blocks: Vec<LightCompactBlock> = self
+            .retry_unavailable("GetBlockRange", || async {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
 
-            let mut client = lwd_client(channel);
+                    let mut client = lwd_client(channel);
 
-            let request = lightwallet_proto::BlockRange {
-                start_height: request_start,
-                end_height: request_end,
-                omit_omr_clues: false,
-            };
+                    let request = lightwallet_proto::BlockRange {
+                        start_height: request_start,
+                        end_height: request_end,
+                        omit_omr_clues: false,
+                    };
 
-            let mut stream = match client
-                .get_block_range(self.timed_request(request, timeout))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self.handle_rpc_status("GetBlockRange RPC", status).await);
-                }
-            };
+                    let mut stream = match client
+                        .get_block_range(self.timed_request(request, timeout))
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetBlockRange RPC", status)
+                                .await);
+                        }
+                    };
 
-            let expected_count = (request_end.saturating_sub(request_start) + 1) as usize;
-            let mut blocks = Vec::with_capacity(expected_count.min(10_000));
-            loop {
-                match stream.message().await {
-                    Ok(Some(proto_block)) => blocks.push(proto_compact_to_light(proto_block)),
-                    Ok(None) => break,
-                    Err(status) => {
-                        return Err(self.handle_rpc_status("GetBlockRange stream", status).await);
+                    let expected_count = (request_end.saturating_sub(request_start) + 1) as usize;
+                    let mut blocks = Vec::with_capacity(expected_count.min(10_000));
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(proto_block)) => {
+                                blocks.push(proto_compact_to_light(proto_block))
+                            }
+                            Ok(None) => break,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("GetBlockRange stream", status)
+                                    .await);
+                            }
+                        }
                     }
-                }
-            }
 
-            Ok::<Vec<LightCompactBlock>, String>(blocks)
-        })
-        .await?;
+                    Ok::<Vec<LightCompactBlock>, RpcAttemptErr>(blocks)
+                })
+                .await
+            })
+            .await?;
 
         let filtered: Vec<LightCompactBlock> = blocks
             .into_iter()
@@ -745,17 +831,30 @@ impl LightwalletClient {
     /// Fetch a single compact block by height.
     pub async fn get_block(&self, height: u32) -> Result<LightCompactBlock, String> {
         let timeout = self.fast_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let resp = match client
-                .get_block(self.timed_request(lightwallet_proto::BlockHeight { height }, timeout))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => return Err(self.handle_rpc_status("GetBlock RPC", status).await),
-            };
-            Ok(proto_compact_to_light(resp.into_inner()))
+        self.retry_unavailable("GetBlock", || async {
+            async_compat::Compat::new(async {
+                let channel = self
+                    .connect_channel()
+                    .await
+                    .map_err(|message| RpcAttemptErr {
+                        message,
+                        retryable: false,
+                    })?;
+                let mut client = lwd_client(channel);
+                let resp = match client
+                    .get_block(
+                        self.timed_request(lightwallet_proto::BlockHeight { height }, timeout),
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        return Err(self.handle_rpc_attempt_status("GetBlock RPC", status).await)
+                    }
+                };
+                Ok(proto_compact_to_light(resp.into_inner()))
+            })
+            .await
         })
         .await
     }
@@ -777,43 +876,56 @@ impl LightwalletClient {
 
         let start = Instant::now();
         let timeout = self.stream_rpc_timeout();
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
+        let result = self
+            .retry_unavailable("GetCompactBlocksAtHeights", || async {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
+                    let mut client = lwd_client(channel);
 
-            match client
-                .get_compact_blocks_at_heights(self.timed_request(
-                    lightwallet_proto::HeightList {
-                        heights: unique.clone(),
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(response) => {
-                    let mut stream = response.into_inner();
-                    let mut blocks = Vec::with_capacity(unique.len());
-                    loop {
-                        match stream.message().await {
-                            Ok(Some(proto_block)) => {
-                                blocks.push(proto_compact_to_light(proto_block));
+                    match client
+                        .get_compact_blocks_at_heights(self.timed_request(
+                            lightwallet_proto::HeightList {
+                                heights: unique.clone(),
+                            },
+                            timeout,
+                        ))
+                        .await
+                    {
+                        Ok(response) => {
+                            let mut stream = response.into_inner();
+                            let mut blocks = Vec::with_capacity(unique.len());
+                            loop {
+                                match stream.message().await {
+                                    Ok(Some(proto_block)) => {
+                                        blocks.push(proto_compact_to_light(proto_block));
+                                    }
+                                    Ok(None) => break,
+                                    Err(status) => {
+                                        return Err(self
+                                            .handle_rpc_attempt_status(
+                                                "GetCompactBlocksAtHeights stream",
+                                                status,
+                                            )
+                                            .await);
+                                    }
+                                }
                             }
-                            Ok(None) => break,
-                            Err(status) => {
-                                return Err(self
-                                    .handle_rpc_status("GetCompactBlocksAtHeights stream", status)
-                                    .await);
-                            }
+                            Ok(blocks)
                         }
+                        Err(status) => Err(self
+                            .handle_rpc_attempt_status("GetCompactBlocksAtHeights RPC", status)
+                            .await),
                     }
-                    Ok(blocks)
-                }
-                Err(status) => Err(self
-                    .handle_rpc_status("GetCompactBlocksAtHeights RPC", status)
-                    .await),
-            }
-        })
-        .await;
+                })
+                .await
+            })
+            .await;
 
         tracing::debug!(
             target: "lightwallet-client",
@@ -834,43 +946,53 @@ impl LightwalletClient {
         validate_block_range(start_height, end_height)?;
         let start = Instant::now();
         let timeout = self.stream_rpc_timeout();
-        let updates = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_note_commitments(self.timed_request(
-                    lightwallet_proto::BlockRange {
-                        start_height,
-                        end_height,
-                        omit_omr_clues: false,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetNoteCommitments RPC", status)
-                        .await);
-                }
-            };
+        let updates = self
+            .retry_unavailable("GetNoteCommitments", || async {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
+                    let mut client = lwd_client(channel);
+                    let mut stream = match client
+                        .get_note_commitments(self.timed_request(
+                            lightwallet_proto::BlockRange {
+                                start_height,
+                                end_height,
+                                omit_omr_clues: false,
+                            },
+                            timeout,
+                        ))
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetNoteCommitments RPC", status)
+                                .await);
+                        }
+                    };
 
-            let mut out = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(update)) => out.push((update.height, update.coins)),
-                    Ok(None) => break,
-                    Err(status) => {
-                        return Err(self
-                            .handle_rpc_status("GetNoteCommitments stream", status)
-                            .await);
+                    let mut out = Vec::new();
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(update)) => out.push((update.height, update.coins)),
+                            Ok(None) => break,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("GetNoteCommitments stream", status)
+                                    .await);
+                            }
+                        }
                     }
-                }
-            }
-            Ok::<Vec<(u32, Vec<Vec<u8>>)>, String>(out)
-        })
-        .await?;
+                    Ok::<Vec<(u32, Vec<Vec<u8>>)>, RpcAttemptErr>(out)
+                })
+                .await
+            })
+            .await?;
 
         tracing::debug!(
             target: "lightwallet-client",
@@ -890,39 +1012,53 @@ impl LightwalletClient {
         validate_block_range(start_height, end_height)?;
         let start = Instant::now();
         let timeout = self.stream_rpc_timeout();
-        let updates = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_nullifiers(self.timed_request(
-                    lightwallet_proto::BlockRange {
-                        start_height,
-                        end_height,
-                        omit_omr_clues: false,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self.handle_rpc_status("GetNullifiers RPC", status).await);
-                }
-            };
+        let updates = self
+            .retry_unavailable("GetNullifiers", || async {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
+                    let mut client = lwd_client(channel);
+                    let mut stream = match client
+                        .get_nullifiers(self.timed_request(
+                            lightwallet_proto::BlockRange {
+                                start_height,
+                                end_height,
+                                omit_omr_clues: false,
+                            },
+                            timeout,
+                        ))
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetNullifiers RPC", status)
+                                .await);
+                        }
+                    };
 
-            let mut out = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(update)) => out.push((update.height, update.nullifiers)),
-                    Ok(None) => break,
-                    Err(status) => {
-                        return Err(self.handle_rpc_status("GetNullifiers stream", status).await);
+                    let mut out = Vec::new();
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(update)) => out.push((update.height, update.nullifiers)),
+                            Ok(None) => break,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("GetNullifiers stream", status)
+                                    .await);
+                            }
+                        }
                     }
-                }
-            }
-            Ok::<Vec<(u32, Vec<Vec<u8>>)>, String>(out)
-        })
-        .await?;
+                    Ok::<Vec<(u32, Vec<Vec<u8>>)>, RpcAttemptErr>(out)
+                })
+                .await
+            })
+            .await?;
 
         tracing::debug!(
             target: "lightwallet-client",
@@ -1081,52 +1217,102 @@ impl LightwalletClient {
             return Err("transaction data cannot be empty".into());
         }
         let timeout = Duration::from_secs(60);
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let had_clue = !omr_clue.is_empty();
-            let resp = match client
-                .send_transaction(self.timed_request(
-                    lightwallet_proto::RawTransaction {
-                        data: tx_data,
-                        omr_clue,
-                        omr_clue_output_index,
-                        omr_metadata_enc,
-                        extra_omr_clues,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(self.handle_rpc_status("SendTransaction RPC", status).await);
+        const MAX_TRIES: u32 = 3;
+        let mut result: Result<Vec<u8>, String> = Err("SendTransaction failed".into());
+        for attempt in 0..MAX_TRIES {
+            let tx_data_try = tx_data.clone();
+            let omr_clue_try = omr_clue.clone();
+            let omr_metadata_try = omr_metadata_enc.clone();
+            let extra_try = extra_omr_clues.clone();
+            let attempt_res: Result<Result<Vec<u8>, String>, (bool, String)> =
+                async_compat::Compat::new(async move {
+                    let channel = self
+                        .connect_channel()
+                        .await
+                        .map_err(|e| (false, e))?;
+                    let mut client = lwd_client(channel);
+                    let had_clue = !omr_clue_try.is_empty();
+                    let resp = match client
+                        .send_transaction(self.timed_request(
+                            lightwallet_proto::RawTransaction {
+                                data: tx_data_try,
+                                omr_clue: omr_clue_try,
+                                omr_clue_output_index,
+                                omr_metadata_enc: omr_metadata_try,
+                                extra_omr_clues: extra_try,
+                            },
+                            timeout,
+                        ))
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(status) => {
+                            if status.code() == tonic::Code::Unavailable
+                                && status
+                                    .message()
+                                    .to_ascii_lowercase()
+                                    .contains("too many transactions")
+                            {
+                                return Err((true, status.message().to_string()));
+                            }
+                            return Err((
+                                false,
+                                self.handle_rpc_status("SendTransaction RPC", status).await,
+                            ));
+                        }
+                    };
+                    let inner = resp.into_inner();
+                    // Finding 5.5: validate server error format — empty means success
+                    if !inner.error.is_empty() {
+                        return Ok(Err(format!("Server rejected transaction: {}", inner.error)));
+                    }
+                    // Fail closed if a UnifOMR clue was supplied but not accepted.
+                    if had_clue && !inner.clue_accepted {
+                        return Ok(Err(
+                            "SendTransaction succeeded but clue_accepted=false — UnifOMR hint not stored"
+                                .into(),
+                        ));
+                    }
+                    // Finding 5.5: validate tx_hash encoding consistency.
+                    // DarkFi returns raw 32-byte hash; reject if server sends
+                    // hex-encoded (64 bytes) or empty response.
+                    if inner.tx_hash.len() != 32 {
+                        return Ok(Err(format!(
+                            "SendTransaction returned tx_hash of {} bytes (expected 32 raw bytes)",
+                            inner.tx_hash.len()
+                        )));
+                    }
+                    Ok(Ok(inner.tx_hash))
+                })
+                .await;
+
+            match attempt_res {
+                Ok(inner_res) => {
+                    result = inner_res;
+                    break;
                 }
-            };
-            let inner = resp.into_inner();
-            // Finding 5.5: validate server error format — empty means success
-            if !inner.error.is_empty() {
-                return Err(format!("Server rejected transaction: {}", inner.error));
+                Err((true, _busy_msg)) if attempt + 1 < MAX_TRIES => {
+                    let delay = Self::unavailable_retry_delay(250, attempt);
+                    tracing::warn!(
+                        target: "lightwallet-client",
+                        "SendTransaction pre-broadcast server busy (try {}/{MAX_TRIES}); backing off {:?}",
+                        attempt + 1,
+                        delay
+                    );
+                    smol::Timer::after(delay).await;
+                }
+                Err((true, busy_msg)) => {
+                    result = Err(format!(
+                        "SendTransaction pre-broadcast server busy: {busy_msg}"
+                    ));
+                    break;
+                }
+                Err((false, fatal)) => {
+                    result = Err(fatal);
+                    break;
+                }
             }
-            // Fail closed if a UnifOMR clue was supplied but not accepted.
-            if had_clue && !inner.clue_accepted {
-                return Err(
-                    "SendTransaction succeeded but clue_accepted=false — UnifOMR hint not stored"
-                        .into(),
-                );
-            }
-            // Finding 5.5: validate tx_hash encoding consistency.
-            // DarkFi returns raw 32-byte hash; reject if server sends
-            // hex-encoded (64 bytes) or empty response.
-            if inner.tx_hash.len() != 32 {
-                return Err(format!(
-                    "SendTransaction returned tx_hash of {} bytes (expected 32 raw bytes)",
-                    inner.tx_hash.len()
-                ));
-            }
-            Ok(inner.tx_hash)
-        })
-        .await;
+        }
         tracing::debug!(
             target: "lightwallet-client",
             "gRPC SendTransaction: ok={} ({:?})",
@@ -1199,48 +1385,63 @@ impl LightwalletClient {
             return Err("empty detection key not allowed".into());
         }
         self.omr_limiter.acquire().await?;
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let chunk_size = 1024 * 1024; // 1 MiB
-            let num_keys = detection_keys.len() as u32;
-            let stream = async_stream::stream! {
-                yield lightwallet_proto::DetectionKeyChunk {
-                    start_height,
-                    end_height,
-                    num_keys,
-                    data: vec![],
-                    key_done: false,
-                };
-                for key in detection_keys {
-                    let mut offset = 0;
-                    while offset < key.len() {
-                        let end_offset = (offset + chunk_size).min(key.len());
-                        let chunk_data = key[offset..end_offset].to_vec();
-                        offset = end_offset;
-                        yield lightwallet_proto::DetectionKeyChunk {
-                            start_height: 0,
-                            end_height: 0,
-                            num_keys: 0,
-                            data: chunk_data,
-                            key_done: offset == key.len(),
+        let result = self
+            .retry_unavailable("GetUnifOmrDigest", || {
+                let keys = detection_keys.clone();
+                async move {
+                    async_compat::Compat::new(async {
+                        let channel =
+                            self.connect_channel()
+                                .await
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                        let mut client = lwd_client(channel);
+                        let chunk_size = 1024 * 1024; // 1 MiB
+                        let num_keys = keys.len() as u32;
+                        let stream = async_stream::stream! {
+                            yield lightwallet_proto::DetectionKeyChunk {
+                                start_height,
+                                end_height,
+                                num_keys,
+                                data: vec![],
+                                key_done: false,
+                            };
+                            for key in keys {
+                                let mut offset = 0;
+                                while offset < key.len() {
+                                    let end_offset = (offset + chunk_size).min(key.len());
+                                    let chunk_data = key[offset..end_offset].to_vec();
+                                    offset = end_offset;
+                                    yield lightwallet_proto::DetectionKeyChunk {
+                                        start_height: 0,
+                                        end_height: 0,
+                                        num_keys: 0,
+                                        data: chunk_data,
+                                        key_done: offset == key.len(),
+                                    };
+                                }
+                            }
                         };
-                    }
+                        let resp = match client
+                            .get_unif_omr_digest(self.timed_request(stream, self.request_timeout))
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("GetUnifOmrDigest RPC", status)
+                                    .await);
+                            }
+                        };
+                        let inner = resp.into_inner();
+                        Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
+                    })
+                    .await
                 }
-            };
-            let resp = match client
-                .get_unif_omr_digest(self.timed_request(stream, self.request_timeout))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(self.handle_rpc_status("GetUnifOmrDigest RPC", status).await);
-                }
-            };
-            let inner = resp.into_inner();
-            Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
-        })
-        .await;
+            })
+            .await;
         self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
         result
     }
@@ -1254,53 +1455,71 @@ impl LightwalletClient {
             return Err("empty detection key not allowed".into());
         }
         self.omr_limiter.acquire().await?;
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let chunk_size = 1024 * 1024;
-            let stream = async_stream::stream! {
-                yield lightwallet_proto::DetectionKeyChunk {
-                    start_height: 0,
-                    end_height: 0,
-                    num_keys: 1,
-                    data: vec![],
-                    key_done: false,
-                };
-                let mut offset = 0;
-                while offset < detection_key.len() {
-                    let end_offset = (offset + chunk_size).min(detection_key.len());
-                    let chunk_data = detection_key[offset..end_offset].to_vec();
-                    offset = end_offset;
-                    yield lightwallet_proto::DetectionKeyChunk {
-                        start_height: 0,
-                        end_height: 0,
-                        num_keys: 0,
-                        data: chunk_data,
-                        key_done: offset == detection_key.len(),
-                    };
+        let result = self
+            .retry_unavailable("RegisterDetectionKey", || {
+                let key = detection_key.clone();
+                async move {
+                    async_compat::Compat::new(async {
+                        let channel =
+                            self.connect_channel()
+                                .await
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                        let mut client = lwd_client(channel);
+                        let chunk_size = 1024 * 1024;
+                        let stream = async_stream::stream! {
+                            yield lightwallet_proto::DetectionKeyChunk {
+                                start_height: 0,
+                                end_height: 0,
+                                num_keys: 1,
+                                data: vec![],
+                                key_done: false,
+                            };
+                            let mut offset = 0;
+                            while offset < key.len() {
+                                let end_offset = (offset + chunk_size).min(key.len());
+                                let chunk_data = key[offset..end_offset].to_vec();
+                                offset = end_offset;
+                                yield lightwallet_proto::DetectionKeyChunk {
+                                    start_height: 0,
+                                    end_height: 0,
+                                    num_keys: 0,
+                                    data: chunk_data,
+                                    key_done: offset == key.len(),
+                                };
+                            }
+                        };
+                        let resp = match client
+                            .register_detection_key(
+                                self.timed_request(stream, self.request_timeout),
+                            )
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("RegisterDetectionKey RPC", status)
+                                    .await);
+                            }
+                        };
+                        let inner = resp.into_inner();
+                        if inner.handle.len() != 32 {
+                            return Err(RpcAttemptErr {
+                                message: format!(
+                                    "RegisterDetectionKey handle is {} bytes (expected 32)",
+                                    inner.handle.len()
+                                ),
+                                retryable: false,
+                            });
+                        }
+                        Ok((inner.handle, inner.expires_unix))
+                    })
+                    .await
                 }
-            };
-            let resp = match client
-                .register_detection_key(self.timed_request(stream, self.request_timeout))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("RegisterDetectionKey RPC", status)
-                        .await);
-                }
-            };
-            let inner = resp.into_inner();
-            if inner.handle.len() != 32 {
-                return Err(format!(
-                    "RegisterDetectionKey handle is {} bytes (expected 32)",
-                    inner.handle.len()
-                ));
-            }
-            Ok((inner.handle, inner.expires_unix))
-        })
-        .await;
+            })
+            .await;
         self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
         result
     }
@@ -1321,31 +1540,47 @@ impl LightwalletClient {
         }
         self.omr_limiter.acquire().await?;
         let handle = handle.to_vec();
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let resp = match client
-                .get_unif_omr_digest_from_pool(self.timed_request(
-                    lightwallet_proto::PoolDigestRequest {
-                        handle,
-                        start_height,
-                        end_height,
-                    },
-                    self.request_timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetUnifOmrDigestFromPool RPC", status)
-                        .await);
+        let result = self
+            .retry_unavailable("GetUnifOmrDigestFromPool", || {
+                let handle_try = handle.clone();
+                async move {
+                    async_compat::Compat::new(async {
+                        let channel =
+                            self.connect_channel()
+                                .await
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                        let mut client = lwd_client(channel);
+                        let resp = match client
+                            .get_unif_omr_digest_from_pool(self.timed_request(
+                                lightwallet_proto::PoolDigestRequest {
+                                    handle: handle_try,
+                                    start_height,
+                                    end_height,
+                                },
+                                self.request_timeout,
+                            ))
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status(
+                                        "GetUnifOmrDigestFromPool RPC",
+                                        status,
+                                    )
+                                    .await);
+                            }
+                        };
+                        let inner = resp.into_inner();
+                        Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
+                    })
+                    .await
                 }
-            };
-            let inner = resp.into_inner();
-            Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
-        })
-        .await;
+            })
+            .await;
         self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
         result
     }
@@ -1359,50 +1594,59 @@ impl LightwalletClient {
     ) -> Result<Vec<CompactOutputBodyDto>, String> {
         validate_block_range(start_height, end_height)?;
         let timeout = self.stream_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_compact_output_bodies(self.timed_request(
-                    lightwallet_proto::BlockRange {
-                        start_height,
-                        end_height,
-                        omit_omr_clues: true,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetCompactOutputBodies RPC", status)
-                        .await);
-                }
-            };
-            let mut out = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(body)) => out.push(CompactOutputBodyDto {
-                        height: body.height,
-                        hash: body.hash,
-                        prev_hash: body.prev_hash,
-                        coin: body.coin,
-                        encrypted_note: body.encrypted_note,
-                        omr_clue: body.omr_clue,
-                        omr_metadata_enc: body.omr_metadata_enc,
-                        tx_hash: body.tx_hash,
-                        func_code: body.func_code,
-                    }),
-                    Ok(None) => break,
+        self.retry_unavailable("GetCompactOutputBodies", || async {
+            async_compat::Compat::new(async {
+                let channel = self
+                    .connect_channel()
+                    .await
+                    .map_err(|message| RpcAttemptErr {
+                        message,
+                        retryable: false,
+                    })?;
+                let mut client = lwd_client(channel);
+                let mut stream = match client
+                    .get_compact_output_bodies(self.timed_request(
+                        lightwallet_proto::BlockRange {
+                            start_height,
+                            end_height,
+                            omit_omr_clues: true,
+                        },
+                        timeout,
+                    ))
+                    .await
+                {
+                    Ok(resp) => resp.into_inner(),
                     Err(status) => {
                         return Err(self
-                            .handle_rpc_status("GetCompactOutputBodies stream", status)
+                            .handle_rpc_attempt_status("GetCompactOutputBodies RPC", status)
                             .await);
                     }
+                };
+                let mut out = Vec::new();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(body)) => out.push(CompactOutputBodyDto {
+                            height: body.height,
+                            hash: body.hash,
+                            prev_hash: body.prev_hash,
+                            coin: body.coin,
+                            encrypted_note: body.encrypted_note,
+                            omr_clue: body.omr_clue,
+                            omr_metadata_enc: body.omr_metadata_enc,
+                            tx_hash: body.tx_hash,
+                            func_code: body.func_code,
+                        }),
+                        Ok(None) => break,
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetCompactOutputBodies stream", status)
+                                .await);
+                        }
+                    }
                 }
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         })
         .await
     }
@@ -1417,50 +1661,59 @@ impl LightwalletClient {
     ) -> Result<Vec<CompactOutputBodyDto>, String> {
         validate_block_range(start_height, end_height)?;
         let timeout = self.stream_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_compact_outputs_by_func(self.timed_request(
-                    lightwallet_proto::FuncBlockRange {
-                        start_height,
-                        end_height,
-                        func_code,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetCompactOutputsByFunc RPC", status)
-                        .await);
-                }
-            };
-            let mut out = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(body)) => out.push(CompactOutputBodyDto {
-                        height: body.height,
-                        hash: body.hash,
-                        prev_hash: body.prev_hash,
-                        coin: body.coin,
-                        encrypted_note: body.encrypted_note,
-                        omr_clue: body.omr_clue,
-                        omr_metadata_enc: body.omr_metadata_enc,
-                        tx_hash: body.tx_hash,
-                        func_code: body.func_code,
-                    }),
-                    Ok(None) => break,
+        self.retry_unavailable("GetCompactOutputsByFunc", || async {
+            async_compat::Compat::new(async {
+                let channel = self
+                    .connect_channel()
+                    .await
+                    .map_err(|message| RpcAttemptErr {
+                        message,
+                        retryable: false,
+                    })?;
+                let mut client = lwd_client(channel);
+                let mut stream = match client
+                    .get_compact_outputs_by_func(self.timed_request(
+                        lightwallet_proto::FuncBlockRange {
+                            start_height,
+                            end_height,
+                            func_code,
+                        },
+                        timeout,
+                    ))
+                    .await
+                {
+                    Ok(resp) => resp.into_inner(),
                     Err(status) => {
                         return Err(self
-                            .handle_rpc_status("GetCompactOutputsByFunc stream", status)
+                            .handle_rpc_attempt_status("GetCompactOutputsByFunc RPC", status)
                             .await);
                     }
+                };
+                let mut out = Vec::new();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(body)) => out.push(CompactOutputBodyDto {
+                            height: body.height,
+                            hash: body.hash,
+                            prev_hash: body.prev_hash,
+                            coin: body.coin,
+                            encrypted_note: body.encrypted_note,
+                            omr_clue: body.omr_clue,
+                            omr_metadata_enc: body.omr_metadata_enc,
+                            tx_hash: body.tx_hash,
+                            func_code: body.func_code,
+                        }),
+                        Ok(None) => break,
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetCompactOutputsByFunc stream", status)
+                                .await);
+                        }
+                    }
                 }
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         })
         .await
     }
@@ -1473,46 +1726,55 @@ impl LightwalletClient {
     ) -> Result<Vec<crate::dao_compact::CompactDaoCall>, String> {
         validate_block_range(start_height, end_height)?;
         let timeout = self.stream_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_compact_dao_calls(self.timed_request(
-                    lightwallet_proto::BlockRange {
-                        start_height,
-                        end_height,
-                        omit_omr_clues: false,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetCompactDaoCalls RPC", status)
-                        .await);
-                }
-            };
-            let mut out = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(call)) => out.push(crate::dao_compact::CompactDaoCall {
-                        height: call.height,
-                        tx_hash: call.tx_hash,
-                        kind: call.kind,
-                        bulla: call.bulla,
-                        payload: call.payload,
-                    }),
-                    Ok(None) => break,
+        self.retry_unavailable("GetCompactDaoCalls", || async {
+            async_compat::Compat::new(async {
+                let channel = self
+                    .connect_channel()
+                    .await
+                    .map_err(|message| RpcAttemptErr {
+                        message,
+                        retryable: false,
+                    })?;
+                let mut client = lwd_client(channel);
+                let mut stream = match client
+                    .get_compact_dao_calls(self.timed_request(
+                        lightwallet_proto::BlockRange {
+                            start_height,
+                            end_height,
+                            omit_omr_clues: false,
+                        },
+                        timeout,
+                    ))
+                    .await
+                {
+                    Ok(resp) => resp.into_inner(),
                     Err(status) => {
                         return Err(self
-                            .handle_rpc_status("GetCompactDaoCalls stream", status)
+                            .handle_rpc_attempt_status("GetCompactDaoCalls RPC", status)
                             .await);
                     }
+                };
+                let mut out = Vec::new();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(call)) => out.push(crate::dao_compact::CompactDaoCall {
+                            height: call.height,
+                            tx_hash: call.tx_hash,
+                            kind: call.kind,
+                            bulla: call.bulla,
+                            payload: call.payload,
+                        }),
+                        Ok(None) => break,
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status("GetCompactDaoCalls stream", status)
+                                .await);
+                        }
+                    }
                 }
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         })
         .await
     }
@@ -1750,7 +2012,6 @@ impl LightwalletClient {
         limb_index: u32,
     ) -> Result<Vec<Vec<u8>>, String> {
         const MAX_TRIES: u32 = 3;
-        let mut delay_ms = 200u64;
         let mut last_err = None;
         for attempt in 0..MAX_TRIES {
             let result = self
@@ -1767,13 +2028,14 @@ impl LightwalletClient {
                     return Ok(payloads);
                 }
                 Err(e) if attempt + 1 < MAX_TRIES => {
+                    let delay = Self::unavailable_retry_delay(200, attempt);
                     tracing::warn!(
                         target: "lightwallet-client",
-                        "FetchPirBatch failed (try {}/{MAX_TRIES}); backing off {delay_ms}ms",
-                        attempt + 1
+                        "FetchPirBatch failed (try {}/{MAX_TRIES}); backing off {:?}",
+                        attempt + 1,
+                        delay
                     );
-                    smol::Timer::after(std::time::Duration::from_millis(delay_ms)).await;
-                    delay_ms = delay_ms.saturating_mul(2);
+                    smol::Timer::after(delay).await;
                     last_err = Some(e);
                 }
                 Err(e) => {
@@ -1835,54 +2097,72 @@ impl LightwalletClient {
         limb_count: u32,
     ) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
         let timeout = self.stream_rpc_timeout().max(Duration::from_secs(120));
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .fetch_pir_batch_stream(self.timed_request(
-                    lightwallet_proto::BatchPirRequest {
-                        query_ciphertexts,
-                        start_height,
-                        end_height,
-                        limb_index,
-                        limb_count,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    if status.code() == tonic::Code::Unimplemented {
-                        return Err("FetchPirBatchStream UNIMPLEMENTED".to_string());
-                    }
-                    return Err(self
-                        .handle_rpc_status("FetchPirBatchStream RPC", status)
-                        .await);
-                }
-            };
-            let max_chunks = usize::max(1, limb_count as usize);
-            let mut out = Vec::with_capacity(max_chunks);
-            loop {
-                match stream.message().await {
-                    Ok(Some(chunk)) => {
-                        if out.len() >= max_chunks {
-                            return Err(format!(
-                                "FetchPirBatchStream exceeded requested {max_chunks} limb chunk(s)"
-                            ));
+        self.retry_unavailable("FetchPirBatchStream", || {
+            let queries = query_ciphertexts.clone();
+            async move {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
+                    let mut client = lwd_client(channel);
+                    let mut stream = match client
+                        .fetch_pir_batch_stream(self.timed_request(
+                            lightwallet_proto::BatchPirRequest {
+                                query_ciphertexts: queries,
+                                start_height,
+                                end_height,
+                                limb_index,
+                                limb_count,
+                            },
+                            timeout,
+                        ))
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(status) => {
+                            if status.code() == tonic::Code::Unimplemented {
+                                return Err(RpcAttemptErr {
+                                    message: "FetchPirBatchStream UNIMPLEMENTED".to_string(),
+                                    retryable: false,
+                                });
+                            }
+                            return Err(self
+                                .handle_rpc_attempt_status("FetchPirBatchStream RPC", status)
+                                .await);
                         }
-                        out.push((chunk.limb_index, chunk.payload_ciphertexts));
+                    };
+                    let max_chunks = usize::max(1, limb_count as usize);
+                    let mut out = Vec::with_capacity(max_chunks);
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(chunk)) => {
+                                if out.len() >= max_chunks {
+                                    return Err(RpcAttemptErr {
+                                        message: format!(
+                                            "FetchPirBatchStream exceeded requested {max_chunks} limb chunk(s)"
+                                        ),
+                                        retryable: false,
+                                    });
+                                }
+                                out.push((chunk.limb_index, chunk.payload_ciphertexts));
+                            }
+                            Ok(None) => break,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("FetchPirBatchStream stream", status)
+                                    .await);
+                            }
+                        }
                     }
-                    Ok(None) => break,
-                    Err(status) => {
-                        return Err(self
-                            .handle_rpc_status("FetchPirBatchStream stream", status)
-                            .await);
-                    }
-                }
+                    self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
+                    Ok(out)
+                })
+                .await
             }
-            self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-            Ok(out)
         })
         .await
     }
@@ -1946,49 +2226,64 @@ impl LightwalletClient {
         preferred_height: u32,
     ) -> Result<CheckpointSnapshotDto, String> {
         let start = Instant::now();
-        let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            let mut stream = match client
-                .get_checkpoint_snapshot(self.timed_request(
-                    lightwallet_proto::CheckpointRequest { preferred_height },
-                    self.request_timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status(
-                            &format!("GetCheckpointSnapshot({preferred_height}) RPC"),
-                            status,
-                        )
-                        .await);
-                }
-            };
-            let mut chunks = Vec::new();
-            loop {
-                match stream.message().await {
-                    Ok(Some(chunk)) => chunks.push(CheckpointSnapshotDto {
-                        height: chunk.height,
-                        block_hash: chunk.block_hash,
-                        state_root: chunk.state_root,
-                        tree_data: chunk.tree_data,
-                        nullifier_index: chunk.nullifier_index,
-                        scan_cursor: chunk.scan_cursor,
-                        snapshot_hash: chunk.snapshot_hash,
-                    }),
-                    Ok(None) => break,
-                    Err(status) => {
-                        return Err(self
-                            .handle_rpc_status("Snapshot stream error", status)
-                            .await);
+        let result = self
+            .retry_unavailable("GetCheckpointSnapshot", || async {
+                async_compat::Compat::new(async {
+                    let channel =
+                        self.connect_channel()
+                            .await
+                            .map_err(|message| RpcAttemptErr {
+                                message,
+                                retryable: false,
+                            })?;
+                    let mut client = lwd_client(channel);
+                    let mut stream = match client
+                        .get_checkpoint_snapshot(self.timed_request(
+                            lightwallet_proto::CheckpointRequest { preferred_height },
+                            self.request_timeout,
+                        ))
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(status) => {
+                            return Err(self
+                                .handle_rpc_attempt_status(
+                                    &format!("GetCheckpointSnapshot({preferred_height}) RPC"),
+                                    status,
+                                )
+                                .await);
+                        }
+                    };
+                    let mut chunks = Vec::new();
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(chunk)) => chunks.push(CheckpointSnapshotDto {
+                                height: chunk.height,
+                                block_hash: chunk.block_hash,
+                                state_root: chunk.state_root,
+                                tree_data: chunk.tree_data,
+                                nullifier_index: chunk.nullifier_index,
+                                scan_cursor: chunk.scan_cursor,
+                                snapshot_hash: chunk.snapshot_hash,
+                            }),
+                            Ok(None) => break,
+                            Err(status) => {
+                                return Err(self
+                                    .handle_rpc_attempt_status("Snapshot stream error", status)
+                                    .await);
+                            }
+                        }
                     }
-                }
-            }
-            crate::checkpoint::assemble_checkpoint_chunks(chunks)
-        })
-        .await;
+                    crate::checkpoint::assemble_checkpoint_chunks(chunks).map_err(|message| {
+                        RpcAttemptErr {
+                            message,
+                            retryable: false,
+                        }
+                    })
+                })
+                .await
+            })
+            .await;
         tracing::debug!(
             target: "lightwallet-client",
             "gRPC GetCheckpointSnapshot({preferred_height}): ok={}, elapsed={:?}",

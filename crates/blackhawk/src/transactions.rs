@@ -482,6 +482,11 @@ impl PendingBroadcast {
 /// Timeouts and transport drops can happen after lightwalletd accepted the tx.
 pub(crate) fn send_may_have_landed(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
+    // Explicit server pre-broadcast rejection (for example aggregate in-flight
+    // SendTransaction byte budget full) occurs before broadcast_tx runs.
+    if e.contains("pre-broadcast") {
+        return false;
+    }
     e.contains("timeout")
         || e.contains("timed out")
         || e.contains("deadline")
@@ -1229,5 +1234,16 @@ mod tests {
             .read()
             .map(|m| !m.contains_key(txid))
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn send_may_have_landed_excludes_pre_broadcast_overload() {
+        assert!(!send_may_have_landed(
+            "SendTransaction pre-broadcast server busy: too many transactions being sent at once"
+        ));
+        assert!(send_may_have_landed(
+            "SendTransaction RPC: status: Unavailable"
+        ));
+        assert!(send_may_have_landed("request timed out"));
     }
 }

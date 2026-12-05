@@ -758,3 +758,71 @@ async fn handle_rpc_status_evicts_cached_channel_on_transport_error() {
         .await;
     assert!(client.channel.lock().await.is_none());
 }
+
+#[tokio::test]
+async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channel() {
+    use super::rpc::RpcAttemptErr;
+    let endpoint =
+        tonic::transport::Endpoint::from_shared("http://127.0.0.1:1".to_string()).unwrap();
+    let ch = endpoint.connect_lazy();
+    let client = LightwalletClient::new("http://127.0.0.1:9067");
+    *client.channel.lock().await = Some(ch);
+
+    let cap = client
+        .handle_rpc_attempt_status(
+            "GetBlockRange RPC",
+            tonic::Status::unavailable("too many active streaming requests; retry shortly"),
+        )
+        .await;
+    assert!(cap.retryable);
+    assert!(client.channel.lock().await.is_some());
+
+    let non_retryable = client
+        .handle_rpc_attempt_status("GetBlockRange RPC", tonic::Status::invalid_argument("bad"))
+        .await;
+    assert!(!non_retryable.retryable);
+    assert!(client.channel.lock().await.is_some());
+
+    let net_drop = client
+        .handle_rpc_attempt_status("GetBlockRange RPC", tonic::Status::unavailable("broken"))
+        .await;
+    assert!(net_drop.retryable);
+    assert!(client.channel.lock().await.is_none());
+
+    let mut calls = 0u32;
+    let recovered = client
+        .retry_unavailable("TestStream", || {
+            calls += 1;
+            let cur = calls;
+            async move {
+                if cur < 3 {
+                    Err(RpcAttemptErr {
+                        message: "busy".into(),
+                        retryable: true,
+                    })
+                } else {
+                    Ok(99u32)
+                }
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered, 99);
+    assert_eq!(calls, 3);
+
+    let mut fatal_calls = 0u32;
+    let err = client
+        .retry_unavailable::<u32, _, _>("TestStream", || {
+            fatal_calls += 1;
+            async move {
+                Err(RpcAttemptErr {
+                    message: "invalid".into(),
+                    retryable: false,
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, "invalid");
+    assert_eq!(fatal_calls, 1);
+}

@@ -1,0 +1,49 @@
+# cargo-deny configuration for blackhawk
+# Run locally with:
+#   cargo deny check advisories sources
+#   cargo deny --all-features check advisories sources
+
+[graph]
+all-features = false
+
+[advisories]
+# Accepted unmaintained / transitive advisories tracked for future upstream
+# migrations. New advisories fail the check until triaged.
+ignore = [
+    # Curve25519-dalek 5.0.0 -> 5.1.0 upgraded; 4.1.3 is pinned via
+    # monero v0.21.0 -> third_party/darkfi. Per RUSTSEC-2026-0620, 4.0.0-4.1.3
+    # only activates the buggy AVX-512 backend when compiled on nightly rustc
+    # (blackhawk releases build on stable rustc / NDK / Xcode toolchains).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.x upgraded to 5.1.0; 4.1.3 via pinned monero 0.21.0 -> darkfi 0.5.0 only hits AVX-512 bug on nightly builds" },
+
+    # Transitive via uniffi 0.32.2 -> askama 0.16.1 (code generation only, not shipped in mobile artifacts).
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml 0.1.10 pulled via askama_derive -> uniffi_bindgen 0.32.2 (build/CLI only)" },
+
+    # Transitive via drk -> turso 0.7.2 (CLI / storage crate via third_party/darkfi).
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 pulled transitively by turso 0.7.2 -> drk in third_party/darkfi" },
+
+    # Transitive via pinned third_party/darkfi (0.5.0) and its arti-client 0.48.0 tree.
+    { id = "RUSTSEC-2021-0139", reason = "ansi_term 0.12.1 via structopt in pinned third_party/darkfi" },
+    { id = "RUSTSEC-2022-0104", reason = "structopt 0.3.26 in pinned third_party/darkfi" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via ssh-key-fork-arti -> arti-client 0.48.0; RSA is not used by blackhawk" },
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 via pinned third_party/darkfi" },
+    { id = "RUSTSEC-2024-0375", reason = "atty 0.2.14 via clap 2 / structopt in pinned third_party/darkfi" },
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 via pinned third_party/darkfi / halo2" },
+    { id = "RUSTSEC-2025-0052", reason = "async-std 1.13.2 via tor-rtcompat -> arti-client 0.48.0" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 via arti-client 0.48.0" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via rusqlite -> tor-dirmgr -> arti-client 0.48.0; blackhawk builds rusqlite directly for wallet DB without C SQLite from artid" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via arti-client 0.48.0" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/parazyd/halo2",
+    "https://github.com/parazyd/quinn",
+    "https://github.com/darkrenaissance/rust-url",
+    "https://gitlab.com/nighthawk24/kvdb-overlay",
+    "https://github.com/nymtech/nym.git",
+    "https://github.com/RustAudio/rodio",
+]

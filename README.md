@@ -2,7 +2,7 @@
 
 **Nighthawk's FFI and cryptography core for DarkFi** — standalone Rust workspace providing UniFFI bindings (Kotlin / Swift), C ABI, and pure-Rust UnifOMR v2 shared across Nighthawk Android, iOS, Desktop, Moonshine, and `darkfi-lightwalletd`.
 
-**v0.4.2** · Light-wallet proto `2.2.0` · DarkFi pin `b87318e80` · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
+**v0.4.3** · Light-wallet proto `2.2.0` · DarkFi pin `b87318e80` · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
 
 ## Crates
 
@@ -33,6 +33,7 @@ cargo test -p blackhawk --lib --features darkirc,nym
 
 - [Extended README](docs/readme-extended.md) — workspace layout, publishing/consuming details, UnifOMR v2 policy, and security highlights
 - [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
 - [UnifOMR v2 wire format](crates/blackhawk-unifomr/WIRE.md)
 
 ## License

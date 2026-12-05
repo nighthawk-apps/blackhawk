@@ -78,18 +78,21 @@ fn cloudflare_grpc_content_type(
     Ok(request)
 }
 
-pub(super) fn lwd_client(
-    channel: tonic::transport::Channel,
-) -> lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient<
-    tonic::service::interceptor::InterceptedService<
-        tonic::transport::Channel,
-        fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-    >,
-> {
+pub(super) type LwdInterceptorFn =
+    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
+
+pub(super) type LwdGrpcClient =
+    lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient<
+        tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            LwdInterceptorFn,
+        >,
+    >;
+
+pub(super) fn lwd_client(channel: tonic::transport::Channel) -> LwdGrpcClient {
     lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::with_interceptor(
         channel,
-        cloudflare_grpc_content_type
-            as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
+        cloudflare_grpc_content_type as LwdInterceptorFn,
     )
     .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
     .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)

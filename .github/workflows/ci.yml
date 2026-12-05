@@ -23,3 +23,20 @@ jobs:
         run: cargo test -p blackhawk-unifomr
       - name: Package blackhawk-unifomr
         run: cargo package -p blackhawk-unifomr --allow-dirty
+
+      - name: Validate changelog fragments
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            if echo "$LABELS_JSON" | grep -qE '"(skip-changelog|release)"'; then
+              SKIP_CHANGELOG_CHECK=1 python3 scripts/check-changelog.py
+            else
+              git fetch origin "$BASE_REF" --depth=1
+              python3 scripts/check-changelog.py --pr-base "origin/$BASE_REF"
+            fi
+          else
+            python3 scripts/check-changelog.py
+          fi

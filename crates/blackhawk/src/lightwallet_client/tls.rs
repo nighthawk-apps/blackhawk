@@ -1,6 +1,16 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Return the `*ring*`-backed rustls [`CryptoProvider`].
+///
+/// `rustls` 0.23.48 deprecated `ring::default_provider` because `*ring*` does not
+/// implement post-quantum ML-KEM; `blackhawk` deliberately pins `*ring*` for
+/// mobile / F-Droid reproducible builds where CMake-based `aws-lc-rs` is avoided.
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[derive(Debug)]
 pub(super) struct PinnedVerifier {
     /// Current pin first, then previous pins accepted during cert rotation.
@@ -113,7 +123,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -127,12 +137,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

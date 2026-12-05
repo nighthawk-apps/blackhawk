@@ -16,10 +16,10 @@ Do this cleanup in the same client update that picks up DarkFi `master` after `b
 ## Remove or rename when the DarkFi tree is replaced
 
 - [x] Rename lightwalletd’s `fhe-omr` feature to `unifomr`. Default `cargo test --lib` is 118 passed. `cargo test --lib --features unifomr` is 136 passed, 1 ignored.
-- [ ] Point Moonshine and lightwalletd at a crates.io `blackhawk-unifomr`. They still path-depend on `../blackhawk/crates/blackhawk-unifomr` at `0.4.2`. Publish is blocked on a crates.io token, and `Package.swift` still has no XCFramework.
+- [ ] Point Moonshine and lightwalletd at a crates.io `blackhawk-unifomr`. They still path-depend on `../blackhawk/crates/blackhawk-unifomr` at `0.4.3`. Publish is blocked on a crates.io token, and `Package.swift` still has no XCFramework.
 - [x] Moonshine no longer says “No PerfOMR fallback.” Historical audit notes still mention PerfOMR and degree 2048 as past findings.
 - [x] Proto comments in blackhawk, lightwalletd, and Moonshine say `unifomr-v2`. `proto_gen` in blackhawk matches.
-- [ ] Android `third_party/blackhawk` stays a submodule so F-Droid can clone it. Local builds prefer the sibling `../blackhawk`. Pin that submodule to tag `v0.4.2`.
+- [ ] Android `third_party/blackhawk` stays a submodule so F-Droid can clone it. Local builds prefer the sibling `../blackhawk`. Pin that submodule to tag `v0.4.3`.
 - [x] `scripts/build-android.sh` and `scripts/build-ios.sh` live in this repo. The wallet scripts exec them and pass `darkirc` plus `nym` or `nym-android`.
 - [x] `wallet` is the only default feature. Desktop Cargo.toml and the build scripts opt into `darkirc` and `nym`. `cargo check -p blackhawk --no-default-features --tests` passes. `cargo test -p blackhawk --lib --features darkirc,nym` passes the scheme-name test.
 - [x] Throwing DarkIRC and Nym entry points return `FeatureDisabled` when that feature is off. Kotlin and Swift stay on the previous generated bindings until the native library is rebuilt, because a new binding checksum would not match the shipped `.so` and XCFramework.

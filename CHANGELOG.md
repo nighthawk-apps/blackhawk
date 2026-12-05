@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.3 (2026-12-05)
+
+### Added
+
+- Adopt `changelog.d/` fragment workflow with `scripts/check-changelog.py`, `scripts/combine-changelog.py`, `CONTRIBUTING.md`, and CI validation.
+
+### Changed
+
+- Retry read-only lightwalletd streaming and UnifOMR RPCs (`GetBlockRange`, `GetBlock`, `GetCompactBlocksAtHeights`, `GetNoteCommitments`, `GetNullifiers`, `GetCompactOutputBodies`, `GetCompactOutputsByFunc`, `GetCompactDaoCalls`, `FetchPirBatchStream`, `FetchPirBatch`, `GetCheckpointSnapshot`, `GetUnifOmrDigest`, `RegisterDetectionKey`, `GetUnifOmrDigestFromPool`) on `UNAVAILABLE` with jittered backoff while preserving healthy HTTP/2 channels on server-capacity rejections.
+- Retry `SendTransaction` when lightwalletd rejects pre-broadcast overload (`"too many transactions"`), and prevent exhausted pre-broadcast rejections from marking inputs `PendingBroadcast` across transfers and DAO transactions.
+
+### Fixed
+
+- Sample fresh uniform entropy on each attempt in `DarkfiMnemonic::make_seed` so a collision among the upper base-2048 words of an initial draw cannot fail all 50,000 iterations during 22-distinct-word wallet seed generation.
+- Serialize `nym::tests` touching the process-wide `DNS_CACHE` so parallel unit test execution does not evict or clear cached entries mid-assertion.
+
+### Dependencies
+
+- Upgrade `tonic` (`0.12` -> `0.14.9`), `tonic-prost` / `tonic-prost-build` (`0.14.9`), and `prost` (`0.13` -> `0.14.6`), unifying `prost` across the workspace, preserving `blake3` `1.8.3` compatibility with Nym, removing unused `fhe`/`fhe-traits`/`rand09`/`rustls-pki-types` dependencies, and routing `rustls` 0.23.48 `*ring*` provider setup through a shared helper.
+- Update lockfile crates including `curve25519-dalek` `5.1.0` (`RUSTSEC-2026-0620` 5.x fix), `rustls` `0.23.48`, `h2` `0.4.21`, and `pin-project-lite` `0.2.19`, and add workspace `deny.toml`.
+
 ## 0.4.2
 
 Crate version `0.4.2`. Git tag `v0.4.2`.

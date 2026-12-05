@@ -7,7 +7,7 @@ use std::{collections::HashMap, str::FromStr};
 use hmac::Hmac;
 use num_bigint::BigUint;
 use num_bigint::RandBigInt;
-use num_traits::identities::{One, Zero};
+use num_traits::identities::Zero;
 use pbkdf2::pbkdf2;
 use rand::rngs::OsRng;
 use sha2::Sha512;
@@ -242,22 +242,22 @@ impl DarkfiMnemonic {
         let words_pow = (adj_num_bits / (bpw.round() as u32)).saturating_sub(1);
         let threshold = BigUint::from(self.wordlist.len()).pow(words_pow);
         let max_entropy = BigUint::from(2u32).pow(adj_num_bits);
+        if max_entropy <= threshold {
+            return Err(MnemonicError::Other(
+                "mnemonic entropy range is empty".into(),
+            ));
+        }
+        let span = &max_entropy - &threshold;
 
         let mut rng_instance = OsRng;
-        let mut entropy = BigUint::one();
-        while entropy < threshold {
-            entropy = rng_instance.gen_biguint_below(&max_entropy);
-        }
-
-        let mut nonce = BigUint::zero();
-        let mut seed;
         // Version byte matches ~1/256 phrases; distinct words match ~9/10.
-        // Cap so a bad wordlist cannot spin forever inside wallet creation.
+        // Sample fresh entropy on each attempt (rather than incrementing a small
+        // nonce that freezes the upper ~20 words) so an initial duplicate word
+        // cannot trap all 50,000 attempts, while keeping the iteration cap.
         for _ in 0..50_000 {
-            nonce += 1u32;
-            let i = &entropy + &nonce;
+            let i = &threshold + rng_instance.gen_biguint_below(&span);
 
-            seed = self.mnemonic_encode(&i);
+            let seed = self.mnemonic_encode(&i);
             if i != self.mnemonic_decode(&seed)? {
                 return Err(MnemonicError::EntropyMismatch);
             }
@@ -395,6 +395,17 @@ mod hd_tests {
         assert_eq!(words.len(), 22);
         assert!(!has_duplicate_words(&phrase));
         assert!(is_valid_darkfi_seed(&phrase));
+    }
+
+    #[test]
+    fn generated_phrases_succeed_reliably_across_draws() {
+        let engine = DarkfiMnemonic::default();
+        for _ in 0..24 {
+            let phrase = engine.make_seed(None, None).expect("seed");
+            assert_eq!(phrase.split_whitespace().count(), 22);
+            assert!(!has_duplicate_words(&phrase));
+            assert!(is_valid_darkfi_seed(&phrase));
+        }
     }
 
     #[test]
