@@ -346,38 +346,38 @@ pub(super) fn start_darkirc_inner(
                             })
                         })
                         .1;
-
-                    match result {
-                        Ok(()) => publish_daemon_exit(generation, false),
-                        Err(e) => {
-                            tracing::error!("darkirc daemon failed: {e}");
-                            publish_daemon_exit(generation, true);
-                        }
-                    }
+                    result
                 }));
 
-                if outcome.is_err() {
-                    tracing::error!("darkirc daemon thread panicked — forcing status to FAILED");
-                    publish_daemon_exit(generation, true);
-                    smol::block_on(clear_session_if_owner(generation));
-                }
+                let failed = match outcome {
+                    Ok(Ok(())) => false,
+                    Ok(Err(e)) => {
+                        tracing::error!("darkirc daemon failed: {e}");
+                        true
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            "darkirc daemon thread panicked — forcing status to FAILED"
+                        );
+                        smol::block_on(clear_session_if_owner(generation));
+                        true
+                    }
+                };
 
-                if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
-                    return;
-                }
-                DAG_SYNCED.store(0, Ordering::Relaxed);
-                if DAEMON_STATUS.load(Ordering::Relaxed) != STATUS_FAILED {
-                    set_phase(PHASE_STOPPED);
-                }
-                smol::block_on(async {
-                    *CALLBACK.write().await = None;
-                    *STOP_CHANNEL.write().await = None;
-                });
+                // Clear this lifecycle's callback and stop channel *before*
+                // publishing the exit status. Publishing first let a new start
+                // win the CAS and install its own slots, which this thread then
+                // overwrote with `None`. Ownership is re-checked under the locks.
+                smol::block_on(clear_lifecycle_slots_if_owner(generation));
+                publish_daemon_exit(generation, failed);
             }
         })
         .map_err(|e| {
-            DAEMON_STATUS.store(STATUS_FAILED, Ordering::Relaxed);
-            set_phase(PHASE_FAILED);
+            crate::block_on(clear_lifecycle_slots_if_owner(generation));
+            if daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+                DAEMON_STATUS.store(STATUS_FAILED, Ordering::Relaxed);
+                set_phase(PHASE_FAILED);
+            }
             DarkfiWalletNativeError::NativeDrkUnavailable(format!(
                 "failed to spawn darkirc thread: {e}"
             ))
@@ -477,10 +477,20 @@ pub(super) fn send_chat_message_inner(
     }
 
     crate::block_on(async move {
-        let eg_lock = EVENT_GRAPH.read().await;
-        let p2p_lock = P2P.read().await;
+        // Clone the handles and drop the read guards at once. Holding them
+        // across DAG insert, broadcast and the UI callback deadlocked teardown
+        // (`release_shared_session` takes both write locks) and any callback
+        // that re-entered FFI behind a queued writer.
+        let handles = {
+            let eg_lock = EVENT_GRAPH.read().await;
+            let p2p_lock = P2P.read().await;
+            match (&*eg_lock, &*p2p_lock) {
+                (Some(eg), Some(p2p)) => Some((eg.clone(), p2p.clone())),
+                _ => None,
+            }
+        };
 
-        if let (Some(eg), Some(p2p)) = (&*eg_lock, &*p2p_lock) {
+        if let Some((eg, p2p)) = handles {
             if let Ok(mut slot) = LAST_SELF_NICK.lock() {
                 *slot = nick.clone();
             }
@@ -489,17 +499,17 @@ pub(super) fn send_chat_message_inner(
                 return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e));
             }
 
-            let event = match darkfi::event_graph::Event::new(serialize_async(&msg).await, eg).await
-            {
-                Ok(ev) => ev,
-                Err(e) => {
-                    tracing::error!("Failed building Event: {}", e);
-                    return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
-                        "Event::new failed: {}",
-                        e
-                    )));
-                }
-            };
+            let event =
+                match darkfi::event_graph::Event::new(serialize_async(&msg).await, &eg).await {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        tracing::error!("Failed building Event: {}", e);
+                        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                            "Event::new failed: {}",
+                            e
+                        )));
+                    }
+                };
             let event_id = event.id().to_hex().to_string();
             let event_ts = event.header.timestamp;
 
@@ -548,7 +558,11 @@ pub(super) fn send_chat_message_inner(
             // relay task, but that path can miss on mobile when notify races
             // across the send `block_on` executor and the daemon executor —
             // leaving Connected UI with no visible message. Dedup is by event id.
-            if let Some(cb) = CALLBACK.read().await.as_ref() {
+            // Clone the callback and release `CALLBACK` before crossing into
+            // Kotlin/Swift: a callback that calls `start_darkirc` takes the
+            // write lock and would deadlock on this thread.
+            let cb = CALLBACK.read().await.clone();
+            if let Some(cb) = cb {
                 dispatch_darkirc_message(
                     cb.as_ref(),
                     event_id.clone(),
@@ -896,7 +910,7 @@ pub(super) async fn run_darkirc_daemon(
                 "darkirc daemon replaying {} cached events before peer sync",
                 cached.len()
             );
-            replay_history(cached, &callback, &relayed_ids).await;
+            replay_history(cached, &callback, &relayed_ids, generation).await;
         }
         Err(e) => tracing::warn!("darkirc daemon cached history unavailable: {e}"),
     }
@@ -994,7 +1008,7 @@ pub(super) async fn run_darkirc_daemon(
             }
         };
         tracing::info!("darkirc daemon fetched {} historical events", history.len());
-        replay_history(history, &callback, &relayed_ids).await;
+        replay_history(history, &callback, &relayed_ids, generation).await;
         if this_daemon_should_exit(generation) {
             break;
         }

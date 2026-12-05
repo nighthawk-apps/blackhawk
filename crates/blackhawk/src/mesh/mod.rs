@@ -73,6 +73,12 @@ pub fn start_mesh() -> Result<(), String> {
         g.set_mesh_on(true);
         Ok(())
     });
+    // Keep the transport flag (read by the DarkIRC mesh task and
+    // `transport_snapshot_json`) in step with the engine, whichever entry
+    // point toggled it: `nh_mesh_start`, `nh_transport_set_mesh` or UniFFI.
+    if res.is_ok() {
+        crate::transport_manager::note_mesh_enabled(true);
+    }
     notify_mesh_wake();
     res
 }
@@ -83,8 +89,15 @@ pub fn stop_mesh() -> Result<(), String> {
         g.set_mesh_on(false);
         Ok(())
     });
+    // Fail safe: report mesh off even if the engine toggle panicked.
+    crate::transport_manager::note_mesh_enabled(false);
     notify_mesh_wake();
     res
+}
+
+/// True when the engine is on. Same value as `transport_manager::mesh_enabled`.
+pub fn mesh_is_on() -> bool {
+    lock_engine().is_on()
 }
 
 pub fn mesh_status() -> String {
@@ -144,7 +157,7 @@ pub fn mesh_set_require_pinned_control(required: bool) {
 }
 
 pub fn mesh_wipe() -> Result<(), String> {
-    crate::panic_fence::catch_string("mesh_wipe", || {
+    let res = crate::panic_fence::catch_string("mesh_wipe", || {
         if let Ok(mut h) = hold().lock() {
             h.clear();
         }
@@ -152,7 +165,11 @@ pub fn mesh_wipe() -> Result<(), String> {
         let mut g = lock_engine();
         g.wipe();
         Ok(())
-    })
+    });
+    // `MeshEngine::wipe` turns the engine off; the transport flag follows.
+    crate::transport_manager::note_mesh_enabled(false);
+    notify_mesh_wake();
+    res
 }
 
 fn bulk_tcp() -> &'static Mutex<Option<(String, u16)>> {

@@ -485,3 +485,24 @@ fn start_darkirc_refuses_direct_when_disabled() {
         Err(DarkfiWalletNativeError::ConnectionFailed(_))
     ));
 }
+
+#[test]
+fn stale_generation_cannot_clear_lifecycle_slots() {
+    let current = DAEMON_GENERATION.load(Ordering::SeqCst);
+    let stale = current.wrapping_sub(1);
+    let (tx, rx) = smol::channel::bounded(1);
+    smol::block_on(async {
+        *STOP_CHANNEL.write().await = Some((tx, rx));
+    });
+    // An exiting daemon that lost its generation must leave the slots alone.
+    smol::block_on(clear_lifecycle_slots_if_owner(stale));
+    assert!(smol::block_on(async {
+        STOP_CHANNEL.read().await.is_some()
+    }));
+    // The owning generation clears them.
+    smol::block_on(clear_lifecycle_slots_if_owner(current));
+    assert!(smol::block_on(async {
+        STOP_CHANNEL.read().await.is_none()
+    }));
+    assert!(smol::block_on(async { CALLBACK.read().await.is_none() }));
+}

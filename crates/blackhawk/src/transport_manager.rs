@@ -430,13 +430,20 @@ pub fn clear_session_override() {
     lock().session_direct = false;
 }
 
+/// Turn the mesh engine on or off. `start_mesh` / `stop_mesh` record the
+/// result in [`mesh_enabled`] so the flag cannot drift from the engine.
 pub fn set_mesh_enabled(on: bool) {
-    lock().mesh_enabled = on;
     if on {
         let _ = crate::mesh::start_mesh();
     } else {
         let _ = crate::mesh::stop_mesh();
     }
+}
+
+/// Record the engine's on/off state. Only `crate::mesh` calls this, after it
+/// has released the engine lock (no nested locking with `STATE`).
+pub(crate) fn note_mesh_enabled(on: bool) {
+    lock().mesh_enabled = on;
 }
 
 static SUSPENDED: AtomicBool = AtomicBool::new(false);

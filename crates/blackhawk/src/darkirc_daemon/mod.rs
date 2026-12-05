@@ -75,16 +75,23 @@ pub(super) fn dispatch_darkirc_message(
 
 /// Deliver DAG history to the UI, skipping ids already sent by the live relay or
 /// an earlier replay. Undecryptable foreign DMs are dropped cleanly.
+///
+/// `seen` is locked only for the O(1) dedup insert. Holding it across
+/// decryption (disk I/O) and the UI callback stalled the live relay task for
+/// the whole replay, and a callback that re-entered FFI could wait on it.
 pub(super) async fn replay_history(
     history: Vec<darkfi::event_graph::Event>,
     callback: &Option<Arc<dyn DarkircEventCallback>>,
     seen: &smol::lock::Mutex<BoundedIdSet>,
+    generation: u64,
 ) {
     let Some(cb) = callback else { return };
-    let mut seen = seen.lock().await;
     for ev in history {
+        if this_daemon_should_exit(generation) {
+            break;
+        }
         let eid = ev.id().to_hex().to_string();
-        if !seen.insert(eid.clone()) {
+        if !seen.lock().await.insert(eid.clone()) {
             continue;
         }
         if let Ok((privmsg, _)) = deserialize_async_partial::<Privmsg>(ev.content()).await {
@@ -165,6 +172,21 @@ pub(super) fn stop_pending_ms() -> Option<u64> {
     } else {
         Some(monotonic_ms().saturating_sub(requested))
     }
+}
+
+/// Clear the lifecycle slots installed by `start_darkirc_inner` if generation
+/// `generation` still owns them. Ownership is re-checked while holding both
+/// write locks so an exiting daemon cannot wipe the callback or stop channel
+/// of a daemon that replaced it between the check and the write.
+pub(super) async fn clear_lifecycle_slots_if_owner(generation: u64) {
+    let mut cb_slot = CALLBACK.write().await;
+    let mut stop_slot = STOP_CHANNEL.write().await;
+    if !daemon_generation_owns(generation, DAEMON_GENERATION.load(Ordering::SeqCst)) {
+        return;
+    }
+    *cb_slot = None;
+    *stop_slot = None;
+    DAG_SYNCED.store(0, Ordering::Relaxed);
 }
 
 pub(super) fn publish_daemon_exit(generation: u64, failed: bool) {

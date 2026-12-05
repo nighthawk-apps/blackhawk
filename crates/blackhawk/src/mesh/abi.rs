@@ -430,6 +430,7 @@ mod tests {
 
     #[test]
     fn negative_cap_rejects_without_popping_frames() {
+        let _g = crate::mesh::tests::global_mesh_guard();
         let _ = start_mesh();
         let mut buf = [0u8; 64];
         let mut id_out = [0u8; 16];

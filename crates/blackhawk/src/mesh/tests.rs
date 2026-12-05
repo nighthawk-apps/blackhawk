@@ -1,6 +1,12 @@
 use super::*;
 use crate::mesh::types::{unix_ms, NH_ANNOUNCE};
 
+/// Serializes tests that toggle the process-wide mesh engine.
+pub(crate) fn global_mesh_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GLOBAL_MESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GLOBAL_MESH.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[test]
 fn encode_decode_roundtrip() {
     let pkt = MeshPacket::new(PacketType::Ping, [1u8; 8], b"hi".to_vec());
@@ -284,6 +290,7 @@ fn golden_announce_frame() {
 
 #[test]
 fn ffi_start_stop_status() {
+    let _g = global_mesh_guard();
     start_mesh().unwrap();
     let s = mesh_status();
     assert!(s.contains("\"mesh_on\":true"));
@@ -398,6 +405,7 @@ fn identity_rotate_changes_peer_id() {
 
 #[test]
 fn wipe_clears_mesh_and_bulk_override() {
+    let _g = global_mesh_guard();
     start_mesh().unwrap();
     crate::mesh::set_bulk_tcp_override(Some("127.0.0.1".into()), 9).unwrap();
     assert!(crate::mesh::bulk_tcp_override().is_some());
@@ -635,6 +643,7 @@ fn three_device_relay_reset() {
 
 #[test]
 fn offline_ctrl_disabled() {
+    let _g = global_mesh_guard();
     crate::mesh::mesh_wipe().unwrap();
     assert!(crate::mesh::mesh_try_offline_ctrl("GetLightInfo", &[]).is_err());
     start_mesh().unwrap();
@@ -892,4 +901,26 @@ fn pinned_peer_control_rejects_unpinned_and_accepts_pinned() {
     // Unpinning revokes trust immediately.
     assert!(gw.unpin_peer_key(client_static));
     assert!(!gw.is_peer_authenticated(&client_id));
+}
+
+#[test]
+fn transport_flag_follows_every_mesh_toggle() {
+    let _g = global_mesh_guard();
+    // C ABI / direct engine entry points must update the transport flag the
+    // DarkIRC mesh task reads, not only `transport_set_mesh_enabled`.
+    start_mesh().unwrap();
+    assert!(crate::mesh::mesh_is_on());
+    assert!(crate::transport_manager::mesh_enabled());
+    stop_mesh().unwrap();
+    assert!(!crate::mesh::mesh_is_on());
+    assert!(!crate::transport_manager::mesh_enabled());
+
+    crate::transport_manager::set_mesh_enabled(true);
+    assert!(crate::mesh::mesh_is_on());
+    assert!(crate::transport_manager::mesh_enabled());
+    // Wipe turns the engine off; the transport flag must follow.
+    crate::mesh::mesh_wipe().unwrap();
+    assert!(!crate::mesh::mesh_is_on());
+    assert!(!crate::transport_manager::mesh_enabled());
+    assert!(crate::transport_manager::snapshot_json().contains("\"mesh\":false"));
 }
