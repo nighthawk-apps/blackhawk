@@ -10,6 +10,7 @@ homepage = "https://nighthawkapps.com"
 publish = false
 
 [dependencies]
+sha2 = "0.10.9"
 thiserror = "2"
 
 [lints.rust]
