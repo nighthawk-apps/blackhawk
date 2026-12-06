@@ -831,51 +831,247 @@ async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channe
 fn detection_key_pool_keys_by_endpoint_network_and_rejects_zero_expiry() {
     let ep_a = "https://pool-test-a.example:9067";
     let ep_b = "https://pool-test-b.example:9067";
+    let tag_1 = omr_secret_pool_tag(&[0x11; 32], 0x01);
+    let tag_2 = omr_secret_pool_tag(&[0x22; 32], 0x01);
+    assert_ne!(tag_1, tag_2);
     clear_detection_key_pool();
 
     // expires_unix == 0 must be rejected as expired (not stored, and rejected on read).
-    store_detection_handle(ep_a, 0x01, vec![1, 2, 3], 0);
-    assert!(fresh_detection_handle(ep_a, 0x01, 0).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x01, 100).is_none());
+    store_detection_handle(ep_a, 0x01, tag_1, vec![1, 2, 3], 0);
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 0).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 100).is_none());
 
-    // Valid future expiry is isolated by (endpoint, network).
-    store_detection_handle(ep_a, 0x01, vec![0xAA; 16], 1_000);
-    store_detection_handle(ep_a, 0x02, vec![0xBB; 16], 1_000);
-    store_detection_handle(ep_b, 0x01, vec![0xCC; 16], 1_000);
+    // Valid future expiry is isolated by (endpoint, network, secret_tag).
+    store_detection_handle(ep_a, 0x01, tag_1, vec![0xAA; 16], 1_000);
+    store_detection_handle(ep_a, 0x01, tag_2, vec![0xAB; 16], 1_000);
+    store_detection_handle(ep_a, 0x02, tag_1, vec![0xBB; 16], 1_000);
+    store_detection_handle(ep_b, 0x01, tag_1, vec![0xCC; 16], 1_000);
 
     assert_eq!(
-        fresh_detection_handle(ep_a, 0x01, 500),
+        fresh_detection_handle(ep_a, 0x01, tag_1, 500),
         Some(vec![0xAA; 16])
     );
     assert_eq!(
-        fresh_detection_handle(ep_a, 0x02, 500),
+        fresh_detection_handle(ep_a, 0x01, tag_2, 500),
+        Some(vec![0xAB; 16])
+    );
+    assert_eq!(
+        fresh_detection_handle(ep_a, 0x02, tag_1, 500),
         Some(vec![0xBB; 16])
     );
     assert_eq!(
-        fresh_detection_handle(ep_b, 0x01, 500),
+        fresh_detection_handle(ep_b, 0x01, tag_1, 500),
         Some(vec![0xCC; 16])
     );
     // At or past expiry returns None.
-    assert!(fresh_detection_handle(ep_a, 0x01, 1_000).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x01, 1_001).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 1_000).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 1_001).is_none());
 
     // Overwriting with expires_unix == 0 clears that entry without touching others.
-    store_detection_handle(ep_a, 0x01, vec![0xDD; 16], 0);
-    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_none());
+    store_detection_handle(ep_a, 0x01, tag_1, vec![0xDD; 16], 0);
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_none());
     assert_eq!(
-        fresh_detection_handle(ep_a, 0x02, 500),
+        fresh_detection_handle(ep_a, 0x01, tag_2, 500),
+        Some(vec![0xAB; 16])
+    );
+    assert_eq!(
+        fresh_detection_handle(ep_a, 0x02, tag_1, 500),
         Some(vec![0xBB; 16])
     );
 
     // invalidate_lightwallet_client_pool clears the detection key pool.
     invalidate_lightwallet_client_pool();
-    assert!(fresh_detection_handle(ep_a, 0x02, 500).is_none());
-    assert!(fresh_detection_handle(ep_b, 0x01, 500).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x02, tag_1, 500).is_none());
+    assert!(fresh_detection_handle(ep_b, 0x01, tag_1, 500).is_none());
 
     // set_strict_omr_only(false) clears the detection key pool.
     let engine = crate::lightwallet_sync::SyncEngine::new_strict(ep_a.to_string());
-    store_detection_handle(ep_a, 0x01, vec![0xEE; 16], 2_000);
-    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_some());
+    store_detection_handle(ep_a, 0x01, tag_1, vec![0xEE; 16], 2_000);
+    store_detection_handle(ep_a, 0x01, tag_2, vec![0xEF; 16], 2_000);
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_some());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_some());
     engine.set_strict_omr_only(false);
-    assert!(fresh_detection_handle(ep_a, 0x01, 500).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_none());
+    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_none());
+}
+
+#[test]
+fn directory_attest_pin_store_tofu_persists_and_fails_closed() {
+    use darkfi_sdk::crypto::Keypair;
+    use rand::rngs::OsRng;
+
+    let dir = std::env::temp_dir().join(format!(
+        "blackhawk-dir-attest-pin-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pk_a = Keypair::random(&mut OsRng).public.to_bytes();
+    let pk_b = Keypair::random(&mut OsRng).public.to_bytes();
+    let ep_a = "https://lwd-a.example:9067";
+    let ep_b = "https://lwd-b.example:9067";
+
+    {
+        let mut store = DirectoryAttestPinStore::new(Some(dir.clone()));
+
+        // Empty key allowed before pinning when not required (trial-decrypt / older LWD).
+        assert!(store.verify_or_pin(ep_a, &[], false).is_ok());
+        // Required mode rejects empty key without pinning.
+        assert!(store.verify_or_pin(ep_a, &[], true).is_err());
+
+        // Reject all-zero and malformed keys without poisoning TOFU.
+        assert!(store.verify_or_pin(ep_a, &[0u8; 32], true).is_err());
+        assert!(store.verify_or_pin(ep_a, &[0xFFu8; 32], true).is_err());
+
+        // First valid key pins on first use.
+        assert!(store.verify_or_pin(ep_a, &pk_a, true).is_ok());
+        // Normalized trailing slash matches same pin.
+        assert!(store
+            .verify_or_pin("https://lwd-a.example:9067/", &pk_a, true)
+            .is_ok());
+        // Different valid key fails closed.
+        assert!(store.verify_or_pin(ep_a, &pk_b, true).is_err());
+        // Omitting key after pin fails closed even when require_present=false.
+        assert!(store.verify_or_pin(ep_a, &[], false).is_err());
+
+        // Independent endpoint pins independently.
+        assert!(store.verify_or_pin(ep_b, &pk_b, true).is_ok());
+    }
+
+    // Reload from disk in a fresh store and confirm pins persisted.
+    {
+        let mut reloaded = DirectoryAttestPinStore::new(Some(dir.clone()));
+        assert!(reloaded.verify_or_pin(ep_a, &pk_a, true).is_ok());
+        assert!(reloaded.verify_or_pin(ep_a, &pk_b, true).is_err());
+        assert!(reloaded.verify_or_pin(ep_b, &pk_b, true).is_ok());
+
+        // Reset clears pin for ep_a only, allowing rotation.
+        reloaded.reset(ep_a);
+        assert!(reloaded.verify_or_pin(ep_a, &pk_b, true).is_ok());
+        assert!(reloaded.verify_or_pin(ep_b, &pk_b, true).is_ok());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
+    use darkfi::tx::Transaction;
+    use darkfi::zk::halo2::Field;
+    use darkfi_money_contract::{
+        client::MoneyNote,
+        model::{
+            ClearInput, Coin, MoneyGenesisMintParamsV1, MoneyPoWRewardParamsV1, Output,
+            DARK_TOKEN_ID,
+        },
+        MoneyFunction,
+    };
+    use darkfi_sdk::{
+        crypto::{
+            contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, BaseBlind, FuncId, Keypair,
+            ScalarBlind,
+        },
+        dark_tree::DarkLeaf,
+        pasta::pallas,
+        ContractCall,
+    };
+    use darkfi_serial::serialize;
+    use rand::rngs::OsRng;
+
+    let kp = Keypair::random(&mut OsRng);
+    let note = MoneyNote {
+        value: 500,
+        token_id: *DARK_TOKEN_ID,
+        spend_hook: FuncId::none(),
+        user_data: pallas::Base::ZERO,
+        coin_blind: BaseBlind::random(&mut OsRng),
+        value_blind: ScalarBlind::random(&mut OsRng),
+        token_blind: BaseBlind::random(&mut OsRng),
+        memo: Vec::new(),
+    };
+    let enc_note = AeadEncryptedNote::encrypt(&note, &kp.public, &mut OsRng).unwrap();
+    let output_public = Output {
+        value_commit: pallas::Point::default(),
+        token_commit: pallas::Base::ZERO,
+        coin: Coin::from(pallas::Base::from(7u64)),
+        note: enc_note.clone(),
+        tx_local: false,
+    };
+    let output_local = Output {
+        coin: Coin::from(pallas::Base::from(8u64)),
+        tx_local: true,
+        ..output_public.clone()
+    };
+    let clear_input = ClearInput {
+        value: 500,
+        token_id: *DARK_TOKEN_ID,
+        value_blind: ScalarBlind::random(&mut OsRng),
+        token_blind: BaseBlind::random(&mut OsRng),
+        signature_public: kp.public,
+    };
+
+    let mut genesis_data = vec![MoneyFunction::GenesisMintV1 as u8];
+    genesis_data.extend_from_slice(&serialize(&MoneyGenesisMintParamsV1 {
+        input: clear_input.clone(),
+        outputs: vec![output_local, output_public.clone()],
+    }));
+
+    let mut pow_data = vec![MoneyFunction::PoWRewardV1 as u8];
+    pow_data.extend_from_slice(&serialize(&MoneyPoWRewardParamsV1 {
+        input: clear_input,
+        output: Output {
+            coin: Coin::from(pallas::Base::from(9u64)),
+            ..output_public
+        },
+    }));
+    pow_data.extend_from_slice(&[0xAA, 0xBB]); // trailing PoW metadata
+
+    let tx = Transaction {
+        calls: vec![
+            DarkLeaf {
+                data: ContractCall {
+                    contract_id: *MONEY_CONTRACT_ID,
+                    data: genesis_data,
+                },
+                parent_index: None,
+                children_indexes: Vec::new(),
+            },
+            DarkLeaf {
+                data: ContractCall {
+                    contract_id: *MONEY_CONTRACT_ID,
+                    data: pow_data,
+                },
+                parent_index: None,
+                children_indexes: Vec::new(),
+            },
+        ],
+        proofs: Vec::new(),
+        signatures: Vec::new(),
+    };
+
+    let visible = visible_money_outputs(&tx).await.unwrap();
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].index, 0);
+    assert_eq!(visible[0].func_code, MoneyFunction::GenesisMintV1 as u8);
+    assert_eq!(visible[0].coin, Coin::from(pallas::Base::from(7u64)));
+    assert_eq!(visible[1].index, 1);
+    assert_eq!(visible[1].func_code, MoneyFunction::PoWRewardV1 as u8);
+    assert_eq!(visible[1].coin, Coin::from(pallas::Base::from(9u64)));
+
+    let short_fee_tx = Transaction {
+        calls: vec![DarkLeaf {
+            data: ContractCall {
+                contract_id: *MONEY_CONTRACT_ID,
+                data: vec![MoneyFunction::FeeV1 as u8, 1, 2, 3],
+            },
+            parent_index: None,
+            children_indexes: Vec::new(),
+        }],
+        proofs: Vec::new(),
+        signatures: Vec::new(),
+    };
+    let err = visible_money_outputs(&short_fee_tx).await.unwrap_err();
+    assert!(err.contains("fee params too short"), "{err}");
 }

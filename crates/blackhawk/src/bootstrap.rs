@@ -391,6 +391,25 @@ async fn restore_hd_extra_keys(
     Ok(())
 }
 
+/// All HD sub-address secrets (`index >= 1`) derived from this wallet's stored seed.
+/// Returns empty when no HD seed or no extra HD addresses exist.
+pub(crate) async fn hd_derived_secrets(drk: &Drk) -> Vec<darkfi_sdk::crypto::SecretKey> {
+    let Ok(Some(seed)) = load_hd_seed(drk).await else {
+        return Vec::new();
+    };
+    let next = load_hd_next_index(drk).await.unwrap_or(1);
+    if next <= 1 {
+        return Vec::new();
+    }
+    let mut secrets = Vec::with_capacity((next - 1) as usize);
+    for index in 1..next {
+        if let Ok(sk) = secret_key_from_seed_index(&seed, index) {
+            secrets.push(sk);
+        }
+    }
+    secrets
+}
+
 /// Derive the next HD address (index >= 1). Never creates a random key.
 pub async fn generate_hd_address(drk: &Drk) -> Result<String, String> {
     use darkfi_sdk::crypto::keypair::{Address, StandardAddress};

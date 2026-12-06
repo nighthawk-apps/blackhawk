@@ -864,7 +864,7 @@ pub(super) fn is_not_retained_snapshot_err(err: &str) -> bool {
         || lower.contains("failedprecondition")
 }
 
-fn clear_spendable_merkle_flags(drk: &drk::Drk) {
+pub(crate) fn clear_spendable_merkle_flags(drk: &drk::Drk) {
     let _ = set_merkle_from_genesis(drk, false);
     let _ = clear_merkle_rebuild_height(drk);
 }

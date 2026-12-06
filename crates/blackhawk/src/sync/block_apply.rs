@@ -265,6 +265,7 @@ pub(super) async fn process_compact_block(
     }
     if needs_rebuild {
         set_merkle_from_genesis(drk, false)?;
+        clear_merkle_rebuild_height(drk)?;
     }
 
     if found > 0 {

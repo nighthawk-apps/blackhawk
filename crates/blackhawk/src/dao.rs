@@ -271,6 +271,9 @@ async fn broadcast_wallet_tx(
         {
             Ok(bytes) => bytes,
             Err(e) => {
+                if crate::transactions::is_merkle_root_not_found_err(&e) {
+                    crate::sync::clear_spendable_merkle_flags(drk);
+                }
                 if crate::transactions::send_may_have_landed(&e) {
                     let _ = drk
                         .put_tx_history_record(tx, "PendingBroadcast", None)
@@ -298,6 +301,9 @@ async fn broadcast_wallet_tx(
         let mut output = Vec::new();
         if let Err(e) = drk.broadcast_tx(tx, &mut output).await {
             let err_s = e.to_string();
+            if crate::transactions::is_merkle_root_not_found_err(&err_s) {
+                crate::sync::clear_spendable_merkle_flags(drk);
+            }
             if crate::transactions::send_may_have_landed(&err_s) {
                 let _ = drk
                     .put_tx_history_record(tx, "PendingBroadcast", None)

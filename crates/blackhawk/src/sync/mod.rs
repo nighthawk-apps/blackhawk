@@ -571,9 +571,14 @@ pub(super) fn mark_clue_registered(id: [u8; 32]) {
     }
 }
 
-/// Drop cached detection keys (call on wallet close / re-bootstrap).
+/// Drop cached detection keys and session clue registrations (call on wallet close / re-bootstrap).
 pub fn clear_detection_key_cache() {
     crate::lightwallet_client::clear_detection_key_pool();
+    if let Some(cell) = CLUE_PK_REGISTERED.get() {
+        if let Ok(mut s) = cell.lock() {
+            s.clear();
+        }
+    }
 }
 
 /// Ensure lightwalletd `GetLightInfo.chain_name` matches the wallet network so
@@ -682,6 +687,11 @@ pub(super) async fn try_lightwallet_sync(
     let network = drk.read().await.network;
     ensure_chain_matches_wallet(&server_info.chain_name, network)?;
     sync_engine.ensure_server_chain_identity(&server_info.chain_name)?;
+    crate::lightwallet_client::verify_or_pin_directory_attest_pubkey(
+        &sync_engine.server_url(),
+        &server_info.directory_attest_pubkey,
+        false,
+    )?;
 
     if std::env::var("E2E_FORCE_TRIAL").ok().as_deref() == Some("1") {
         sync_engine.force_local_trial();

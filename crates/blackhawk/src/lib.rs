@@ -1556,6 +1556,7 @@ impl DarkfiWalletHandle {
         crate::mesh::set_lwd_splice(None);
         crate::sync::clear_payment_meta_key();
         crate::sync::clear_detection_key_cache();
+        crate::lightwallet_client::set_directory_attest_pin_dir(None);
         crate::transactions::clear_sent_session_cache();
         Ok(())
     }
@@ -1576,6 +1577,7 @@ impl Drop for DarkfiWalletHandle {
         }
         crate::sync::clear_payment_meta_key();
         crate::sync::clear_detection_key_cache();
+        crate::lightwallet_client::set_directory_attest_pin_dir(None);
         crate::transactions::clear_sent_session_cache();
         self.cache_key.zeroize();
     }

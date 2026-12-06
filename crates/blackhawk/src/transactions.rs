@@ -389,9 +389,11 @@ pub(crate) async fn resolve_outgoing_omr_clue(
         .get_light_info()
         .await
         .map_err(|e| format!("GetLightInfo failed: {e}"))?;
-    if info.directory_attest_pubkey.len() != 32 {
-        return Err("GetLightInfo missing directory_attest_pubkey; upgrade lightwalletd".into());
-    }
+    crate::lightwallet_client::verify_or_pin_directory_attest_pubkey(
+        lw_url,
+        &info.directory_attest_pubkey,
+        true,
+    )?;
     let (_found, clue_pk, ownership_proof, key_version) = client
         .get_clue_public_key(recipient_pk.to_vec())
         .await
@@ -479,6 +481,15 @@ impl PendingBroadcast {
     }
 }
 
+pub(crate) fn is_merkle_root_not_found_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("transfermerklerootnotfound")
+        || lower.contains("coinmerklerootnotfound")
+        || lower.contains("invalidinputmerkleroot")
+        || lower.contains("merkle root not found")
+        || lower.contains("custom(5)")
+}
+
 /// Timeouts and transport drops can happen after lightwalletd accepted the tx.
 pub(crate) fn send_may_have_landed(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -527,9 +538,13 @@ pub async fn broadcast_transfer(
     }
     let _in_flight_guard = InFlightBroadcastGuard::try_acquire(&tx_hash)?;
 
-    drk.simulate_tx(&tx)
-        .await
-        .map_err(|e| format!("simulate_tx: {e}"))?;
+    if let Err(e) = drk.simulate_tx(&tx).await {
+        let err_s = e.to_string();
+        if is_merkle_root_not_found_err(&err_s) {
+            crate::sync::clear_spendable_merkle_flags(drk);
+        }
+        return Err(format!("simulate_tx: {err_s}"));
+    }
 
     let unifomr_clue = extract_envelope_fhe_clue(tx_bytes).unwrap_or_default();
     let omr_metadata_enc = extract_envelope_omr_memo(tx_bytes).unwrap_or_default();
@@ -572,6 +587,9 @@ pub async fn broadcast_transfer(
     {
         Ok(bytes) => bytes,
         Err(e) => {
+            if is_merkle_root_not_found_err(&e) {
+                crate::sync::clear_spendable_merkle_flags(drk);
+            }
             if send_may_have_landed(&e) {
                 let _ = drk
                     .put_tx_history_record(&tx, "PendingBroadcast", None)
@@ -1245,5 +1263,24 @@ mod tests {
             "SendTransaction RPC: status: Unavailable"
         ));
         assert!(send_may_have_landed("request timed out"));
+    }
+
+    #[test]
+    fn is_merkle_root_not_found_err_matches_money_and_dao_root_errors() {
+        assert!(is_merkle_root_not_found_err(
+            "ContractError::Custom(5): TransferMerkleRootNotFound"
+        ));
+        assert!(is_merkle_root_not_found_err(
+            "Merkle root not found in previous state"
+        ));
+        assert!(is_merkle_root_not_found_err("CoinMerkleRootNotFound"));
+        assert!(is_merkle_root_not_found_err(
+            "DaoError::InvalidInputMerkleRoot"
+        ));
+        assert!(is_merkle_root_not_found_err("Contract failed: Custom(5)"));
+
+        assert!(!is_merkle_root_not_found_err("ContractError::Custom(6)"));
+        assert!(!is_merkle_root_not_found_err("DuplicateNullifier"));
+        assert!(!is_merkle_root_not_found_err("request timed out"));
     }
 }

@@ -53,6 +53,7 @@ pub(super) async fn fetch_detection_digest(
     client: &crate::lightwallet_client::LightwalletClient,
     crypto: &crate::unifomr::UnifOmrClient,
     network: u8,
+    secret_tag: [u8; 32],
     padded_start: u32,
     padded_end: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
@@ -61,14 +62,14 @@ pub(super) async fn fetch_detection_digest(
         store_detection_handle, unix_now,
     };
     let endpoint = client.grpc_endpoint();
-    if let Some(handle) = fresh_detection_handle(&endpoint, network, unix_now()) {
+    if let Some(handle) = fresh_detection_handle(&endpoint, network, secret_tag, unix_now()) {
         match client
             .get_unif_omr_digest_from_pool(&handle, padded_start, padded_end)
             .await
         {
             Ok(resp) => return Ok(resp),
             Err(e) if pool_digest_needs_reregister(&e) => {
-                clear_detection_key_pool_entry(&endpoint, network)
+                clear_detection_key_pool_entry(&endpoint, network, secret_tag)
             }
             Err(e) => return Err(e),
         }
@@ -76,7 +77,7 @@ pub(super) async fn fetch_detection_digest(
     let key = cached_or_build_detection_key(crypto, &[0u8; 32], network)?;
     match client.register_detection_key(key).await {
         Ok((handle, expires)) => {
-            store_detection_handle(&endpoint, network, handle.clone(), expires);
+            store_detection_handle(&endpoint, network, secret_tag, handle.clone(), expires);
             match client
                 .get_unif_omr_digest_from_pool(&handle, padded_start, padded_end)
                 .await
@@ -85,7 +86,7 @@ pub(super) async fn fetch_detection_digest(
                 Err(e) if pool_digest_needs_reregister(&e) => {
                     // Handle just registered but pool missed — clear and
                     // let the next cycle rebuild (fresh BFV randomness).
-                    clear_detection_key_pool_entry(&endpoint, network);
+                    clear_detection_key_pool_entry(&endpoint, network, secret_tag);
                     Err(format!("detection-key pool miss after register: {e}"))
                 }
                 Err(e) => Err(e),
@@ -197,37 +198,53 @@ pub(super) async fn prepare_omr_window(
     tip: u32,
     birthday: u32,
     max_range: u32,
-    secret_bytes: &[u8],
+    omr_secrets: &[zeroize::Zeroizing<[u8; 32]>],
     wallet_secrets: &[darkfi_sdk::crypto::SecretKey],
     network: u8,
     trial_decrypt_all: bool,
 ) -> Result<Option<PreparedOmrWindow>, String> {
+    let primary_secret = omr_secrets
+        .first()
+        .ok_or_else(|| "No OMR secrets available for detection".to_string())?;
     let (mut scan_end, padded_start, padded_end) = size_omr_window(scan_start, tip, max_range);
     sync_engine.set_status_message("UnifOMR scanning 1/2…");
-    let client_crypto = crate::unifomr::UnifOmrClient::from_wallet(secret_bytes, network)?;
-    let (digest_bytes, slot_heights_bytes, complete) =
-        fetch_detection_digest(client, &client_crypto, network, padded_start, padded_end).await?;
-    let slot_heights = crate::unifomr::unpack_slot_heights(&slot_heights_bytes)?;
-    crate::unifomr::validate_slot_heights(&slot_heights, padded_start, padded_end)?;
-    if !complete {
-        match clamp_omr_truncated_tip(scan_start, scan_end, slot_heights.iter().max().copied())? {
-            Some(covered) => scan_end = covered,
-            None => {
-                tracing::warn!(
-                    target: "wallet-sync",
-                    "UnifOMR digest incomplete with no covered heights; \
-                     retrying window [{scan_start}, {scan_end}] next cycle"
-                );
-                sync_engine.set_status_message("UnifOMR server busy; retrying…");
-                return Ok(None);
+    let mut matching_heights = Vec::new();
+    for secret in omr_secrets {
+        let client_crypto = crate::unifomr::UnifOmrClient::from_wallet(&secret[..], network)?;
+        let secret_tag = crate::lightwallet_client::omr_secret_pool_tag(&secret[..], network);
+        let (digest_bytes, slot_heights_bytes, complete) = fetch_detection_digest(
+            client,
+            &client_crypto,
+            network,
+            secret_tag,
+            padded_start,
+            padded_end,
+        )
+        .await?;
+        let slot_heights = crate::unifomr::unpack_slot_heights(&slot_heights_bytes)?;
+        crate::unifomr::validate_slot_heights(&slot_heights, padded_start, padded_end)?;
+        if !complete {
+            match clamp_omr_truncated_tip(scan_start, scan_end, slot_heights.iter().max().copied())?
+            {
+                Some(covered) => scan_end = scan_end.min(covered),
+                None => {
+                    tracing::warn!(
+                        target: "wallet-sync",
+                        "UnifOMR digest incomplete with no covered heights; \
+                         retrying window [{scan_start}, {scan_end}] next cycle"
+                    );
+                    sync_engine.set_status_message("UnifOMR server busy; retrying…");
+                    return Ok(None);
+                }
             }
         }
+        let heights = decrypt_unif_omr_heights(
+            std::slice::from_ref(&client_crypto),
+            &digest_bytes,
+            &slot_heights,
+        )?;
+        matching_heights.extend(heights);
     }
-    let mut matching_heights = decrypt_unif_omr_heights(
-        std::slice::from_ref(&client_crypto),
-        &digest_bytes,
-        &slot_heights,
-    )?;
     matching_heights.sort_unstable();
     matching_heights.dedup();
     matching_heights.retain(|h| *h >= scan_start && *h <= scan_end);
@@ -246,10 +263,7 @@ pub(super) async fn prepare_omr_window(
     .await?;
     let mut blocks = load_window_blocks(
         client,
-        secret_bytes
-            .get(..32)
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| "wallet secret is not 32 bytes".to_string())?,
+        primary_secret,
         network,
         commit_start,
         commit_end,
@@ -351,6 +365,115 @@ pub(crate) async fn all_money_note_secrets(
     Ok(secrets)
 }
 
+/// Advance `key_version` when rotating from an older registration (for example,
+/// migrating a legacy wallet-wide clue_pk at version 1 to a per-address clue_pk)
+/// without bumping fresh registrations past `CLUE_KEY_VERSION` (1).
+pub(super) fn next_clue_registration_version(current_version: u64, err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("already registered at this key_version") {
+        return current_version.checked_add(1);
+    }
+    if lower.contains("stale clue registration") {
+        if let Some((_, rest)) = lower.rsplit_once("registered ") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(registered) = digits.parse::<u64>() {
+                if registered > current_version {
+                    return Some(registered);
+                }
+                return current_version.checked_add(1);
+            }
+        }
+    }
+    None
+}
+
+async fn register_address_clue_pk(
+    client: &crate::lightwallet_client::LightwalletClient,
+    server_url: &str,
+    network_byte: u8,
+    pay_pk: &[u8; 32],
+    pay_sk: &darkfi_sdk::crypto::SecretKey,
+    clue_secret: &[u8],
+) -> Result<(), String> {
+    let (_sk, pk) = crate::unifomr::clue_keypair_for_address(clue_secret, network_byte, pay_pk)?;
+    let clue_pk = crate::unifomr::serialize_public_key(&pk);
+    let reg_id = clue_registration_id(server_url, network_byte, pay_pk, &clue_pk);
+    if clue_already_registered(&reg_id) {
+        return Ok(());
+    }
+    let mut key_version = crate::unifomr::CLUE_KEY_VERSION;
+    for attempt in 0..3 {
+        let proof = crate::unifomr::sign_clue_pk_ownership(
+            pay_sk,
+            network_byte,
+            key_version,
+            pay_pk,
+            &clue_pk,
+        );
+        match client
+            .register_clue_public_key(pay_pk.to_vec(), clue_pk.clone(), proof, key_version)
+            .await
+        {
+            Ok(()) => {
+                mark_clue_registered(reg_id);
+                return Ok(());
+            }
+            Err(e) => {
+                if attempt < 2 {
+                    if let Some(next_ver) = next_clue_registration_version(key_version, &e) {
+                        key_version = next_ver;
+                        continue;
+                    }
+                }
+                return Err(redact_sync_error(&e));
+            }
+        }
+    }
+    Err("RegisterCluePublicKey exceeded version retry attempts".into())
+}
+
+/// Select the deduplicated OMR detection secrets for this wallet.
+///
+/// HD sub-addresses share `default_secret`'s `clue_sk` (with distinct per-address
+/// `clue_pk`s), so an HD wallet only needs a single 30 MiB detection key. Imported
+/// external money keys and DAO `notes_secret_key`s get their own OMR client slot,
+/// capped at [`crate::omr::MAX_OMR_DETECT_PUBKEYS`].
+pub(super) fn select_omr_client_secrets(
+    default_secret: &darkfi_sdk::crypto::SecretKey,
+    wallet_secrets: &[darkfi_sdk::crypto::SecretKey],
+    hd_secrets: &[darkfi_sdk::crypto::SecretKey],
+) -> Vec<zeroize::Zeroizing<[u8; 32]>> {
+    let mut out = vec![zeroize::Zeroizing::new(default_secret.inner().to_repr())];
+    for sk in wallet_secrets {
+        if out.len() >= crate::omr::MAX_OMR_DETECT_PUBKEYS {
+            break;
+        }
+        if sk == default_secret || hd_secrets.contains(sk) {
+            continue;
+        }
+        let repr = zeroize::Zeroizing::new(sk.inner().to_repr());
+        if !out.iter().any(|existing| **existing == *repr) {
+            out.push(repr);
+        }
+    }
+    out
+}
+
+/// Choose the root secret used to derive `clue_pk` for `pay_sk`:
+/// default + HD sub-addresses share `default_secret`'s `clue_sk`, while
+/// imported external keys use `pay_sk`.
+pub(super) fn clue_secret_for_address(
+    default_secret: &darkfi_sdk::crypto::SecretKey,
+    pay_sk: &darkfi_sdk::crypto::SecretKey,
+    hd_secrets: &[darkfi_sdk::crypto::SecretKey],
+) -> zeroize::Zeroizing<[u8; 32]> {
+    if pay_sk == default_secret || hd_secrets.contains(pay_sk) {
+        zeroize::Zeroizing::new(default_secret.inner().to_repr())
+    } else {
+        zeroize::Zeroizing::new(pay_sk.inner().to_repr())
+    }
+}
+
 pub(super) async fn try_omr_sync(
     drk: &DrkPtr,
     sync_engine: &SyncEngine,
@@ -358,15 +481,23 @@ pub(super) async fn try_omr_sync(
 ) -> Result<(), String> {
     // Copy wallet secrets before any gRPC. The read guard must not span the
     // digest, commitment, or PIR calls.
-    let (mut scanned, secret_bytes, wallet_secrets, mut recipient_pubkeys, addr_rows, omr_network) = {
+    let (
+        mut scanned,
+        default_secret,
+        wallet_secrets,
+        hd_secrets,
+        mut recipient_pubkeys,
+        addr_rows,
+        omr_network,
+    ) = {
         let wallet = drk.read().await;
         let (scanned, _) = wallet.get_last_scanned_block().map_err(|e| e.to_string())?;
-        let secret = wallet
+        let default_secret = wallet
             .default_secret()
             .await
             .map_err(|e| format!("Failed to get wallet secret: {e}"))?;
-        let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
         let wallet_secrets = all_money_note_secrets(&wallet).await.unwrap_or_default();
+        let hd_secrets = crate::bootstrap::hd_derived_secrets(&wallet).await;
         let mut recipient_pubkeys: Vec<[u8; 32]> = Vec::new();
         let default_pk = wallet
             .default_address()
@@ -387,13 +518,15 @@ pub(super) async fn try_omr_sync(
         };
         (
             scanned,
-            secret_bytes,
+            default_secret,
             wallet_secrets,
+            hd_secrets,
             recipient_pubkeys,
             addr_rows,
             omr_network,
         )
     };
+    let omr_secrets = select_omr_client_secrets(&default_secret, &wallet_secrets, &hd_secrets);
     sync_engine.set_scanned_height(scanned);
 
     let tip = sync_engine.chain_tip();
@@ -456,77 +589,56 @@ pub(super) async fn try_omr_sync(
         );
         return Ok(());
     }
-    // Register UnifOMR clue PK for every wallet payment address (same wallet-level
-    // sk_clue). Senders look up by payment pubkey — default-only registration missed
-    // secondary addresses. Each registration is Schnorr-signed under the payment key.
+    // Register a distinct per-address UnifOMR clue PK for every wallet payment
+    // address (sharing sk_clue for wallet-level addresses). Each registration is
+    // Schnorr-signed under the payment key.
     if sync_engine.strict_omr_only() && scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
-        if let Ok((_sk, pk)) =
-            crate::unifomr::clue_keypair_from_wallet(&secret_bytes[..], omr_network.to_byte())
-        {
-            let clue_pk = crate::unifomr::serialize_public_key(&pk);
-            let key_version = crate::unifomr::CLUE_KEY_VERSION;
-            let mut registered = 0usize;
-            let mut last_err: Option<String> = None;
-            for pay_pk in &recipient_pubkeys {
-                let reg_id = clue_registration_id(
-                    &sync_engine.server_url(),
-                    omr_network.to_byte(),
-                    pay_pk,
-                    &clue_pk,
-                );
-                if clue_already_registered(&reg_id) {
-                    registered += 1;
-                    continue;
-                }
-                let Some((_, _, pay_sk, _)) = addr_rows
-                    .iter()
-                    .find(|(_, pubkey, _, _)| &pubkey.to_bytes() == pay_pk)
-                else {
-                    last_err = Some("missing SecretKey for payment pubkey".into());
-                    continue;
-                };
-                let proof = crate::unifomr::sign_clue_pk_ownership(
-                    pay_sk,
-                    omr_network.to_byte(),
-                    key_version,
-                    pay_pk,
-                    &clue_pk,
-                );
-                match client
-                    .register_clue_public_key(pay_pk.to_vec(), clue_pk.clone(), proof, key_version)
-                    .await
-                {
-                    Ok(()) => {
-                        mark_clue_registered(reg_id);
-                        registered += 1;
-                    }
-                    Err(e) => last_err = Some(redact_sync_error(&e)),
-                }
+        let mut registered = 0usize;
+        let mut last_err: Option<String> = None;
+        for pay_pk in &recipient_pubkeys {
+            let Some((_, _, pay_sk, _)) = addr_rows
+                .iter()
+                .find(|(_, pubkey, _, _)| &pubkey.to_bytes() == pay_pk)
+            else {
+                last_err = Some("missing SecretKey for payment pubkey".into());
+                continue;
+            };
+            let clue_secret = clue_secret_for_address(&default_secret, pay_sk, &hd_secrets);
+            match register_address_clue_pk(
+                client,
+                &sync_engine.server_url(),
+                omr_network.to_byte(),
+                pay_pk,
+                pay_sk,
+                &clue_secret[..],
+            )
+            .await
+            {
+                Ok(()) => registered += 1,
+                Err(e) => last_err = Some(e),
             }
-            if registered > 0 {
-                sync_engine.set_status_message(&format!(
-                    "UnifOMR clue public key registered ({registered} addresses)"
-                ));
-                tracing::debug!(
-                    target: "wallet-sync",
-                    "Registered UnifOMR clue public key for {registered} payment pubkeys"
-                );
-            } else {
-                let detail = last_err.unwrap_or_else(|| "unknown error".into());
-                return Err(format!(
-                    "RegisterCluePublicKey failed for all payment addresses ({detail}). \
-                     Sender GetCluePublicKey would return a decoy PK — ensure lightwalletd \
-                     supports UnifOMR and retry sync."
-                ));
-            }
-            if let Some(e) = last_err {
-                tracing::warn!(
-                    target: "wallet-sync",
-                    "RegisterCluePublicKey failed for some addresses: {e}"
-                );
-            }
+        }
+        if registered > 0 {
+            sync_engine.set_status_message(&format!(
+                "UnifOMR clue public key registered ({registered} addresses)"
+            ));
+            tracing::debug!(
+                target: "wallet-sync",
+                "Registered UnifOMR clue public key for {registered} payment pubkeys"
+            );
         } else {
-            return Err("Failed to derive UnifOMR clue keypair for RegisterCluePublicKey".into());
+            let detail = last_err.unwrap_or_else(|| "unknown error".into());
+            return Err(format!(
+                "RegisterCluePublicKey failed for all payment addresses ({detail}). \
+                 Sender GetCluePublicKey would return a decoy PK — ensure lightwalletd \
+                 supports UnifOMR and retry sync."
+            ));
+        }
+        if let Some(e) = last_err {
+            tracing::warn!(
+                target: "wallet-sync",
+                "RegisterCluePublicKey failed for some addresses: {e}"
+            );
         }
     }
 
@@ -568,7 +680,7 @@ pub(super) async fn try_omr_sync(
                 tip,
                 birthday,
                 max_range,
-                &secret_bytes[..],
+                &omr_secrets,
                 &wallet_secrets,
                 omr_network.to_byte(),
                 trial_decrypt_all,
@@ -612,7 +724,7 @@ pub(super) async fn try_omr_sync(
                 tip,
                 birthday,
                 max_range,
-                &secret_bytes[..],
+                &omr_secrets,
                 &wallet_secrets,
                 omr_network.to_byte(),
                 trial_decrypt_all,

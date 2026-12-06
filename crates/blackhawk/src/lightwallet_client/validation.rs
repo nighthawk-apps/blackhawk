@@ -349,11 +349,14 @@ pub async fn visible_money_outputs(
     tx: &darkfi::tx::Transaction,
 ) -> Result<Vec<VisibleMoneyOutput>, String> {
     use darkfi_money_contract::{
-        model::{MoneyFeeParamsV1, MoneyTokenMintParamsV1, MoneyTransferParamsV1},
+        model::{
+            MoneyFeeParamsV1, MoneyGenesisMintParamsV1, MoneyPoWRewardParamsV1,
+            MoneyTokenMintParamsV1, MoneyTransferParamsV1,
+        },
         MoneyFunction,
     };
     use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
-    use darkfi_serial::deserialize_async;
+    use darkfi_serial::{deserialize_async, deserialize_async_partial};
 
     let mut outputs = Vec::new();
     let mut next = 0u32;
@@ -379,17 +382,41 @@ pub async fn visible_money_outputs(
                     .collect()
             }
             Ok(MoneyFunction::FeeV1) => {
-                if data.len() < 10 {
+                if data.len() < 9 {
+                    return Err(format!(
+                        "fee params too short: {} bytes (need at least 9)",
+                        data.len()
+                    ));
+                }
+                let params = deserialize_async::<MoneyFeeParamsV1>(&data[9..])
+                    .await
+                    .map_err(|e| format!("fee params: {e}"))?;
+                if params.output.tx_local {
                     Vec::new()
                 } else {
-                    let params = deserialize_async::<MoneyFeeParamsV1>(&data[9..])
+                    vec![(params.output.coin, params.output.note)]
+                }
+            }
+            Ok(MoneyFunction::GenesisMintV1) => {
+                let params = deserialize_async::<MoneyGenesisMintParamsV1>(&data[1..])
+                    .await
+                    .map_err(|e| format!("genesis mint params: {e}"))?;
+                params
+                    .outputs
+                    .into_iter()
+                    .filter(|o| !o.tx_local)
+                    .map(|o| (o.coin, o.note))
+                    .collect()
+            }
+            Ok(MoneyFunction::PoWRewardV1) => {
+                let (params, _): (MoneyPoWRewardParamsV1, _) =
+                    deserialize_async_partial(&data[1..])
                         .await
-                        .map_err(|e| format!("fee params: {e}"))?;
-                    if params.output.tx_local {
-                        Vec::new()
-                    } else {
-                        vec![(params.output.coin, params.output.note)]
-                    }
+                        .map_err(|e| format!("pow reward params: {e}"))?;
+                if params.output.tx_local {
+                    Vec::new()
+                } else {
+                    vec![(params.output.coin, params.output.note)]
                 }
             }
             Ok(MoneyFunction::TokenMintV1) => {

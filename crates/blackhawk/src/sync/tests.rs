@@ -902,3 +902,157 @@ fn remember_own_output_clears_merkle_spendable_flags() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn next_clue_registration_version_upgrades_on_conflict_and_stale() {
+    assert_eq!(
+        omr::next_clue_registration_version(
+            1,
+            "RegisterCluePublicKey RPC: status: InvalidArgument, message: \"Failed to store clue pk: clue public key already registered at this key_version\""
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        omr::next_clue_registration_version(
+            1,
+            "RegisterCluePublicKey RPC: status: InvalidArgument, message: \"Failed to store clue pk: stale clue registration: key_version 1 < registered 3\""
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        omr::next_clue_registration_version(1, "transport unavailable"),
+        None
+    );
+}
+
+#[test]
+fn clear_spendable_merkle_flags_forces_next_spend_rebuild() {
+    let dir = std::env::temp_dir().join(format!(
+        "blackhawk-clear-merkle-flags-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let ex = std::sync::Arc::new(smol::Executor::new());
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+
+        install_prefetched_commitments(&drk, Vec::new(), 10)
+            .await
+            .unwrap();
+        assert!(is_money_tree_spendable(
+            merkle_from_genesis(&drk),
+            merkle::merkle_rebuild_height(&drk),
+            merkle_tree_height(&drk),
+            10
+        ));
+
+        clear_spendable_merkle_flags(&drk);
+        assert!(!merkle_from_genesis(&drk));
+        assert!(merkle::merkle_rebuild_height(&drk).is_none());
+        assert!(!is_money_tree_spendable(
+            merkle_from_genesis(&drk),
+            merkle::merkle_rebuild_height(&drk),
+            merkle_tree_height(&drk),
+            10
+        ));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_omr_client_secrets_dedups_hd_and_keeps_external_and_dao_secrets() {
+    use darkfi_sdk::crypto::Keypair;
+    use rand::rngs::OsRng;
+
+    let default_sk = Keypair::random(&mut OsRng).secret;
+    let hd1 = Keypair::random(&mut OsRng).secret;
+    let hd2 = Keypair::random(&mut OsRng).secret;
+    let external = Keypair::random(&mut OsRng).secret;
+    let dao_notes = Keypair::random(&mut OsRng).secret;
+
+    let wallet_secrets = vec![default_sk, hd1, hd2, external, dao_notes, external];
+    let hd_secrets = vec![hd1, hd2];
+
+    let selected = omr::select_omr_client_secrets(&default_sk, &wallet_secrets, &hd_secrets);
+    assert_eq!(selected.len(), 3);
+    assert_eq!(*selected[0], default_sk.inner().to_repr());
+    assert_eq!(*selected[1], external.inner().to_repr());
+    assert_eq!(*selected[2], dao_notes.inner().to_repr());
+
+    assert_eq!(
+        *omr::clue_secret_for_address(&default_sk, &default_sk, &hd_secrets),
+        default_sk.inner().to_repr()
+    );
+    assert_eq!(
+        *omr::clue_secret_for_address(&default_sk, &hd1, &hd_secrets),
+        default_sk.inner().to_repr()
+    );
+    assert_eq!(
+        *omr::clue_secret_for_address(&default_sk, &external, &hd_secrets),
+        external.inner().to_repr()
+    );
+}
+
+#[test]
+fn decrypt_unif_omr_heights_unions_multi_secret_framed_digest() {
+    use blackhawk_unifomr::{
+        build_omr_clue_from_pk, clue_keypair_for_address, flatten_messages, pack_slot_heights,
+        unpack_slot_heights, ClueNote, UnifOmrClient, UnifOmrDetector,
+    };
+
+    let wallet_a = [0x41u8; 32];
+    let wallet_b = [0x42u8; 32];
+    let client_a = UnifOmrClient::from_wallet(&wallet_a, 0x01).unwrap();
+    let client_b = UnifOmrClient::from_wallet(&wallet_b, 0x01).unwrap();
+
+    let (_, pk_a) = clue_keypair_for_address(&wallet_a, 0x01, &[0x01; 32]).unwrap();
+    let (_, pk_b) = clue_keypair_for_address(&wallet_b, 0x01, &[0x02; 32]).unwrap();
+
+    let notes = vec![
+        (
+            12u32,
+            vec![ClueNote {
+                omr_clue: build_omr_clue_from_pk(&pk_a),
+            }],
+        ),
+        (
+            44u32,
+            vec![ClueNote {
+                omr_clue: build_omr_clue_from_pk(&pk_b),
+            }],
+        ),
+    ];
+
+    let detector = UnifOmrDetector::new(0x01).unwrap();
+    let (messages, slot_heights) = flatten_messages(&notes);
+    let slot_bytes = pack_slot_heights(&slot_heights);
+    let unpacked = unpack_slot_heights(&slot_bytes).unwrap();
+
+    let det_a = client_a.build_detection_key(0x01).unwrap();
+    let det_b = client_b.build_detection_key(0x01).unwrap();
+    let digest_a = detector.encode_messages(&det_a, &messages).unwrap();
+    let digest_b = detector.encode_messages(&det_b, &messages).unwrap();
+
+    let mut framed = Vec::new();
+    framed.extend_from_slice(&(digest_a.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&digest_a);
+    framed.extend_from_slice(&(digest_b.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&digest_b);
+
+    let union = omr::decrypt_unif_omr_heights(&[client_a, client_b], &framed, &unpacked).unwrap();
+    assert_eq!(union, vec![12, 44]);
+}

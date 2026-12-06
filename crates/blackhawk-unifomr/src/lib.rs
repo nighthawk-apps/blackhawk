@@ -21,10 +21,11 @@ pub use batch_pir::{
     PIR_LIMB_BYTES, UNIFOMR_PIR_DOMAIN,
 };
 pub use clue::{
-    build_omr_clue_from_pk, clue_keypair_from_wallet, derive_clue_seed, derive_det_seed,
-    deserialize_clue, deserialize_public_key, expand_a_from_seed, parse_and_validate_clue,
-    sample_gaussian_sigma_half, serialize_clue, serialize_public_key, validate_unifomr_clue,
-    RlweCiphertext, RlwePublicKey, RlweSecretKey, CLUE_PK_WIRE_LEN, CLUE_WIRE_LEN,
+    build_omr_clue_from_pk, clue_keypair_for_address, clue_keypair_from_wallet, derive_clue_seed,
+    derive_det_seed, deserialize_clue, deserialize_public_key, expand_a_from_seed,
+    parse_and_validate_clue, sample_gaussian_sigma_half, serialize_clue, serialize_public_key,
+    validate_unifomr_clue, RlweCiphertext, RlwePublicKey, RlweSecretKey, CLUE_PK_WIRE_LEN,
+    CLUE_WIRE_LEN,
 };
 pub use decoy::{
     clue_pk_ownership_message, clue_public_key_wire_len, decoy_clue_public_key, decoy_key_version,

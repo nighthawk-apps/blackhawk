@@ -788,7 +788,10 @@ pub fn validate_slot_heights(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clue::{sample_gaussian_sigma_half, serialize_clue, RlwePublicKey};
+    use crate::clue::{
+        clue_keypair_for_address, sample_gaussian_sigma_half, serialize_clue, serialize_public_key,
+        RlwePublicKey,
+    };
     use crate::decoy::{decoy_clue_public_key, decoy_key_version};
     use crate::params::{CLUE_H, CLUE_VERSION};
     use fhe::bfv::PublicKey;
@@ -1067,5 +1070,46 @@ mod tests {
         }];
         let err = detector.prepare_window(&bad_b).err().unwrap();
         assert!(err.0.contains("dimensions"), "{err}");
+    }
+
+    #[test]
+    fn test_per_address_clue_pk_distinct_and_detectable_by_single_client() {
+        let wallet = [0x33u8; 32];
+        let pay_a = [0x11u8; 32];
+        let pay_b = [0x22u8; 32];
+        let (sk_a, pk_a) = clue_keypair_for_address(&wallet, 0x01, &pay_a).unwrap();
+        let (sk_b, pk_b) = clue_keypair_for_address(&wallet, 0x01, &pay_b).unwrap();
+        let (_sk_main, pk_main) = clue_keypair_for_address(&wallet, 0x00, &pay_a).unwrap();
+
+        assert_eq!(sk_a.coeffs(), sk_b.coeffs());
+        assert_ne!(pk_a.a_seed, pk_b.a_seed);
+        assert_ne!(pk_a.b, pk_b.b);
+        assert_ne!(serialize_public_key(&pk_a), serialize_public_key(&pk_b));
+        assert_ne!(serialize_public_key(&pk_a), serialize_public_key(&pk_main));
+
+        let client = UnifOmrClient::from_wallet(&wallet, 0x01).unwrap();
+        let det_key = client.build_detection_key(0x01).unwrap();
+        let detector = UnifOmrDetector::new(0x01).unwrap();
+        let mut r = StdRng::seed_from_u64(0xCAFEBABE);
+        let notes = vec![
+            (
+                10u32,
+                vec![ClueNote {
+                    omr_clue: serialize_clue(&pk_a.encrypt_zeros(&mut r)),
+                }],
+            ),
+            (
+                25u32,
+                vec![ClueNote {
+                    omr_clue: serialize_clue(&pk_b.encrypt_zeros(&mut r)),
+                }],
+            ),
+        ];
+        let (messages, slot_heights) = flatten_messages(&notes);
+        let digest = detector.encode_messages(&det_key, &messages).unwrap();
+        let matches = client
+            .decrypt_matching_heights(&digest, &slot_heights)
+            .unwrap();
+        assert_eq!(matches, vec![10, 25]);
     }
 }

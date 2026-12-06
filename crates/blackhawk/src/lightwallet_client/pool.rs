@@ -287,15 +287,26 @@ impl Drop for PooledDetectionKey {
     }
 }
 
-pub(super) fn detection_key_pool() -> &'static Mutex<HashMap<(String, u8), PooledDetectionKey>> {
-    static DETECTION_KEY_POOL: std::sync::OnceLock<
-        Mutex<HashMap<(String, u8), PooledDetectionKey>>,
-    > = std::sync::OnceLock::new();
+type DetectionKeyPoolKey = (String, u8, [u8; 32]);
+type DetectionKeyPoolMap = HashMap<DetectionKeyPoolKey, PooledDetectionKey>;
+
+pub(super) fn detection_key_pool() -> &'static Mutex<DetectionKeyPoolMap> {
+    static DETECTION_KEY_POOL: std::sync::OnceLock<Mutex<DetectionKeyPoolMap>> =
+        std::sync::OnceLock::new();
     DETECTION_KEY_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn detection_pool_key(endpoint: &str, network: u8) -> (String, u8) {
-    (normalize_lightwallet_url(endpoint), network)
+/// Domain-separated pool identifier for one OMR detection secret on a network.
+/// Never logs or exposes raw key bytes.
+pub(crate) fn omr_secret_pool_tag(secret_bytes: &[u8], network: u8) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("darkfi-blackhawk omr-pool-tag v1");
+    h.update(&[network]);
+    h.update(secret_bytes);
+    *h.finalize().as_bytes()
+}
+
+fn detection_pool_key(endpoint: &str, network: u8, secret_tag: [u8; 32]) -> (String, u8, [u8; 32]) {
+    (normalize_lightwallet_url(endpoint), network, secret_tag)
 }
 
 /// Drop all pooled detection-key handles. Called on server switch, wallet close,
@@ -307,9 +318,9 @@ pub fn clear_detection_key_pool() {
     guard.clear();
 }
 
-/// Drop the pooled detection-key handle for one `(endpoint, network)` pair.
-pub(crate) fn clear_detection_key_pool_entry(endpoint: &str, network: u8) {
-    let key = detection_pool_key(endpoint, network);
+/// Drop the pooled detection-key handle for one `(endpoint, network, secret_tag)` tuple.
+pub(crate) fn clear_detection_key_pool_entry(endpoint: &str, network: u8, secret_tag: [u8; 32]) {
+    let key = detection_pool_key(endpoint, network, secret_tag);
     let mut guard = detection_key_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -324,14 +335,15 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// Handle for a detection key that has not expired. `None` when this process
-/// has not registered one for `(endpoint, network)`, `expires_unix == 0`, or
-/// the server-advertised expiry has passed.
+/// has not registered one for `(endpoint, network, secret_tag)`, `expires_unix == 0`,
+/// or the server-advertised expiry has passed.
 pub(crate) fn fresh_detection_handle(
     endpoint: &str,
     network: u8,
+    secret_tag: [u8; 32],
     now_unix: u64,
 ) -> Option<Vec<u8>> {
-    let key = detection_pool_key(endpoint, network);
+    let key = detection_pool_key(endpoint, network, secret_tag);
     let guard = detection_key_pool().lock().ok()?;
     let pooled = guard.get(&key)?;
     if pooled.handle.is_empty() {
@@ -346,10 +358,11 @@ pub(crate) fn fresh_detection_handle(
 pub(crate) fn store_detection_handle(
     endpoint: &str,
     network: u8,
+    secret_tag: [u8; 32],
     handle: Vec<u8>,
     expires_unix: u64,
 ) {
-    let key = detection_pool_key(endpoint, network);
+    let key = detection_pool_key(endpoint, network, secret_tag);
     let mut guard = detection_key_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -374,6 +387,231 @@ pub(crate) fn pool_digest_needs_reregister(err: &str) -> bool {
         || lower.contains("not found")
         || lower.contains("notfound")
         || lower.contains("expired")
+}
+
+const DIRECTORY_ATTEST_PINS_FILE: &str = "lwd_directory_attest_pins";
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let s = hex_str.trim();
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn directory_attest_endpoint_id(endpoint: &str) -> String {
+    let normalized = normalize_lightwallet_url(endpoint);
+    let canonical = normalized.trim().trim_end_matches('/');
+    let hash = blake3::Hasher::new_derive_key("darkfi-blackhawk dir-attest-pin v1")
+        .update(canonical.as_bytes())
+        .finalize();
+    encode_hex_bytes(hash.as_bytes())
+}
+
+fn validate_directory_attest_pubkey_bytes(pubkey: &[u8]) -> Result<[u8; 32], String> {
+    let arr: [u8; 32] = pubkey
+        .try_into()
+        .map_err(|_| "directory_attest_pubkey must be 32 bytes".to_string())?;
+    if arr == [0u8; 32] {
+        return Err("directory_attest_pubkey must not be all zeros".into());
+    }
+    darkfi_sdk::crypto::PublicKey::from_bytes(arr)
+        .map_err(|e| format!("invalid directory_attest_pubkey: {e}"))?;
+    Ok(arr)
+}
+
+#[derive(Default)]
+pub(super) struct DirectoryAttestPinStore {
+    dir: Option<std::path::PathBuf>,
+    pins: HashMap<String, [u8; 32]>,
+}
+
+impl DirectoryAttestPinStore {
+    #[cfg(test)]
+    pub(super) fn new(dir: Option<std::path::PathBuf>) -> Self {
+        let mut store = Self::default();
+        store.set_dir(dir);
+        store
+    }
+
+    pub(super) fn set_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.pins.clear();
+        self.dir = dir;
+        self.load_from_disk();
+    }
+
+    fn file_path(&self) -> Option<std::path::PathBuf> {
+        self.dir
+            .as_ref()
+            .map(|d| d.join(DIRECTORY_ATTEST_PINS_FILE))
+    }
+
+    fn load_from_disk(&mut self) {
+        let Some(path) = self.file_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(id_hex), Some(pk_hex), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if decode_hex_32(id_hex).is_none() {
+                continue;
+            }
+            let Some(pk) = decode_hex_32(pk_hex) else {
+                continue;
+            };
+            if validate_directory_attest_pubkey_bytes(&pk).is_ok() {
+                self.pins.insert(id_hex.to_ascii_lowercase(), pk);
+            }
+        }
+    }
+
+    fn persist_to_disk(&self) -> Result<(), String> {
+        let Some(path) = self.file_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create directory attest pin dir: {e}"))?;
+        }
+        let mut entries: Vec<(&String, &[u8; 32])> = self.pins.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut content = String::new();
+        for (id, pk) in entries {
+            use std::fmt::Write;
+            let _ = writeln!(&mut content, "{id} {}", encode_hex_bytes(pk));
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, content.as_bytes())
+            .map_err(|e| format!("write directory attest pin tmp: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("persist directory attest pins: {e}"))
+    }
+
+    pub(super) fn pin(&mut self, endpoint: &str, pubkey: [u8; 32]) -> Result<(), String> {
+        let validated = validate_directory_attest_pubkey_bytes(&pubkey)?;
+        let id = directory_attest_endpoint_id(endpoint);
+        let prev = self.pins.insert(id.clone(), validated);
+        if let Err(e) = self.persist_to_disk() {
+            if let Some(old) = prev {
+                self.pins.insert(id, old);
+            } else {
+                self.pins.remove(&id);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset(&mut self, endpoint: &str) {
+        let id = directory_attest_endpoint_id(endpoint);
+        if self.pins.remove(&id).is_some() {
+            let _ = self.persist_to_disk();
+        }
+    }
+
+    pub(super) fn verify_or_pin(
+        &mut self,
+        endpoint: &str,
+        pubkey: &[u8],
+        require_present: bool,
+    ) -> Result<(), String> {
+        let id = directory_attest_endpoint_id(endpoint);
+        let pinned = self.pins.get(&id).copied();
+        if pubkey.len() != 32 {
+            if pinned.is_some() {
+                return Err(
+                    "GetLightInfo omitted or truncated directory_attest_pubkey after being pinned; \
+                     refusing possible downgrade or MITM"
+                        .into(),
+                );
+            }
+            if require_present {
+                return Err(
+                    "GetLightInfo missing directory_attest_pubkey; upgrade lightwalletd".into(),
+                );
+            }
+            return Ok(());
+        }
+        let incoming = validate_directory_attest_pubkey_bytes(pubkey)?;
+        match pinned {
+            None => {
+                self.pins.insert(id.clone(), incoming);
+                if let Err(e) = self.persist_to_disk() {
+                    self.pins.remove(&id);
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Some(expected) if expected == incoming => Ok(()),
+            Some(expected) => Err(format!(
+                "lightwalletd directory_attest_pubkey changed (pinned {}…, got {}…); \
+                 refusing possible MITM or unacknowledged server reset. Reset sync before \
+                 switching servers.",
+                encode_hex_bytes(&expected[..6]),
+                encode_hex_bytes(&incoming[..6]),
+            )),
+        }
+    }
+}
+
+fn directory_attest_pins() -> &'static Mutex<DirectoryAttestPinStore> {
+    static STORE: std::sync::OnceLock<Mutex<DirectoryAttestPinStore>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(DirectoryAttestPinStore::default()))
+}
+
+/// Set (or clear) the cache directory for persisted TOFU directory attestation pins.
+pub fn set_directory_attest_pin_dir(dir: Option<std::path::PathBuf>) {
+    directory_attest_pins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_dir(dir);
+}
+
+/// Explicitly pin a 32-byte directory attestation public key for `endpoint`.
+pub fn pin_directory_attest_pubkey(endpoint: &str, pubkey: [u8; 32]) -> Result<(), String> {
+    directory_attest_pins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pin(endpoint, pubkey)
+}
+
+/// Clear any persisted directory attestation pin for `endpoint` (called on server switch).
+pub fn reset_directory_attest_pin(endpoint: &str) {
+    directory_attest_pins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset(endpoint);
+}
+
+/// Verify `GetLightInfo.directory_attest_pubkey` against the TOFU pin for `endpoint`,
+/// pinning it on first valid observation and failing closed on mismatch or post-pin omission.
+pub fn verify_or_pin_directory_attest_pubkey(
+    endpoint: &str,
+    pubkey: &[u8],
+    require_present: bool,
+) -> Result<(), String> {
+    directory_attest_pins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .verify_or_pin(endpoint, pubkey, require_present)
 }
 
 /// Output indexes that must carry the sender's clue, never the recipient clue.

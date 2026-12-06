@@ -377,3 +377,25 @@ pub fn clue_keypair_from_wallet(
     let pk = RlwePublicKey::from_secret(&sk, &mut r2);
     Ok((sk, pk))
 }
+
+/// Derive a per-address UnifOMR clue keypair sharing the wallet's `clue_sk`.
+///
+/// Each payment pubkey gets an independent RLWE public key `(a_seed, b)` under
+/// the same `clue_sk`, preventing directory correlation across a wallet's
+/// sub-addresses while keeping a single wallet BFV detection key.
+pub fn clue_keypair_for_address(
+    wallet_secret: &[u8],
+    network: u8,
+    payment_pubkey: &[u8; 32],
+) -> Result<(RlweSecretKey, RlwePublicKey), String> {
+    let seed = zeroize::Zeroizing::new(derive_clue_seed(wallet_secret, network)?);
+    let sk = RlweSecretKey::from_seed(*seed);
+    let mut h = blake3::Hasher::new_keyed(&seed);
+    h.update(b"DarkFi-UnifOMR-CluePK-Addr-v1");
+    h.update(&[network]);
+    h.update(payment_pubkey);
+    let pk_seed = zeroize::Zeroizing::new(*h.finalize().as_bytes());
+    let mut r2 = StdRng::from_seed(*pk_seed);
+    let pk = RlwePublicKey::from_secret(&sk, &mut r2);
+    Ok((sk, pk))
+}

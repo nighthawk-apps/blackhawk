@@ -359,6 +359,7 @@ impl SyncEngine {
 
     /// Persist chain identity next to compact-block cache.
     pub fn set_data_dir(&self, dir: std::path::PathBuf) {
+        crate::lightwallet_client::set_directory_attest_pin_dir(Some(dir.clone()));
         *self.data_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
         self.load_chain_identity_from_disk();
     }
@@ -1012,6 +1013,7 @@ impl SyncEngine {
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.clear_last_accepted_block();
         self.clear_chain_identity_file();
+        crate::lightwallet_client::reset_directory_attest_pin(&self.server_endpoint);
         crate::lightwallet_client::clear_detection_key_pool();
 
         tracing::info!(
