@@ -4,6 +4,10 @@
 //! media sessions default to TURN-relay-only ICE without Google STUN or
 //! proprietary prebuilt WebRTC binaries.
 
+mod signaling;
+
+pub use signaling::{decode as decode_call_signal, CallFrame, CallKind, SignalError, PREFIX as SIGNALING_PREFIX_WIRE};
+
 use thiserror::Error;
 
 /// Prefix for call-signaling payloads carried inside DarkIRC NHDR1 DMs.
