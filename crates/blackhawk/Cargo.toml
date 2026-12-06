@@ -19,7 +19,6 @@ darkirc = ["dep:darkirc"]
 # Core Nym (iOS + Android + Desktop). Android adds JNI TLS via `nym-android`.
 nym = ["dep:nym-smolmix", "dep:hickory-proto"]
 nym-android = ["nym", "dep:jni", "dep:rustls-platform-verifier"]
-rtc = ["dep:blackhawk-rtc"]
 localnet = []
 
 [lib]
@@ -38,7 +37,6 @@ required-features = ["localnet"]
 
 [dependencies]
 blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.3" }
-blackhawk-rtc = { path = "../blackhawk-rtc", version = "0.4.3", optional = true }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }

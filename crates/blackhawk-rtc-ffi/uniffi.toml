@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "com.nighthawkapps.lib.uniffi.blackhawk_rtc"
+cdylib_name = "blackhawk_rtc"
+
+[bindings.swift]
+module_name = "BlackhawkRtc"
+ffi_module_name = "blackhawk_rtcFFI"

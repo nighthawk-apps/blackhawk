@@ -2,6 +2,7 @@
 members = [
     "crates/blackhawk-unifomr",
     "crates/blackhawk-rtc",
+    "crates/blackhawk-rtc-ffi",
     "crates/blackhawk",
 ]
 exclude = ["vendor/fjall", "third_party/darkfi"]

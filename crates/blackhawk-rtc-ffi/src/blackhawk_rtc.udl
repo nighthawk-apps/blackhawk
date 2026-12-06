@@ -1,0 +1,101 @@
+namespace blackhawk_rtc {
+    string rtc_engine_version();
+    string? derive_call_sas(string call_id, string fp_a, string fp_b);
+};
+
+[Error]
+enum RtcEngineError {
+    "ConfigError",
+    "SignalError",
+    "InvalidState",
+    "MediaError",
+    "TransportError",
+};
+
+enum RtcEngineIcePolicy {
+    "TurnRelayOnly",
+    "AllowDirectWithWarning",
+};
+
+enum RtcEngineCallState {
+    "Idle",
+    "Offering",
+    "Ringing",
+    "Connecting",
+    "Active",
+    "Ended",
+};
+
+enum RtcVideoCodec {
+    "H264",
+    "Vp8",
+};
+
+dictionary RtcTurnCredentials {
+    string username;
+    string credential;
+    u64 ttl_s;
+};
+
+dictionary RtcEngineConfig {
+    boolean video;
+    RtcEngineIcePolicy ice_policy;
+    sequence<string> ice_servers;
+    boolean disable_direct_connection;
+    RtcTurnCredentials? turn_credentials;
+};
+
+dictionary RtcVideoFrame {
+    RtcVideoCodec codec;
+    boolean keyframe;
+    u32 timestamp_90khz;
+    bytes payload;
+};
+
+dictionary RtcPollResult {
+    RtcEngineCallState state;
+    boolean media_linked;
+    sequence<string> outgoing_signals;
+    string? sas_code;
+    string remote_ufrag;
+    string remote_dtls_fp_hex;
+    u32 remote_candidate_count;
+    u64 audio_tx_frames;
+    u64 audio_rx_frames;
+    u64 video_tx_frames;
+    u64 video_rx_frames;
+};
+
+interface CallEngine {
+    [Throws=RtcEngineError]
+    constructor(RtcEngineConfig config);
+
+    string local_dtls_fingerprint_hex();
+    string local_ice_ufrag();
+
+    [Throws=RtcEngineError]
+    string start_outgoing(string call_id, u64 now_unix_s, boolean video);
+
+    [Throws=RtcEngineError]
+    string? accept_incoming(u64 now_unix_s, boolean accept_video);
+
+    [Throws=RtcEngineError]
+    sequence<string> apply_signal(string wire, u64 now_unix_s);
+
+    void set_muted(boolean muted);
+    void set_video_enabled(boolean enabled);
+
+    [Throws=RtcEngineError]
+    void push_pcm_20ms(sequence<i16> samples, u64 timestamp_ms);
+
+    sequence<i16>? pop_pcm_20ms();
+
+    [Throws=RtcEngineError]
+    void push_encoded_video(RtcVideoFrame frame);
+
+    RtcVideoFrame? pop_encoded_video();
+
+    RtcPollResult poll(u64 now_unix_s);
+
+    string? end(u64 now_unix_s);
+};

@@ -1,0 +1,1006 @@
+//! Live 1:1 WebRTC media session powered by `str0m` (pure-Rust DTLS-SRTP + ICE)
+//! and `opus-pure` (pure-Rust RFC 6716 Opus codec), plus RFC 6184 H.264 RTP bridging.
+
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Instant;
+
+use opus_pure::{Application, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder};
+use rand::Rng;
+use str0m::crypto::Fingerprint;
+use str0m::format::Codec;
+use str0m::media::{MediaKind, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RtpWrite, SeqNo, Ssrc};
+use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig, RtcError};
+use thiserror::Error;
+
+use crate::media::{
+    AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES_20MS, AUDIO_SAMPLE_RATE_HZ, AudioFramePcm,
+    TurnCredentials, VideoCodec, VideoFrameEncoded,
+};
+use crate::signaling::{
+    CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError, decode_any,
+};
+use crate::turn::TurnClient;
+use crate::video_rtp::{H264Depacketizer, packetize_h264_annex_b};
+use crate::{CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError};
+
+const PT_H264_DYNAMIC: u8 = 100;
+const MAX_RX_AUDIO_FRAMES: usize = 25;
+const MAX_RX_VIDEO_FRAMES: usize = 15;
+const OPUS_TARGET_BITRATE_BPS: i32 = 32_000;
+
+#[derive(Debug, Error)]
+pub enum LiveSessionError {
+    #[error("invalid RTC configuration: {0}")]
+    Config(#[from] RtcConfigError),
+    #[error("signaling error: {0}")]
+    Signal(#[from] SignalError),
+    #[error("invalid call state for operation: {0:?}")]
+    InvalidState(RtcCallState),
+    #[error("UDP socket bind/IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("WebRTC engine error: {0}")]
+    Rtc(#[from] RtcError),
+    #[error("Opus codec error: {0}")]
+    Opus(String),
+    #[error("invalid PCM frame (expected 48 kHz mono 960 samples)")]
+    InvalidPcmFrame,
+    #[error("invalid video frame payload")]
+    InvalidVideoFrame,
+}
+
+/// Snapshot returned by [`LiveCallSession::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePollResult {
+    pub state: RtcCallState,
+    pub media_linked: bool,
+    pub outgoing_signals: Vec<String>,
+    pub sas_code: Option<String>,
+    pub remote_ufrag: String,
+    pub remote_dtls_fp_hex: String,
+    pub remote_candidate_count: usize,
+    pub audio_tx_frames: u64,
+    pub audio_rx_frames: u64,
+    pub video_tx_frames: u64,
+    pub video_rx_frames: u64,
+}
+
+/// Live 1:1 WebRTC media + signaling session combining [`RtcCallHandle`],
+/// `str0m::Rtc` (Direct API), non-blocking UDP/TURN transport, pure-Rust Opus,
+/// and RFC 6184 H.264 RTP packetization.
+pub struct LiveCallSession {
+    handle: RtcCallHandle,
+    rtc: Rtc,
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    local_ufrag: String,
+    local_pwd: String,
+    local_dtls_fp_hex: String,
+    turn_client: Option<TurnClient>,
+    is_caller: Option<bool>,
+    dtls_configured: bool,
+    media_declared: bool,
+    media_linked: bool,
+    local_host_candidate_emitted: bool,
+    local_relay_candidate_emitted: bool,
+    pending_outgoing_signals: VecDeque<String>,
+    pending_remote_candidates: Vec<IceCandidateFrame>,
+    next_timeout: Option<Instant>,
+    opus_encoder: OpusEncoder,
+    opus_decoder: OpusDecoder,
+    h264_depacketizer: H264Depacketizer,
+    rx_audio_queue: VecDeque<Vec<i16>>,
+    rx_video_queue: VecDeque<VideoFrameEncoded>,
+    audio_mid: Mid,
+    video_mid: Mid,
+    pt_opus: Pt,
+    pt_h264: Pt,
+    audio_tx_ssrc: Option<Ssrc>,
+    video_tx_ssrc: Option<Ssrc>,
+    audio_seq: u64,
+    audio_rtp_ts: u32,
+    video_seq: u64,
+    audio_tx_frames: u64,
+    audio_rx_frames: u64,
+    video_tx_frames: u64,
+    video_rx_frames: u64,
+}
+
+impl LiveCallSession {
+    /// Construct a new live session bound to an ephemeral UDP port on the discovered local IP
+    /// (or `127.0.0.1` when no non-loopback route exists).
+    pub fn new(
+        config: RtcCallConfig,
+        turn_credentials: Option<TurnCredentials>,
+    ) -> Result<Self, LiveSessionError> {
+        Self::new_with_bind_ip(config, turn_credentials, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    }
+
+    /// Construct a new live session bound to an explicit local IP (useful for loopback tests).
+    pub fn new_with_bind_ip(
+        config: RtcCallConfig,
+        turn_credentials: Option<TurnCredentials>,
+        bind_ip: IpAddr,
+    ) -> Result<Self, LiveSessionError> {
+        let handle = RtcCallHandle::new(config.clone())?;
+
+        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+        socket.set_nonblocking(true)?;
+        let bound_addr = socket.local_addr()?;
+        let effective_ip = if bound_addr.ip().is_unspecified() {
+            discover_local_ipv4()
+        } else {
+            bound_addr.ip()
+        };
+        let local_addr = SocketAddr::new(effective_ip, bound_addr.port());
+
+        let local_ufrag = random_alnum(8);
+        let local_pwd = random_alnum(24);
+
+        let mut rtc_cfg = RtcConfig::new()
+            .set_local_ice_credentials(str0m::ice::IceCreds {
+                ufrag: local_ufrag.clone(),
+                pass: local_pwd.clone(),
+            })
+            .set_rtp_mode(true);
+        rtc_cfg.codec_config().clear();
+        rtc_cfg.codec_config().enable_opus(true, false);
+        rtc_cfg
+            .codec_config()
+            .add_h264(Pt::new_with_value(PT_H264_DYNAMIC), None, true, 0x42e01f);
+
+        let mut rtc = rtc_cfg.build(Instant::now());
+        let fp_bytes = rtc.direct_api().local_dtls_fingerprint().bytes.clone();
+        let local_dtls_fp_hex = hex_lower(&fp_bytes);
+
+        if !config.requires_turn_relay() {
+            let host_cand = Candidate::host(local_addr, "udp").map_err(RtcError::Ice)?;
+            rtc.add_local_candidate(host_cand);
+        }
+
+        let turn_client = TurnClient::from_config(
+            &config.preferred_ice_servers(),
+            turn_credentials.as_ref(),
+        );
+
+        let mut opus_encoder = OpusEncoder::new(
+            AUDIO_SAMPLE_RATE_HZ as i32,
+            AUDIO_CHANNELS as usize,
+            Application::Voip,
+        )
+        .map_err(|e| LiveSessionError::Opus(format!("encoder init: {e}")))?;
+        opus_encoder.bitrate_bps = OPUS_TARGET_BITRATE_BPS;
+
+        let opus_decoder = OpusDecoder::new(
+            AUDIO_SAMPLE_RATE_HZ as i32,
+            AUDIO_CHANNELS as usize,
+        )
+        .map_err(|e| LiveSessionError::Opus(format!("decoder init: {e}")))?;
+
+        let pt_opus = rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Opus)
+            .map(|p| p.pt())
+            .unwrap_or_else(|| Pt::new_with_value(111));
+        let pt_h264 = Pt::new_with_value(PT_H264_DYNAMIC);
+
+        let mut session = Self {
+            handle,
+            rtc,
+            socket,
+            local_addr,
+            local_ufrag,
+            local_pwd,
+            local_dtls_fp_hex,
+            turn_client,
+            is_caller: None,
+            dtls_configured: false,
+            media_declared: false,
+            media_linked: false,
+            local_host_candidate_emitted: false,
+            local_relay_candidate_emitted: false,
+            pending_outgoing_signals: VecDeque::new(),
+            pending_remote_candidates: Vec::new(),
+            next_timeout: None,
+            opus_encoder,
+            opus_decoder,
+            h264_depacketizer: H264Depacketizer::default(),
+            rx_audio_queue: VecDeque::with_capacity(MAX_RX_AUDIO_FRAMES),
+            rx_video_queue: VecDeque::with_capacity(MAX_RX_VIDEO_FRAMES),
+            audio_mid: Mid::from("aud"),
+            video_mid: Mid::from("vid"),
+            pt_opus,
+            pt_h264,
+            audio_tx_ssrc: None,
+            video_tx_ssrc: None,
+            audio_seq: 1,
+            audio_rtp_ts: 0,
+            video_seq: 1,
+            audio_tx_frames: 0,
+            audio_rx_frames: 0,
+            video_tx_frames: 0,
+            video_rx_frames: 0,
+        };
+        session.drain_rtc(Instant::now());
+        Ok(session)
+    }
+
+    pub fn local_dtls_fingerprint_hex(&self) -> &str {
+        &self.local_dtls_fp_hex
+    }
+
+    pub fn local_ice_ufrag(&self) -> &str {
+        &self.local_ufrag
+    }
+
+    pub fn local_ice_pwd(&self) -> &str {
+        &self.local_pwd
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn state(&self) -> RtcCallState {
+        self.handle.state()
+    }
+
+    pub fn is_media_linked(&self) -> bool {
+        self.media_linked
+    }
+
+    pub fn sas_code(&self) -> Option<String> {
+        self.handle.sas_code()
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.handle.set_muted(muted);
+    }
+
+    pub fn set_video_enabled(&mut self, enabled: bool) {
+        self.handle.set_video_enabled(enabled);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.handle.is_muted()
+    }
+
+    pub fn is_video_enabled(&self) -> bool {
+        self.handle.is_video_enabled()
+    }
+
+    /// Initiate an outgoing call and return the encoded `NHCALL1:O|...` wire string.
+    pub fn start_outgoing(
+        &mut self,
+        call_id: String,
+        now_unix_s: u64,
+        video: bool,
+    ) -> Result<String, LiveSessionError> {
+        let offer = self.handle.start_outgoing(
+            call_id,
+            now_unix_s,
+            video,
+            self.local_ufrag.clone(),
+            self.local_dtls_fp_hex.clone(),
+        )?;
+        self.is_caller = Some(true);
+        let wire = offer.encode()?;
+        self.queue_local_candidates(now_unix_s);
+        Ok(wire)
+    }
+
+    /// Accept an incoming call currently in [`RtcCallState::Ringing`], returning the `NHCALL1:A|...` wire string.
+    pub fn accept_incoming(
+        &mut self,
+        now_unix_s: u64,
+        accept_video: bool,
+    ) -> Result<String, LiveSessionError> {
+        let answer = self.handle.accept_incoming(
+            now_unix_s,
+            accept_video,
+            self.local_ufrag.clone(),
+            self.local_dtls_fp_hex.clone(),
+        )?;
+        self.is_caller = Some(false);
+        let wire = answer.encode()?;
+        self.queue_local_candidates(now_unix_s);
+        self.try_configure_transport(Instant::now());
+        Ok(wire)
+    }
+
+    /// Apply a remote `NHCALL1:` frame or ICE candidate wire string.
+    /// Returns any immediate signaling responses (such as `Ringing` or queued `NHCALL1:C|` candidates).
+    pub fn apply_signal(
+        &mut self,
+        wire: &str,
+        now_unix_s: u64,
+    ) -> Result<Vec<String>, LiveSessionError> {
+        let signal = decode_any(wire, now_unix_s)?;
+        match signal {
+            CallSignal::Frame(frame) => {
+                let transition = self.handle.apply_remote_frame(&frame);
+                match transition {
+                    CallTransition::IncomingOffer => {
+                        self.is_caller = Some(false);
+                        if let Some(ringing) = self.handle.build_ringing(now_unix_s) {
+                            if let Ok(r_wire) = ringing.encode() {
+                                self.pending_outgoing_signals.push_back(r_wire);
+                            }
+                        }
+                    }
+                    CallTransition::Answered => {
+                        // Re-emit local candidates once upon Answer so DarkIRC ordering
+                        // races prior to Answer cannot strand the callee without a candidate.
+                        self.local_host_candidate_emitted = false;
+                        self.local_relay_candidate_emitted = false;
+                        self.queue_local_candidates(now_unix_s);
+                        self.try_configure_transport(Instant::now());
+                    }
+                    CallTransition::EndedByPeer | CallTransition::RejectedByPeer => {
+                        self.media_linked = false;
+                    }
+                    CallTransition::RemoteRinging | CallTransition::Ignored => {}
+                }
+            }
+            CallSignal::Candidate(cand) => {
+                if self.handle.add_remote_candidate(cand.clone()).is_ok() {
+                    self.pending_remote_candidates.push(cand);
+                    self.try_configure_transport(Instant::now());
+                }
+            }
+        }
+        Ok(self.take_outgoing_signals())
+    }
+
+    /// Push a 20 ms 48 kHz mono PCM frame (960 `i16` samples) for Opus encoding & SRTP transmission.
+    pub fn push_pcm_20ms(
+        &mut self,
+        samples: &[i16],
+        _timestamp_ms: u64,
+    ) -> Result<(), LiveSessionError> {
+        let frame = AudioFramePcm {
+            sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            channels: AUDIO_CHANNELS,
+            timestamp_ms: 0,
+            samples: samples.to_vec(),
+        };
+        if !frame.is_valid_20ms_opus_input() {
+            return Err(LiveSessionError::InvalidPcmFrame);
+        }
+        if !self.media_linked {
+            return Ok(());
+        }
+        let ssrc = match self.audio_tx_ssrc {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+
+        let pcm_to_encode: Vec<i16>;
+        let pcm_slice: &[i16] = if self.handle.is_muted() {
+            pcm_to_encode = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
+            &pcm_to_encode
+        } else {
+            samples
+        };
+
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let n = self
+            .opus_encoder
+            .encode_s16(pcm_slice, AUDIO_FRAME_SAMPLES_20MS, &mut packet)
+            .map_err(|e| LiveSessionError::Opus(format!("encode: {e}")))?;
+        packet.truncate(n);
+
+        let now = Instant::now();
+        let seq = SeqNo::from(self.audio_seq);
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let ts = self.audio_rtp_ts;
+        self.audio_rtp_ts = self.audio_rtp_ts.wrapping_add(AUDIO_FRAME_SAMPLES_20MS as u32);
+
+        {
+            let mut direct = self.rtc.direct_api();
+            if let Some(stream) = direct.stream_tx(&ssrc) {
+                stream.write_rtp(RtpWrite::new(self.pt_opus, seq, ts, now, packet));
+                self.audio_tx_frames += 1;
+            }
+        }
+        self.drain_rtc(now);
+        Ok(())
+    }
+
+    /// Pop the next decoded 20 ms 48 kHz mono PCM frame (960 `i16` samples), if any.
+    pub fn pop_pcm_20ms(&mut self) -> Option<Vec<i16>> {
+        self.rx_audio_queue.pop_front()
+    }
+
+    /// Push an encoded H.264 Annex-B access unit for RFC 6184 RTP packetization & SRTP send.
+    pub fn push_encoded_video(&mut self, frame: VideoFrameEncoded) -> Result<(), LiveSessionError> {
+        if frame.codec != VideoCodec::H264 || frame.payload.is_empty() {
+            return Err(LiveSessionError::InvalidVideoFrame);
+        }
+        if !self.media_linked || !self.handle.is_video_enabled() {
+            return Ok(());
+        }
+        let ssrc = match self.video_tx_ssrc {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let chunks = packetize_h264_annex_b(&frame.payload);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        for chunk in chunks {
+            let seq = SeqNo::from(self.video_seq);
+            self.video_seq = self.video_seq.wrapping_add(1);
+            let mut direct = self.rtc.direct_api();
+            if let Some(stream) = direct.stream_tx(&ssrc) {
+                stream.write_rtp(
+                    RtpWrite::new(
+                        self.pt_h264,
+                        seq,
+                        frame.timestamp_90khz,
+                        now,
+                        chunk.payload,
+                    )
+                    .marker(chunk.marker),
+                );
+            }
+        }
+        self.video_tx_frames += 1;
+        self.drain_rtc(now);
+        Ok(())
+    }
+
+    /// Pop the next reconstructed remote H.264 Annex-B access unit, if any.
+    pub fn pop_encoded_video(&mut self) -> Option<VideoFrameEncoded> {
+        self.rx_video_queue.pop_front()
+    }
+
+    /// Drive UDP receive, TURN control/indications, and `str0m` timeouts/events.
+    pub fn poll(&mut self, now_unix_s: u64) -> LivePollResult {
+        let now = Instant::now();
+        let mut buf = [0u8; 2048];
+        for _ in 0..64 {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    let pkt = &buf[..n];
+                    let handled_by_turn = if let Some(turn) = self.turn_client.as_mut() {
+                        match turn.handle_packet(source, pkt) {
+                            Some(Ok((peer, inner))) => {
+                                let dest = turn.relayed_addr().unwrap_or(self.local_addr);
+                                if let Ok(contents) = inner.as_slice().try_into() {
+                                    let _ = self.rtc.handle_input(Input::Receive(
+                                        now,
+                                        Receive {
+                                            proto: Protocol::Udp,
+                                            source: peer,
+                                            destination: dest,
+                                            contents,
+                                        },
+                                    ));
+                                    self.drain_rtc(now);
+                                }
+                                true
+                            }
+                            Some(Err(new_relay)) => {
+                                if new_relay {
+                                    if let Some(relayed) = turn.relayed_addr() {
+                                        if let Ok(cand) =
+                                            Candidate::relayed(relayed, self.local_addr, "udp")
+                                        {
+                                            self.rtc.add_local_candidate(cand);
+                                            self.drain_rtc(now);
+                                        }
+                                        self.queue_local_candidates(now_unix_s);
+                                    }
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !handled_by_turn {
+                        if let Ok(contents) = pkt.try_into() {
+                            let _ = self.rtc.handle_input(Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: self.local_addr,
+                                    contents,
+                                },
+                            ));
+                            self.drain_rtc(now);
+                        }
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if let Some(turn) = self.turn_client.as_mut() {
+            let server = turn.server_addr();
+            for ctrl in turn.poll_control(now) {
+                let _ = self.socket.send_to(&ctrl, server);
+            }
+        }
+
+        if self.next_timeout.is_some_and(|t| now >= t) {
+            let _ = self.rtc.handle_input(Input::Timeout(now));
+            self.drain_rtc(now);
+        }
+
+        LivePollResult {
+            state: self.handle.state(),
+            media_linked: self.media_linked,
+            outgoing_signals: self.take_outgoing_signals(),
+            sas_code: self.handle.sas_code(),
+            remote_ufrag: self.handle.remote_ufrag().to_string(),
+            remote_dtls_fp_hex: self.handle.remote_dtls_fp_hex().to_string(),
+            remote_candidate_count: self.handle.remote_candidates().len(),
+            audio_tx_frames: self.audio_tx_frames,
+            audio_rx_frames: self.audio_rx_frames,
+            video_tx_frames: self.video_tx_frames,
+            video_rx_frames: self.video_rx_frames,
+        }
+    }
+
+    /// End or decline the call and emit `NHCALL1:H|...` or `NHCALL1:X|...`.
+    pub fn end(&mut self, now_unix_s: u64) -> Option<String> {
+        self.media_linked = false;
+        self.rtc.disconnect();
+        self.handle
+            .end_or_reject(now_unix_s)
+            .and_then(|frame| frame.encode().ok())
+    }
+
+    fn take_outgoing_signals(&mut self) -> Vec<String> {
+        self.pending_outgoing_signals.drain(..).collect()
+    }
+
+    fn queue_local_candidates(&mut self, now_unix_s: u64) {
+        let Some(call_id) = self.handle.call_id().map(str::to_string) else {
+            return;
+        };
+        let state = self.handle.state();
+        if !matches!(
+            state,
+            RtcCallState::Offering | RtcCallState::Connecting | RtcCallState::Active
+        ) {
+            return;
+        }
+        if !self.local_host_candidate_emitted && !self.handle.config().requires_turn_relay() {
+            let frame = IceCandidateFrame {
+                call_id: call_id.clone(),
+                unix_s: now_unix_s,
+                candidate_type: IceCandidateType::Host,
+                transport: IceTransport::Udp,
+                address: self.local_addr.ip(),
+                port: self.local_addr.port(),
+                ice_ufrag: self.local_ufrag.clone(),
+                ice_pwd: self.local_pwd.clone(),
+            };
+            if let Ok(wire) = frame.encode() {
+                self.pending_outgoing_signals.push_back(wire);
+                self.local_host_candidate_emitted = true;
+            }
+        }
+        if !self.local_relay_candidate_emitted {
+            if let Some(turn) = self.turn_client.as_ref() {
+                if let Some(relay_frame) =
+                    turn.build_relay_candidate(&call_id, now_unix_s, &self.local_ufrag, &self.local_pwd)
+                {
+                    if let Ok(wire) = relay_frame.encode() {
+                        self.pending_outgoing_signals.push_back(wire);
+                        self.local_relay_candidate_emitted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_configure_transport(&mut self, now: Instant) {
+        let Some(is_caller) = self.is_caller else {
+            return;
+        };
+        if !matches!(
+            self.handle.state(),
+            RtcCallState::Connecting | RtcCallState::Active
+        ) {
+            return;
+        }
+
+        // Add any queued remote ICE candidates into str0m.
+        let mut remote_creds: Option<(String, String)> = None;
+        for cand in self.pending_remote_candidates.drain(..) {
+            if !cand.ice_ufrag.is_empty() && !cand.ice_pwd.is_empty() {
+                remote_creds = Some((cand.ice_ufrag.clone(), cand.ice_pwd.clone()));
+            }
+            let addr = SocketAddr::new(cand.address, cand.port);
+            if let Some(turn) = self.turn_client.as_mut() {
+                if let Some(perm) = turn.build_create_permission(addr) {
+                    let _ = self.socket.send_to(&perm, turn.server_addr());
+                }
+            }
+            let str0m_cand = match cand.candidate_type {
+                IceCandidateType::Host => Candidate::host(addr, "udp"),
+                IceCandidateType::ServerReflexive => {
+                    Candidate::server_reflexive(addr, addr, "udp")
+                }
+                IceCandidateType::Relay => Candidate::relayed(addr, addr, "udp"),
+            };
+            if let Ok(c) = str0m_cand {
+                self.rtc.add_remote_candidate(c);
+            }
+        }
+
+        if !self.media_declared {
+            if let Some(call_id) = self.handle.call_id() {
+                let (c_aud, r_aud, c_vid, r_vid) = derive_ssrcs(call_id);
+                let (tx_aud, rx_aud, tx_vid, rx_vid) = if is_caller {
+                    (c_aud, r_aud, c_vid, r_vid)
+                } else {
+                    (r_aud, c_aud, r_vid, c_vid)
+                };
+                {
+                    let mut direct = self.rtc.direct_api();
+                    direct.declare_media(self.audio_mid, MediaKind::Audio);
+                    direct.declare_stream_tx(tx_aud, None, self.audio_mid, None);
+                    direct.expect_stream_rx(rx_aud, None, self.audio_mid, None);
+
+                    direct.declare_media(self.video_mid, MediaKind::Video);
+                    direct.declare_stream_tx(tx_vid, None, self.video_mid, None);
+                    direct.expect_stream_rx(rx_vid, None, self.video_mid, None);
+                }
+                self.audio_tx_ssrc = Some(tx_aud);
+                self.video_tx_ssrc = Some(tx_vid);
+                self.media_declared = true;
+            }
+        }
+
+        if !self.dtls_configured {
+            let remote_fp_hex = self.handle.remote_dtls_fp_hex().to_string();
+            let remote_ufrag = self.handle.remote_ufrag().to_string();
+            // Look up creds from any stored remote candidate with ice_pwd.
+            let stored_creds = remote_creds.or_else(|| {
+                self.handle
+                    .remote_candidates()
+                    .iter()
+                    .find(|c| !c.ice_ufrag.is_empty() && !c.ice_pwd.is_empty())
+                    .map(|c| (c.ice_ufrag.clone(), c.ice_pwd.clone()))
+            });
+            if let (Some(fp_bytes), Some((ufrag, pass))) =
+                (parse_hex_32(&remote_fp_hex), stored_creds)
+            {
+                let effective_ufrag = if remote_ufrag.is_empty() {
+                    ufrag
+                } else {
+                    remote_ufrag
+                };
+                let mut direct = self.rtc.direct_api();
+                direct.set_ice_lite(false);
+                direct.set_ice_controlling(is_caller);
+                direct.set_remote_ice_credentials(str0m::ice::IceCreds {
+                    ufrag: effective_ufrag,
+                    pass,
+                });
+                direct.set_remote_fingerprint(Fingerprint {
+                    hash_func: "sha-256".to_string(),
+                    bytes: fp_bytes,
+                });
+                if direct.start_dtls(is_caller).is_ok() {
+                    self.dtls_configured = true;
+                }
+            }
+        }
+
+        let _ = self.rtc.handle_input(Input::Timeout(now));
+        self.drain_rtc(now);
+    }
+
+    fn drain_rtc(&mut self, _now: Instant) {
+        loop {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(t)) => {
+                    self.next_timeout = Some(t);
+                    break;
+                }
+                Ok(Output::Transmit(tx)) => {
+                    let sent_via_turn = if let Some(turn) = self.turn_client.as_ref() {
+                        if let Some(relayed) = turn.relayed_addr() {
+                            if tx.source == relayed || self.handle.config().requires_turn_relay() {
+                                let ind = turn.wrap_send_indication(tx.destination, &tx.contents);
+                                let _ = self.socket.send_to(&ind, turn.server_addr());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !sent_via_turn {
+                        let _ = self.socket.send_to(&tx.contents, tx.destination);
+                    }
+                }
+                Ok(Output::Event(ev)) => match ev {
+                    Event::Connected => {
+                        self.media_linked = true;
+                        self.handle.mark_media_connected();
+                    }
+                    Event::RtpPacket(pkt) => {
+                        if pkt.header.payload_type == self.pt_opus {
+                            let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
+                            if let Ok(samples) = self.opus_decoder.decode_s16(
+                                &pkt.payload,
+                                AUDIO_FRAME_SAMPLES_20MS,
+                                &mut pcm,
+                            ) {
+                                if samples > 0 {
+                                    pcm.truncate(samples);
+                                    if self.rx_audio_queue.len() >= MAX_RX_AUDIO_FRAMES {
+                                        self.rx_audio_queue.pop_front();
+                                    }
+                                    self.rx_audio_queue.push_back(pcm);
+                                    self.audio_rx_frames += 1;
+                                }
+                            }
+                        } else if pkt.header.payload_type == self.pt_h264 {
+                            if let Some(frame) = self.h264_depacketizer.push_rtp(
+                                pkt.header.timestamp,
+                                pkt.header.marker,
+                                &pkt.payload,
+                            ) {
+                                if self.rx_video_queue.len() >= MAX_RX_VIDEO_FRAMES {
+                                    self.rx_video_queue.pop_front();
+                                }
+                                self.rx_video_queue.push_back(frame);
+                                self.video_rx_frames += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn derive_ssrcs(call_id: &str) -> (Ssrc, Ssrc, Ssrc, Ssrc) {
+    let bytes = call_id.as_bytes();
+    let mut a = [0u8; 4];
+    let mut b = [0u8; 4];
+    for i in 0..4 {
+        a[i] = bytes.get(i).copied().unwrap_or(0x11);
+        b[i] = bytes.get(i + 4).copied().unwrap_or(0x22);
+    }
+    let c_aud = u32::from_be_bytes(a) | 1;
+    let mut r_aud = u32::from_be_bytes(b) | 1;
+    if r_aud == c_aud {
+        r_aud ^= 0x0101_0100;
+    }
+    let c_vid = c_aud.wrapping_add(0x1111_1110) | 1;
+    let r_vid = r_aud.wrapping_add(0x2222_2220) | 1;
+    (c_aud.into(), r_aud.into(), c_vid.into(), r_vid.into())
+}
+
+fn discover_local_ipv4() -> IpAddr {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        // Non-sending UDP connect lets the OS select the outbound LAN interface IP.
+        if sock.connect("192.0.2.1:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if !addr.ip().is_unspecified() {
+                    return addr.ip();
+                }
+            }
+        }
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn random_alnum(len: usize) -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| {
+            let idx = rng.gen_range(0..CHARS.len());
+            CHARS[idx] as char
+        })
+        .collect()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn parse_hex_32(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() != 64 || hex.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32);
+    let bytes = hex.as_bytes();
+    for i in (0..64).step_by(2) {
+        let s = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RtcIcePolicy, RtcMediaKind};
+    use std::time::Duration;
+
+    #[test]
+    fn opus_pure_48khz_mono_20ms_sine_roundtrip() {
+        let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
+        enc.bitrate_bps = 32_000;
+        let mut dec = OpusDecoder::new(48_000, 1).unwrap();
+
+        // Warm up 5 frames of 440 Hz sine wave at 48 kHz mono.
+        let mut last_energy = 0.0f64;
+        for frame_idx in 0..5 {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES_20MS);
+            for i in 0..AUDIO_FRAME_SAMPLES_20MS {
+                let sample_idx = frame_idx * AUDIO_FRAME_SAMPLES_20MS + i;
+                let t = sample_idx as f64 / 48_000.0;
+                let val = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 12_000.0;
+                pcm.push(val as i16);
+            }
+            let mut pkt = vec![0u8; MAX_PACKET_BYTES];
+            let n = enc.encode_s16(&pcm, AUDIO_FRAME_SAMPLES_20MS, &mut pkt).unwrap();
+            assert!(n > 2);
+            let mut out = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
+            let decoded_samples = dec.decode_s16(&pkt[..n], AUDIO_FRAME_SAMPLES_20MS, &mut out).unwrap();
+            assert_eq!(decoded_samples, AUDIO_FRAME_SAMPLES_20MS);
+            last_energy = out.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+                / AUDIO_FRAME_SAMPLES_20MS as f64;
+        }
+        assert!(last_energy > 1000.0, "expected audible sine energy, got {last_energy}");
+    }
+
+    #[test]
+    fn two_live_sessions_connect_and_exchange_audio_and_video() {
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioVideo,
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ice_servers: Vec::new(),
+            disable_direct_connection: false,
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
+        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
+
+        assert_eq!(caller.local_dtls_fingerprint_hex().len(), 64);
+        assert_ne!(caller.local_dtls_fingerprint_hex(), "00".repeat(32));
+
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 1. Caller creates Offer + Host ICE candidate
+        let offer_wire = caller.start_outgoing("0011223344556677".into(), now_s, true).unwrap();
+        let caller_poll = caller.poll(now_s);
+        assert_eq!(caller_poll.outgoing_signals.len(), 1);
+        let caller_cand_wire = caller_poll.outgoing_signals[0].clone();
+
+        // 2. Callee receives Offer + Candidate, accepts with video, sends Answer + Host ICE candidate
+        let ringing_sigs = callee.apply_signal(&offer_wire, now_s).unwrap();
+        assert_eq!(ringing_sigs.len(), 1);
+        assert!(ringing_sigs[0].starts_with("NHCALL1:R|"));
+        let _ = callee.apply_signal(&caller_cand_wire, now_s).unwrap();
+
+        let answer_wire = callee.accept_incoming(now_s, true).unwrap();
+        let callee_poll = callee.poll(now_s);
+        assert_eq!(callee_poll.outgoing_signals.len(), 1);
+        let callee_cand_wire = callee_poll.outgoing_signals[0].clone();
+
+        // 3. Caller applies Answer + Candidate
+        let _ = caller.apply_signal(&ringing_sigs[0], now_s).unwrap();
+        let _ = caller.apply_signal(&answer_wire, now_s).unwrap();
+        let _ = caller.apply_signal(&callee_cand_wire, now_s).unwrap();
+
+        // 4. Drive ICE + DTLS-SRTP handshake to Connected on both peers
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let p1 = caller.poll(now_s);
+            let p2 = callee.poll(now_s);
+            if p1.media_linked && p2.media_linked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(caller.is_media_linked(), "caller media must link");
+        assert!(callee.is_media_linked(), "callee media must link");
+        assert!(caller.sas_code().is_some());
+        assert_eq!(caller.sas_code(), callee.sas_code());
+
+        // 5. Exchange 48 kHz mono 20 ms Opus audio frames
+        for idx in 0..8u64 {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES_20MS);
+            for i in 0..AUDIO_FRAME_SAMPLES_20MS {
+                let t = ((idx as usize * AUDIO_FRAME_SAMPLES_20MS) + i) as f64 / 48_000.0;
+                pcm.push(((2.0 * std::f64::consts::PI * 520.0 * t).sin() * 14_000.0) as i16);
+            }
+            caller.push_pcm_20ms(&pcm, idx * 20).unwrap();
+            let _ = caller.poll(now_s);
+            let _ = callee.poll(now_s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut rx_pcm_frames = Vec::new();
+        for _ in 0..40 {
+            let _ = caller.poll(now_s);
+            let _ = callee.poll(now_s);
+            while let Some(frame) = callee.pop_pcm_20ms() {
+                rx_pcm_frames.push(frame);
+            }
+            if rx_pcm_frames.len() >= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !rx_pcm_frames.is_empty(),
+            "callee should decode received Opus audio frames"
+        );
+        let last_rx = rx_pcm_frames.last().unwrap();
+        assert_eq!(last_rx.len(), AUDIO_FRAME_SAMPLES_20MS);
+        let energy: f64 = last_rx.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+            / AUDIO_FRAME_SAMPLES_20MS as f64;
+        assert!(energy > 100.0, "expected non-silent decoded audio, energy={energy}");
+
+        // 6. Exchange H.264 IDR frame > 2500 bytes (FU-A fragmented)
+        let mut big_idr = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65];
+        for i in 0..3000u32 {
+            big_idr.push(((i * 7 + 3) & 0xFF) as u8);
+        }
+        let tx_video = VideoFrameEncoded {
+            codec: VideoCodec::H264,
+            keyframe: true,
+            timestamp_90khz: 90_000,
+            payload: big_idr.clone(),
+        };
+        caller.push_encoded_video(tx_video).unwrap();
+        let mut rx_video = None;
+        for _ in 0..60 {
+            let _ = caller.poll(now_s);
+            let _ = callee.poll(now_s);
+            if let Some(vf) = callee.pop_encoded_video() {
+                rx_video = Some(vf);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rx_video = rx_video.expect("callee should receive fragmented H.264 IDR");
+        assert!(rx_video.keyframe);
+        assert_eq!(rx_video.codec, VideoCodec::H264);
+        assert_eq!(rx_video.payload, big_idr);
+
+        // 7. End call cleanly
+        let hangup = caller.end(now_s).unwrap();
+        let _ = callee.apply_signal(&hangup, now_s).unwrap();
+        assert_eq!(caller.state(), RtcCallState::Ended);
+        assert_eq!(callee.state(), RtcCallState::Ended);
+    }
+}

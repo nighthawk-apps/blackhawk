@@ -1727,9 +1727,6 @@ pub fn chacha_decrypt_dm(
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid UTF8".into()))
 }
 
-#[cfg(feature = "rtc")]
-pub use blackhawk_rtc;
-
 pub use nhid::{
     derive_nh_identity, format_contact_card, nhid_root_from_wallet_mnemonic, parse_contact_card,
     safety_number_for_nhids, ContactCardExport, NhIdentity, ParsedContactCard,

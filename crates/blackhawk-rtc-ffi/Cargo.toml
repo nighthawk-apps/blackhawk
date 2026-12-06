@@ -1,0 +1,31 @@
+[package]
+name = "blackhawk-rtc-ffi"
+version = "0.4.3"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Isolated UniFFI cdylib/staticlib bindings for blackhawk-rtc live 1:1 calls."
+repository = "https://github.com/nighthawk-apps/blackhawk"
+homepage = "https://nighthawkapps.com"
+publish = false
+
+[lib]
+name = "blackhawk_rtc"
+crate-type = ["lib", "cdylib", "staticlib"]
+doctest = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+blackhawk-rtc = { path = "../blackhawk-rtc", version = "0.4.3" }
+log = "0.4"
+thiserror = "2"
+uniffi = { version = "0.32.2", features = ["scaffolding-ffi-buffer-fns", "cli"] }
+
+[build-dependencies]
+uniffi = { version = "0.32.2", features = ["build", "scaffolding-ffi-buffer-fns"] }
+
+[lints.rust]
+warnings = "deny"
