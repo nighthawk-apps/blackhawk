@@ -919,6 +919,7 @@ pub(super) async fn run_darkirc_daemon(
     // suspensions that drop sockets can recover without a full daemon restart.
     // Failed sync steps always retry (do not park in the monitor loop).
     let mut logged_waiting = false;
+    let mut peer_wait_ticks: u64 = 0;
     loop {
         if this_daemon_should_exit(generation) {
             break;
@@ -926,9 +927,21 @@ pub(super) async fn run_darkirc_daemon(
 
         if !p2p.is_connected() {
             set_phase(PHASE_WAITING_FOR_PEERS);
+            peer_wait_ticks = peer_wait_ticks.saturating_add(1);
             if !logged_waiting {
                 tracing::info!("darkirc daemon waiting for P2P peers...");
                 logged_waiting = true;
+            }
+            // Mobile radios and Doze can stall outbound dials; re-notify seed
+            // sync periodically so we do not sit at 0 peers until a full restart.
+            if peer_wait_ticks > 0 && peer_wait_ticks % 25 == 0 {
+                tracing::info!(
+                    "darkirc: nudging seed discovery ({}s without peers)",
+                    peer_wait_ticks
+                );
+                p2p.clone().seed().await;
+                p2p.clone().reload().await;
+                publish_outbound_slots();
             }
             // `is_connected` is a cheap local check; poll it often so sync
             // starts as soon as the first channel is up.
@@ -936,6 +949,7 @@ pub(super) async fn run_darkirc_daemon(
             continue;
         }
         logged_waiting = false;
+        peer_wait_ticks = 0;
 
         set_phase(PHASE_STATIC_SYNC);
         tracing::info!("darkirc daemon connected, waiting for static sync...");

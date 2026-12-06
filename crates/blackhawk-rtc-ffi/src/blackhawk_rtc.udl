@@ -97,5 +97,7 @@ interface CallEngine {
 
     RtcPollResult poll(u64 now_unix_s);
 
+    sequence<string> regather_ice(u64 now_unix_s);
+
     string? end(u64 now_unix_s);
 };

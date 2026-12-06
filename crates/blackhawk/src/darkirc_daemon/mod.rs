@@ -398,6 +398,20 @@ pub fn darkirc_outbound_slots() -> String {
     format_outbound_slots_json(connected, handshake)
 }
 
+/// Re-trigger lilith seed sync + outbound session reload (Kotlin/Swift reconnect nudge).
+pub fn darkirc_nudge_peers() {
+    crate::block_on(async {
+        let p2p = P2P.read().await.clone();
+        let Some(p2p) = p2p else {
+            return;
+        };
+        tracing::info!("darkirc: explicit peer-discovery nudge from UI");
+        p2p.clone().seed().await;
+        p2p.clone().reload().await;
+        publish_outbound_slots();
+    });
+}
+
 pub(super) fn publish_outbound_slots() {
     let json = darkirc_outbound_slots();
     let Some(dir) = current_datastore_path() else {

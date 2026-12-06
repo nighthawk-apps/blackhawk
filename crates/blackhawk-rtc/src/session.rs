@@ -13,7 +13,7 @@ use str0m::format::Codec;
 use str0m::media::{MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{RtpWrite, SeqNo, Ssrc};
-use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig, RtcError};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
 use thiserror::Error;
 
 use crate::media::{
@@ -82,6 +82,7 @@ pub struct LiveCallSession {
     turn_client: Option<TurnClient>,
     is_caller: Option<bool>,
     dtls_configured: bool,
+    dtls_connected: bool,
     media_declared: bool,
     media_linked: bool,
     local_host_candidate_emitted: bool,
@@ -200,6 +201,7 @@ impl LiveCallSession {
             turn_client,
             is_caller: None,
             dtls_configured: false,
+            dtls_connected: false,
             media_declared: false,
             media_linked: false,
             local_host_candidate_emitted: false,
@@ -556,6 +558,48 @@ impl LiveCallSession {
         }
     }
 
+    /// Re-emit local ICE/TURN candidates and refresh TURN permissions after a brief
+    /// network or DarkIRC interruption without resetting the active call or DTLS state.
+    pub fn regather_ice(&mut self, now_unix_s: u64) -> Vec<String> {
+        if !matches!(
+            self.handle.state(),
+            RtcCallState::Offering
+                | RtcCallState::Ringing
+                | RtcCallState::Connecting
+                | RtcCallState::Active
+        ) {
+            return Vec::new();
+        }
+        if !self.handle.config().requires_turn_relay() && !self.local_addr.ip().is_loopback() {
+            let new_ip = discover_local_ipv4();
+            if !new_ip.is_loopback() && new_ip != self.local_addr.ip() {
+                self.local_addr = SocketAddr::new(new_ip, self.local_addr.port());
+                if let Ok(cand) = Candidate::host(self.local_addr, "udp") {
+                    self.rtc.add_local_candidate(cand);
+                }
+            }
+        }
+        if let Some(turn) = self.turn_client.as_mut() {
+            turn.trigger_regather();
+            let peer_addrs: Vec<SocketAddr> = self
+                .handle
+                .remote_candidates()
+                .iter()
+                .map(|c| SocketAddr::new(c.address, c.port))
+                .collect();
+            for addr in peer_addrs {
+                if let Some(perm) = turn.build_create_permission(addr) {
+                    let _ = self.socket.send_to(&perm, turn.server_addr());
+                }
+            }
+        }
+        self.local_host_candidate_emitted = false;
+        self.local_relay_candidate_emitted = false;
+        self.queue_local_candidates(now_unix_s);
+        self.try_configure_transport(Instant::now());
+        self.take_outgoing_signals()
+    }
+
     /// End or decline the call and emit `NHCALL1:H|...` or `NHCALL1:X|...`.
     pub fn end(&mut self, now_unix_s: u64) -> Option<String> {
         self.media_linked = false;
@@ -738,9 +782,21 @@ impl LiveCallSession {
                 }
                 Ok(Output::Event(ev)) => match ev {
                     Event::Connected => {
+                        self.dtls_connected = true;
                         self.media_linked = true;
                         self.handle.mark_media_connected();
                     }
+                    Event::IceConnectionStateChange(ice_state) => match ice_state {
+                        IceConnectionState::Disconnected => {
+                            self.media_linked = false;
+                        }
+                        IceConnectionState::Connected | IceConnectionState::Completed => {
+                            if self.dtls_connected {
+                                self.media_linked = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     Event::RtpPacket(pkt) => {
                         if pkt.header.payload_type == self.pt_opus {
                             let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
@@ -1002,5 +1058,68 @@ mod tests {
         let _ = callee.apply_signal(&hangup, now_s).unwrap();
         assert_eq!(caller.state(), RtcCallState::Ended);
         assert_eq!(callee.state(), RtcCallState::Ended);
+    }
+
+    #[test]
+    fn regather_ice_reemits_candidates_without_resetting_active_call() {
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ice_servers: Vec::new(),
+            disable_direct_connection: false,
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
+        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
+
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let offer_wire = caller.start_outgoing("0011223344556688".into(), now_s, false).unwrap();
+        let caller_cand = caller.poll(now_s).outgoing_signals.into_iter().next().unwrap();
+
+        let _ = callee.apply_signal(&offer_wire, now_s).unwrap();
+        let _ = callee.apply_signal(&caller_cand, now_s).unwrap();
+        let answer_wire = callee.accept_incoming(now_s, false).unwrap();
+        let callee_cand = callee.poll(now_s).outgoing_signals.into_iter().next().unwrap();
+
+        let _ = caller.apply_signal(&answer_wire, now_s).unwrap();
+        let _ = caller.apply_signal(&callee_cand, now_s).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let p1 = caller.poll(now_s);
+            let p2 = callee.poll(now_s);
+            if p1.media_linked && p2.media_linked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(caller.is_media_linked());
+        assert!(callee.is_media_linked());
+        let initial_sas = caller.sas_code();
+        assert!(initial_sas.is_some());
+
+        let regathered = caller.regather_ice(now_s + 5);
+        assert!(!regathered.is_empty());
+        assert!(regathered[0].starts_with("NHCALL1:C|"));
+        assert_eq!(caller.state(), RtcCallState::Active);
+        assert_eq!(caller.sas_code(), initial_sas);
+        let _ = callee.apply_signal(&regathered[0], now_s + 5).unwrap();
+
+        let pcm = vec![900i16; AUDIO_FRAME_SAMPLES_20MS];
+        caller.push_pcm_20ms(&pcm, 0).unwrap();
+        let mut got_audio = false;
+        for _ in 0..40 {
+            let _ = caller.poll(now_s + 5);
+            let _ = callee.poll(now_s + 5);
+            if callee.pop_pcm_20ms().is_some() {
+                got_audio = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_audio);
     }
 }

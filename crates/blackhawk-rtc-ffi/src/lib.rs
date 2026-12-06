@@ -281,6 +281,10 @@ impl CallEngine {
         self.lock_inner().end(now_unix_s)
     }
 
+    pub fn regather_ice(&self, now_unix_s: u64) -> Vec<String> {
+        self.lock_inner().regather_ice(now_unix_s)
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, LiveCallSession> {
         self.inner
             .lock()
@@ -399,6 +403,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(rx_vid.unwrap().payload, idr.payload);
+        let initial_sas = caller.poll(now_s).sas_code;
+        let regathered = caller.regather_ice(now_s + 2);
+        assert!(!regathered.is_empty());
+        assert!(regathered[0].starts_with("NHCALL1:C|"));
+        assert!(caller.poll(now_s + 2).media_linked);
+        assert_eq!(caller.poll(now_s + 2).sas_code, initial_sas);
         assert!(caller.end(now_s).is_some());
     }
 }

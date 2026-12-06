@@ -79,9 +79,9 @@ pub enum DarkircTransport {
 
 #[cfg(feature = "darkirc")]
 pub use darkirc_daemon::{
-    clear_dm_contacts, configure_darkirc, darkirc_connection_phase, darkirc_outbound_slots,
-    darkirc_status, register_dm_contact, register_dm_contact_ex, send_chat_message, start_darkirc,
-    stop_darkirc, unregister_dm_contact,
+    clear_dm_contacts, configure_darkirc, darkirc_connection_phase, darkirc_nudge_peers,
+    darkirc_outbound_slots, darkirc_status, register_dm_contact, register_dm_contact_ex,
+    send_chat_message, start_darkirc, stop_darkirc, unregister_dm_contact,
 };
 
 // Fail-closed stubs when the `darkirc` feature is not compiled (default wallet-only build).
@@ -132,6 +132,9 @@ pub fn darkirc_connection_phase() -> String {
 pub fn darkirc_outbound_slots() -> String {
     "[]".to_string()
 }
+
+#[cfg(not(feature = "darkirc"))]
+pub fn darkirc_nudge_peers() {}
 
 #[cfg(not(feature = "darkirc"))]
 pub fn start_darkirc(

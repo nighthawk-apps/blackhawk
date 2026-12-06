@@ -173,6 +173,12 @@ impl TurnClient {
         self.relayed_addr
     }
 
+    pub(crate) fn trigger_regather(&mut self) {
+        self.last_allocate_tx = None;
+        self.last_refresh_tx = None;
+        self.permitted_peers.clear();
+    }
+
     pub(crate) fn build_relay_candidate(
         &self,
         call_id: &str,
@@ -677,5 +683,31 @@ mod tests {
         let mut rx_client = client;
         let res = rx_client.handle_packet(server, &ind);
         assert_eq!(res, Some(Ok((peer, b"hello-dtls".to_vec()))));
+    }
+
+    #[test]
+    fn turn_trigger_regather_resets_timers_and_permissions() {
+        let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let now = Instant::now();
+        let mut client = TurnClient {
+            server_addr: server,
+            username: "u".into(),
+            password: "p".into(),
+            realm: Some("nighthawk".into()),
+            nonce: Some("nonce".into()),
+            relayed_addr: Some("203.0.113.10:60000".parse().unwrap()),
+            last_allocate_tx: Some(now),
+            last_refresh_tx: Some(now),
+            permitted_peers: HashSet::new(),
+            txn_id: [1u8; 12],
+        };
+        assert!(client.build_create_permission(peer).is_some());
+        assert!(client.build_create_permission(peer).is_none());
+        assert!(client.poll_control(now).is_empty());
+
+        client.trigger_regather();
+        assert!(client.build_create_permission(peer).is_some());
+        assert!(!client.poll_control(now).is_empty());
     }
 }
