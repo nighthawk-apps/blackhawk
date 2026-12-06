@@ -19,6 +19,7 @@ darkirc = ["dep:darkirc"]
 # Core Nym (iOS + Android + Desktop). Android adds JNI TLS via `nym-android`.
 nym = ["dep:nym-smolmix", "dep:hickory-proto"]
 nym-android = ["nym", "dep:jni", "dep:rustls-platform-verifier"]
+rtc = ["dep:blackhawk-rtc"]
 localnet = []
 
 [lib]
@@ -37,6 +38,7 @@ required-features = ["localnet"]
 
 [dependencies]
 blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.3" }
+blackhawk-rtc = { path = "../blackhawk-rtc", version = "0.4.3", optional = true }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }
@@ -55,14 +57,19 @@ arti-client = { version = "0.48.0", default-features = false, features = ["async
 tor-rtcompat = { version = "0.48.0", features = ["async-std", "rustls"] }
 bip39 = "2.2.2"
 blake3 = "1.8.3"
+bech32 = "0.11"
+base64 = "0.22"
 bs58 = "0.5.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
+ed25519-dalek = "3.0.0"
 futures = "0.3.34"
 hmac = "0.12.1"
 num-bigint = { version = "0.4.6", features = ["rand"] }
 num-traits = "0.2"
 pbkdf2 = "0.12.2"
 rand = "0.8.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10.9"
 smol = "2.0.2"
 unicode-normalization = "0.1.24"

@@ -79,6 +79,21 @@ namespace blackhawk {
     boolean mesh_unpin_peer_key(sequence<u8> static_public);
     void mesh_clear_pinned_peers();
     void mesh_set_require_pinned_control(boolean required);
+
+    [Throws=DarkfiWalletNativeError]
+    sequence<u8> nhid_root_from_wallet_mnemonic(sequence<string> mnemonic);
+
+    [Throws=DarkfiWalletNativeError]
+    NhIdentity derive_nh_identity(sequence<u8> nhid_root, u32 persona_index, u64 dm_epoch);
+
+    [Throws=DarkfiWalletNativeError]
+    ContactCardExport format_contact_card(sequence<u8> nhid_root, u32 persona_index, u64 dm_epoch, string? nick, sequence<string> capabilities, u64 timestamp_unix);
+
+    [Throws=DarkfiWalletNativeError]
+    ParsedContactCard parse_contact_card(string raw);
+
+    [Throws=DarkfiWalletNativeError]
+    string safety_number_for_nhids(string local_nhid, string peer_nhid);
 };
 
 callback interface DarkircEventCallback {
@@ -88,6 +103,38 @@ callback interface DarkircEventCallback {
 dictionary DmKeypair {
     string secret_b58;
     string public_b58;
+};
+
+dictionary NhIdentity {
+    string nhid;
+    sequence<u8> ed25519_public;
+    string dm_secret_b58;
+    string dm_public_b58;
+    u32 persona_index;
+    u64 dm_epoch;
+};
+
+dictionary ContactCardExport {
+    string uri;
+    string json;
+    string nhid;
+    string dm_public_b58;
+    u64 dm_epoch;
+    sequence<string> capabilities;
+    u64 timestamp_unix;
+    string signature_b64url;
+};
+
+dictionary ParsedContactCard {
+    string source_kind;
+    string? nhid;
+    string? dm_public_b58;
+    u64? dm_epoch;
+    string? nick;
+    sequence<string> capabilities;
+    string? wallet_address;
+    u64? timestamp_unix;
+    boolean signature_verified;
 };
 
 dictionary DrkBootstrapConfig {

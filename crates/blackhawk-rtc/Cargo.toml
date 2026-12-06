@@ -1,0 +1,16 @@
+[package]
+name = "blackhawk-rtc"
+version = "0.4.3"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Source-reproducible 1:1 WebRTC signaling and media core scaffold for Nighthawk."
+repository = "https://github.com/nighthawk-apps/blackhawk"
+homepage = "https://nighthawkapps.com"
+publish = false
+
+[dependencies]
+thiserror = "2"
+
+[lints.rust]
+warnings = "deny"

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/blackhawk-unifomr",
+    "crates/blackhawk-rtc",
     "crates/blackhawk",
 ]
 exclude = ["vendor/fjall", "third_party/darkfi"]
