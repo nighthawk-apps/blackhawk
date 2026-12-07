@@ -21,6 +21,13 @@ const HEADER_VERSION: u8 = 1;
 const FLAG_INIT: u8 = 0x01;
 const HEADER_LEN: usize = 1 + 1 + 32 + 4 + 4; // ver(1) + flags(1) + dh_pub(32) + pn(4) + n(4)
 const MAX_SKIP: usize = 100;
+/// Largest counter gap a decrypt will walk. Only the last [`MAX_SKIP`] keys are
+/// cached. Messages sent while the peer was offline are lost on DarkIRC (they
+/// are never relayed again once the DAG rotates), so a gap above `MAX_SKIP`
+/// used to wedge the contact: every later message failed with "exceed limit".
+/// Reaching the ratchet already requires the contact's outer saltbox key, so
+/// only the contact can make us walk the chain; blake3 makes 4096 steps cheap.
+const MAX_FAST_FORWARD: usize = 4096;
 const STATE_FILE_MAGIC: &[u8; 6] = b"NHDRST";
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -311,7 +318,7 @@ impl RatchetSession {
             if n < self.init_recv_n {
                 return Err("stale or replayed initial message".into());
             }
-            if (n - self.init_recv_n) as usize > MAX_SKIP {
+            if (n - self.init_recv_n) as usize > MAX_FAST_FORWARD {
                 return Err("skipped initial messages exceed limit".into());
             }
             let mut cur_n = self.init_recv_n;
@@ -349,7 +356,7 @@ impl RatchetSession {
                 if pn < prev_nr {
                     return Err("invalid previous chain length".into());
                 }
-                if (pn - prev_nr) as usize > MAX_SKIP {
+                if (pn - prev_nr) as usize > MAX_FAST_FORWARD {
                     return Err("skipped prior-chain messages exceed limit".into());
                 }
                 while prev_nr < pn {
@@ -362,7 +369,7 @@ impl RatchetSession {
 
             let dh_recv = dh_shared(&self.dhs_secret, &dh_pub)?;
             let (rk_after_recv, mut new_ckr) = kdf_rk(&self.root_key, &dh_recv);
-            if n as usize > MAX_SKIP {
+            if n as usize > MAX_FAST_FORWARD {
                 return Err("skipped messages exceed limit".into());
             }
             let mut cur_n = 0u32;
@@ -395,7 +402,7 @@ impl RatchetSession {
             if n < self.nr {
                 return Err("stale or replayed ratchet message".into());
             }
-            if (n - self.nr) as usize > MAX_SKIP {
+            if (n - self.nr) as usize > MAX_FAST_FORWARD {
                 return Err("skipped messages exceed limit".into());
             }
             let mut cur_n = self.nr;
@@ -931,6 +938,42 @@ mod tests {
         assert_eq!(bob.decrypt(&w0).unwrap().as_slice(), b"skipped-msg");
         // Second decrypt is a replay and must fail.
         assert!(bob.decrypt(&w0).is_err());
+    }
+
+    #[test]
+    fn lost_messages_beyond_skip_cache_do_not_wedge_the_contact() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+
+        // Alice sends while Bob is offline; none of these reach him.
+        for i in 0..(MAX_SKIP * 3) {
+            let _ = alice.encrypt(format!("lost-{i}").as_bytes()).unwrap();
+        }
+        let live = alice.encrypt(b"e2e-warm").unwrap();
+        assert_eq!(bob.decrypt(&live).unwrap().as_slice(), b"e2e-warm");
+
+        // The conversation keeps working in both directions afterwards.
+        let reply = bob.encrypt(b"ack").unwrap();
+        assert_eq!(alice.decrypt(&reply).unwrap().as_slice(), b"ack");
+        for i in 0..(MAX_SKIP * 2) {
+            let _ = alice.encrypt(format!("lost-dh-{i}").as_bytes()).unwrap();
+        }
+        let after = alice.encrypt(b"NHCALL1:O").unwrap();
+        assert_eq!(bob.decrypt(&after).unwrap().as_slice(), b"NHCALL1:O");
+        assert!(bob.skipped.len() <= MAX_SKIP);
+    }
+
+    #[test]
+    fn gap_beyond_fast_forward_bound_is_rejected() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        for _ in 0..=MAX_FAST_FORWARD {
+            let _ = alice.encrypt(b"x").unwrap();
+        }
+        let far = alice.encrypt(b"far").unwrap();
+        assert!(bob.decrypt(&far).is_err());
     }
 
     #[test]

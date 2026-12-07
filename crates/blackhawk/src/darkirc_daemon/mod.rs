@@ -279,7 +279,25 @@ pub(super) const PHASE_FAILED: u8 = 8;
 pub(super) static CONNECTION_PHASE: AtomicU8 = AtomicU8::new(PHASE_STOPPED);
 
 pub(super) fn set_phase(phase: u8) {
-    CONNECTION_PHASE.store(phase, Ordering::Relaxed);
+    let prev = CONNECTION_PHASE.swap(phase, Ordering::Relaxed);
+    if prev == phase {
+        return;
+    }
+    crate::darkirc_daemon::daemon::write_phase_log(&format!(
+        "phase {}",
+        match phase {
+            PHASE_STOPPED => "stopped",
+            PHASE_STARTING => "starting",
+            PHASE_WAITING_FOR_PEERS => "waiting_for_peers",
+            PHASE_STATIC_SYNC => "static_sync",
+            PHASE_SYNCING_DAG => "syncing_dag",
+            PHASE_LOADING_HISTORY => "loading_history",
+            PHASE_CONNECTED => "connected",
+            PHASE_STOPPING => "stopping",
+            PHASE_FAILED => "failed",
+            _ => "other",
+        }
+    ));
 }
 
 pub(super) type StopChannelPair = (smol::channel::Sender<()>, smol::channel::Receiver<()>);

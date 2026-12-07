@@ -110,14 +110,32 @@ pub(super) fn register_dm_contact_with_ratchet(
         crate::ratchet::ratchet_state_path(&dir, &secret_zero, &their_arr).exists()
     });
     let mut contacts = DM_CONTACTS.write().map_err(|e| e.to_string())?;
+    let existing_key = if contacts.contains_key(clean_nick) {
+        Some(clean_nick.to_string())
+    } else {
+        contacts
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(clean_nick))
+            .cloned()
+    };
     // Preserve active RatchetSession and auto-upgrade flag when re-registering the same contact keys.
-    if let Some(existing) = contacts.get(clean_nick) {
-        if *existing.my_secret == *secret_zero && existing.their_public == their_arr {
-            if ratchet_capable || ratchet_persisted {
-                existing.ratchet_capable.store(true, Ordering::Release);
+    if let Some(ref key) = existing_key {
+        if let Some(existing) = contacts.get(key) {
+            if *existing.my_secret == *secret_zero && existing.their_public == their_arr {
+                if ratchet_capable || ratchet_persisted {
+                    existing.ratchet_capable.store(true, Ordering::Release);
+                }
+                if key != clean_nick {
+                    if let Some(moved) = contacts.remove(key) {
+                        contacts.insert(clean_nick.to_string(), moved);
+                    }
+                }
+                secret_zero.zeroize();
+                return Ok(());
             }
-            secret_zero.zeroize();
-            return Ok(());
+        }
+        if let Some(replaced) = contacts.remove(key) {
+            crate::ratchet::remove_contact_echo(&replaced.my_secret, &replaced.their_public);
         }
     }
     let boxes = DmContactBoxes {
@@ -167,9 +185,23 @@ pub fn register_dm_contact_ex(
 
 /// Unregister a DM contact from memory (zeroizing stored secret on drop).
 pub fn unregister_dm_contact(nick: String) {
+    let clean = nick.trim();
+    if clean.is_empty() {
+        return;
+    }
     if let Ok(mut contacts) = DM_CONTACTS.write() {
-        if let Some(removed) = contacts.remove(&nick) {
-            crate::ratchet::remove_contact_echo(&removed.my_secret, &removed.their_public);
+        let key = if contacts.contains_key(clean) {
+            Some(clean.to_string())
+        } else {
+            contacts
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(clean))
+                .cloned()
+        };
+        if let Some(k) = key {
+            if let Some(removed) = contacts.remove(&k) {
+                crate::ratchet::remove_contact_echo(&removed.my_secret, &removed.their_public);
+            }
         }
     }
 }
@@ -378,17 +410,29 @@ pub(super) fn present_privmsg(privmsg: Privmsg) -> Option<PresentedPrivmsg> {
 /// no cross-field AAD binding (preserving exact compatibility with upstream `darkirc`
 /// nodes and desktop/mobile peers). Do not alter this wire format without an upstream
 /// protocol bump.
-pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<(), String> {
-    if privmsg.channel.starts_with('#') {
-        return Ok(());
+pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, String> {
+    let trimmed_channel = privmsg.channel.trim();
+    if trimmed_channel.starts_with('#') {
+        if trimmed_channel.len() != privmsg.channel.len() {
+            privmsg.channel = trimmed_channel.to_string();
+        }
+        return Ok(privmsg.channel.clone());
     }
     ensure_legacy_dm_contacts_loaded();
     let contacts = DM_CONTACTS.read().map_err(|e| e.to_string())?;
-    let Some(contact) = contacts.get(&privmsg.channel) else {
+    let Some((canonical_name, contact)) = contacts
+        .get_key_value(trimmed_channel)
+        .or_else(|| {
+            contacts
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_channel))
+        })
+    else {
         return Err(
             "DM contact is not registered; refusing plaintext channel/nick on the wire".into(),
         );
     };
+    let canonical_channel = canonical_name.clone();
     let dir = current_datastore_path();
     let ratchet_enabled = contact.ratchet_capable.load(Ordering::Acquire)
         || dir.as_deref().is_some_and(|d| {
@@ -441,5 +485,5 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<(), String> {
     privmsg.channel = irc2::crypto::saltbox::encrypt(&contact.saltbox, &[0x00; MAX_NICK_LEN]);
     privmsg.nick = irc2::crypto::saltbox::encrypt(&contact.self_saltbox, &[0x00; MAX_NICK_LEN]);
     privmsg.msg = irc2::crypto::saltbox::encrypt(&contact.saltbox, payload_for_saltbox.as_bytes());
-    Ok(())
+    Ok(canonical_channel)
 }

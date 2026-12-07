@@ -87,6 +87,27 @@ impl std::io::Write for LogcatWriter {
 /// `log/release_max_level_off`). Debug builds write to liblog directly.
 /// Release builds write nothing: logcat is readable by the OS, bugreports,
 /// and `adb`, and upstream P2P lines include peer addresses.
+/// Phase and failure tokens only. No peer addresses. Release builds stay
+/// silent in [write_logcat], so a stuck phone otherwise has nothing to read.
+#[cfg(target_os = "android")]
+pub(super) fn write_phase_log(line: &str) {
+    let Ok(text) = std::ffi::CString::new(line.replace('\0', " ")) else {
+        return;
+    };
+    unsafe {
+        android_log_sys::__android_log_write(
+            android_log_sys::LogPriority::INFO as std::os::raw::c_int,
+            c"darkfi-phase".as_ptr(),
+            text.as_ptr(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn write_phase_log(line: &str) {
+    tracing::info!("{line}");
+}
+
 #[cfg(target_os = "android")]
 pub(super) fn write_logcat(line: &str) {
     if !cfg!(debug_assertions) {
@@ -329,7 +350,10 @@ pub(super) fn start_darkirc_inner(
                             }))
                         })
                         .finish(|| {
-                            smol::block_on(async {
+                            // Drive the daemon on the same executor as P2P tasks.
+                            // A bare block_on never polls `ex`, so session setup
+                            // can wait forever for a spawn that nobody runs.
+                            smol::block_on(ex.run(async {
                                 let result = run_darkirc_daemon(
                                     db_path,
                                     transport,
@@ -340,10 +364,9 @@ pub(super) fn start_darkirc_inner(
                                     generation,
                                 )
                                 .await;
-                                // Signal workers to stop
                                 drop(worker_stop_tx);
                                 result
-                            })
+                            }))
                         })
                         .1;
                     result
@@ -353,6 +376,12 @@ pub(super) fn start_darkirc_inner(
                     Ok(Ok(())) => false,
                     Ok(Err(e)) => {
                         tracing::error!("darkirc daemon failed: {e}");
+                        let brief: String = e
+                            .chars()
+                            .filter(|c| *c != '\n' && *c != '\r')
+                            .take(120)
+                            .collect();
+                        write_phase_log(&format!("fail {brief}"));
                         true
                     }
                     Err(_) => {
@@ -495,9 +524,10 @@ pub(super) fn send_chat_message_inner(
                 *slot = nick.clone();
             }
             let mut msg = new_privmsg(channel.clone(), nick.clone(), message.clone());
-            if let Err(e) = try_encrypt_privmsg(&mut msg) {
-                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e));
-            }
+            let echo_channel = match try_encrypt_privmsg(&mut msg) {
+                Ok(resolved) => resolved,
+                Err(e) => return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e)),
+            };
 
             let event =
                 match darkfi::event_graph::Event::new(serialize_async(&msg).await, &eg).await {
@@ -566,7 +596,7 @@ pub(super) fn send_chat_message_inner(
                 dispatch_darkirc_message(
                     cb.as_ref(),
                     event_id.clone(),
-                    channel.clone(),
+                    echo_channel,
                     nick.clone(),
                     message,
                     event_ts,
@@ -647,6 +677,7 @@ pub(super) async fn run_darkirc_daemon(
         }
     }
     let kvdb = kvdb_result.map_err(|e| format!("open kvdb: {e}"))?;
+    write_phase_log("db-open");
 
     // Seeds and the outbound transport profile are chosen by `transport`. Both
     // sets come straight from upstream `bin/darkirc/darkirc_config.toml` at
@@ -674,6 +705,9 @@ pub(super) async fn run_darkirc_daemon(
         // the darkfi DEFAULT magic bytes on :25551, which no longer works).
         magic_bytes: darkfi::net::settings::MagicBytes([251, 229, 199, 181]),
         seeds,
+        // ManualSession refuses any peer that is also a seed, so listing the
+        // lilith URLs here would no-op. Seed sync is kicked explicitly after
+        // `p2p.start()` instead.
         peers: vec![],
         outbound_connections: 5,
         inbound_connections: 2,
@@ -831,6 +865,13 @@ pub(super) async fn run_darkirc_daemon(
 
     DAEMON_STATUS.store(STATUS_RUNNING, Ordering::Relaxed);
     set_phase(PHASE_WAITING_FOR_PEERS);
+    // Do not await seed sync here: a missed notify used to leave us at 0
+    // peers, but waiting inline kept the UI on `starting` for the whole dial.
+    let p2p_seed = p2p.clone();
+    ex.spawn(async move {
+        p2p_seed.seed().await;
+    })
+    .detach();
     tracing::info!(
         "darkirc daemon started over {:?} ({}) transport, syncing DAG...",
         transport,
@@ -934,13 +975,12 @@ pub(super) async fn run_darkirc_daemon(
             }
             // Mobile radios and Doze can stall outbound dials; re-notify seed
             // sync periodically so we do not sit at 0 peers until a full restart.
-            if peer_wait_ticks > 0 && peer_wait_ticks % 25 == 0 {
+            if peer_wait_ticks == 1 || peer_wait_ticks % 15 == 0 {
                 tracing::info!(
                     "darkirc: nudging seed discovery ({}s without peers)",
                     peer_wait_ticks
                 );
                 p2p.clone().seed().await;
-                p2p.clone().reload().await;
                 publish_outbound_slots();
             }
             // `is_connected` is a cheap local check; poll it often so sync
@@ -980,14 +1020,7 @@ pub(super) async fn run_darkirc_daemon(
                 wait_for_stop(&stop_rx).await;
                 None
             },
-            async {
-                let res = if fast_mode {
-                    event_graph.sync_selected_headers(dags_count).await
-                } else {
-                    event_graph.sync_selected(dags_count).await
-                };
-                Some(res)
-            },
+            async { Some(sync_dags_for_live_relay(&event_graph, dags_count, fast_mode).await) },
         )
         .await;
         match sync_res {
@@ -1039,6 +1072,7 @@ pub(super) async fn run_darkirc_daemon(
         let net_sub = p2p.hosts().subscribe_disconnect().await;
         let mut last_dag_refresh = std::time::Instant::now();
         let mut last_dag_refresh_wall = std::time::SystemTime::now();
+        let mut last_catch_up = std::time::Instant::now();
         loop {
             if this_daemon_should_exit(generation) {
                 break;
@@ -1050,6 +1084,8 @@ pub(super) async fn run_darkirc_daemon(
                 break;
             }
 
+            let catch_up_wait = std::time::Duration::from_secs(LIVE_CATCH_UP_SECS)
+                .saturating_sub(last_catch_up.elapsed());
             let stop_or_disc = smol::future::race(
                 async {
                     let _ = net_sub.receive().await;
@@ -1061,7 +1097,7 @@ pub(super) async fn run_darkirc_daemon(
                         "stop"
                     },
                     async {
-                        smol::Timer::after(std::time::Duration::from_secs(30)).await;
+                        smol::Timer::after(catch_up_wait).await;
                         "timer"
                     },
                 ),
@@ -1080,6 +1116,7 @@ pub(super) async fn run_darkirc_daemon(
             }
 
             if stop_or_disc == "timer" {
+                last_catch_up = std::time::Instant::now();
                 publish_outbound_slots();
             }
 
@@ -1099,12 +1136,7 @@ pub(super) async fn run_darkirc_daemon(
                         None
                     },
                     async {
-                        let res = if fast_mode {
-                            event_graph.sync_selected_headers(dags_count).await
-                        } else {
-                            event_graph.sync_selected(dags_count).await
-                        };
-                        Some(res)
+                        Some(sync_dags_for_live_relay(&event_graph, dags_count, fast_mode).await)
                     },
                 )
                 .await;
@@ -1118,6 +1150,26 @@ pub(super) async fn run_darkirc_daemon(
                     Some(Err(e)) => {
                         tracing::warn!("darkirc daemon periodic sync_selected failed: {e}");
                     }
+                }
+            } else if stop_or_disc == "timer" {
+                // A live EventPut whose parent bodies we lack is skipped by
+                // `dag_insert` and never reaches `event_pub`. Peers still
+                // advertise it as a tip, so a current-DAG sync pulls it (and
+                // its parents) and the relay task delivers it. Without this a
+                // dropped DM or NHCALL1 frame only showed up after the hourly
+                // refresh, or never.
+                let catch_up = smol::future::race(
+                    async {
+                        wait_for_stop(&stop_rx).await;
+                        None
+                    },
+                    async { Some(event_graph.sync_selected(BODY_SYNC_CURRENT_DAGS).await) },
+                )
+                .await;
+                match catch_up {
+                    None => break,
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => tracing::debug!("darkirc live catch-up sync: {e}"),
                 }
             }
         }
@@ -1142,6 +1194,42 @@ pub(super) async fn run_darkirc_daemon(
 
     let _ = kvdb.flush_default_mode_async().await;
     Ok(())
+}
+
+/// How often the connected monitor loop re-syncs the current DAG so events
+/// skipped on live relay still arrive. Tips only when nothing is missing.
+pub(super) const LIVE_CATCH_UP_SECS: u64 = 5;
+
+/// Number of newest DAGs whose bodies are always pulled, even in fast mode.
+pub(super) const BODY_SYNC_CURRENT_DAGS: usize = 1;
+
+/// DAGs to sync with bodies for a given mode: fast mode keeps older DAGs
+/// header-only but always fetches bodies for the current rotation DAG.
+pub(super) fn body_sync_dag_count(dags_count: usize, fast_mode: bool) -> usize {
+    if fast_mode {
+        BODY_SYNC_CURRENT_DAGS.min(dags_count.max(1))
+    } else {
+        dags_count.max(1)
+    }
+}
+
+/// Sync DAGs so live relay can commit new events.
+///
+/// `dag_insert` only commits an event when every parent body is in the local
+/// `main_tree` (`parents_have_bodies`); `ProtocolEventGraph` fetches parents
+/// only when the *header* is missing. A header-only sync therefore left the
+/// current DAG full of tips we knew by header, and every live DM whose
+/// parents were among them was dropped before `event_pub`. Fast mode now
+/// syncs headers for the retained DAGs and bodies for the newest one.
+pub(super) async fn sync_dags_for_live_relay(
+    event_graph: &darkfi::event_graph::EventGraph,
+    dags_count: usize,
+    fast_mode: bool,
+) -> darkfi::Result<()> {
+    if fast_mode {
+        event_graph.sync_selected_headers(dags_count).await?;
+    }
+    event_graph.sync_selected(body_sync_dag_count(dags_count, fast_mode)).await
 }
 
 pub(super) fn needs_dag_refresh(

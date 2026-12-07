@@ -506,3 +506,91 @@ fn stale_generation_cannot_clear_lifecycle_slots() {
     }));
     assert!(smol::block_on(async { CALLBACK.read().await.is_none() }));
 }
+
+#[test]
+fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+
+    let root_a = vec![0x11u8; 32];
+    let root_b = vec![0x22u8; 32];
+    let id_a = crate::nhid::derive_nh_identity(root_a.clone(), 0, 0).unwrap();
+    let id_b = crate::nhid::derive_nh_identity(root_b.clone(), 0, 0).unwrap();
+    let card_a = crate::nhid::format_contact_card(
+        root_a,
+        0,
+        0,
+        Some("nh_100147".into()),
+        vec!["dm".into(), "dr".into(), "rtc-audio".into()],
+        1_700_000_000,
+    )
+    .unwrap();
+    let card_b = crate::nhid::format_contact_card(
+        root_b,
+        0,
+        0,
+        Some("nh_100253".into()),
+        vec!["dm".into(), "dr".into(), "rtc-audio".into()],
+        1_700_000_000,
+    )
+    .unwrap();
+
+    let parsed_a = crate::nhid::parse_contact_card(card_a.uri).unwrap();
+    let parsed_b = crate::nhid::parse_contact_card(card_b.uri).unwrap();
+    assert!(parsed_a.signature_verified);
+    assert!(parsed_b.signature_verified);
+
+    // Phone A pairs Phone B under "phoneB" using Phone A's NHID-derived DM secret.
+    register_dm_contact_ex(
+        "phoneB".into(),
+        bs58::decode(&id_a.dm_secret_b58).into_vec().unwrap(),
+        bs58::decode(parsed_b.dm_public_b58.unwrap())
+            .into_vec()
+            .unwrap(),
+        true,
+    )
+    .unwrap();
+    // Case-insensitive / padded channel target resolves to canonical "phoneB".
+    let mut warm = new_privmsg(" phoneb ".into(), "nh_100147".into(), "e2e-warm-1".into());
+    let echo_label = try_encrypt_privmsg(&mut warm).unwrap();
+    assert_eq!(echo_label, "phoneB");
+    let mut offer = new_privmsg(
+        "phoneB".into(),
+        "nh_100147".into(),
+        "NHCALL1:O|aabbccddeeff0011|1700000000|0|Ab12cd34|".to_string() + &"ab".repeat(32),
+    );
+    try_encrypt_privmsg(&mut offer).unwrap();
+
+    // Switch to Phone B's process view: Phone B pairs Phone A under "phoneA".
+    clear_dm_contacts();
+    register_dm_contact_ex(
+        "phoneA".into(),
+        bs58::decode(&id_b.dm_secret_b58).into_vec().unwrap(),
+        bs58::decode(parsed_a.dm_public_b58.unwrap())
+            .into_vec()
+            .unwrap(),
+        true,
+    )
+    .unwrap();
+    // Re-registering without clearing preserves the session cleanly.
+    register_dm_contact_ex(
+        "phoneA".into(),
+        bs58::decode(&id_b.dm_secret_b58).into_vec().unwrap(),
+        bs58::decode(&id_a.dm_public_b58).into_vec().unwrap(),
+        true,
+    )
+    .unwrap();
+
+    let rx_warm = present_privmsg(warm).expect("phoneB decrypts e2e-warm on phoneA label");
+    assert_eq!(rx_warm.channel, "phoneA");
+    assert_eq!(rx_warm.nick, "phoneA");
+    assert_eq!(rx_warm.msg, "e2e-warm-1");
+    assert!(!rx_warm.is_outgoing);
+
+    let rx_offer = present_privmsg(offer).expect("phoneB decrypts NHCALL1 offer on phoneA label");
+    assert_eq!(rx_offer.channel, "phoneA");
+    assert!(rx_offer.msg.starts_with("NHCALL1:O|"));
+    assert!(!rx_offer.is_outgoing);
+
+    clear_dm_contacts();
+}
