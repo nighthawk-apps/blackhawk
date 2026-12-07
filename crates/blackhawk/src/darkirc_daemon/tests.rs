@@ -594,3 +594,62 @@ fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
 
     clear_dm_contacts();
 }
+
+#[test]
+fn dm_register_refuses_case_only_name_collision_with_other_keys() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+
+    let me = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let other = crate::generate_dm_keypair();
+    let my_sk = bs58::decode(&me.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+    let other_pk = bs58::decode(&other.public_b58).into_vec().unwrap();
+
+    register_dm_contact("Bob".into(), my_sk.clone(), bob_pk.clone()).unwrap();
+    // A different person named "bob" must not evict "Bob".
+    assert!(register_dm_contact("bob".into(), my_sk.clone(), other_pk.clone()).is_err());
+    let mut still_bob = new_privmsg("Bob".into(), "me".into(), "hi".into());
+    assert_eq!(try_encrypt_privmsg(&mut still_bob).unwrap(), "Bob");
+
+    // Same keys under another case is a rename.
+    register_dm_contact("bob".into(), my_sk.clone(), bob_pk).unwrap();
+    let mut renamed = new_privmsg("BOB".into(), "me".into(), "hi".into());
+    assert_eq!(try_encrypt_privmsg(&mut renamed).unwrap(), "bob");
+
+    // The exact name with new keys is a re-key of the same contact.
+    register_dm_contact("bob".into(), my_sk, other_pk).unwrap();
+    clear_dm_contacts();
+}
+
+#[test]
+fn failure_token_keeps_only_the_stage_name() {
+    assert_eq!(
+        failure_token("P2P start: failed to bind 0.0.0.0:26661"),
+        "p2p-start"
+    );
+    assert_eq!(
+        failure_token("open kvdb: /data/user/0/app/files/darkirc_db: locked"),
+        "open-kvdb"
+    );
+    assert_eq!(failure_token("failed to bind 10.0.0.2"), "unknown");
+    assert_eq!(failure_token("/data/user/0/app: denied"), "unknown");
+    assert_eq!(failure_token(""), "unknown");
+}
+
+#[test]
+fn live_catch_up_backs_off_when_idle_and_resets_on_activity() {
+    let mut secs = LIVE_CATCH_UP_SECS;
+    let mut seen = vec![secs];
+    for _ in 0..8 {
+        secs = next_catch_up_secs(secs, false);
+        seen.push(secs);
+    }
+    assert_eq!(&seen[..6], &[5, 10, 20, 40, 80, 120]);
+    assert!(seen.iter().all(|s| *s <= LIVE_CATCH_UP_MAX_SECS));
+    assert_eq!(
+        next_catch_up_secs(LIVE_CATCH_UP_MAX_SECS, true),
+        LIVE_CATCH_UP_SECS
+    );
+}

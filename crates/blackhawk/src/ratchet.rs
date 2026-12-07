@@ -20,14 +20,19 @@ pub const NHDR_PREFIX: &str = "NHDR1:";
 const HEADER_VERSION: u8 = 1;
 const FLAG_INIT: u8 = 0x01;
 const HEADER_LEN: usize = 1 + 1 + 32 + 4 + 4; // ver(1) + flags(1) + dh_pub(32) + pn(4) + n(4)
-const MAX_SKIP: usize = 100;
-/// Largest counter gap a decrypt will walk. Only the last [`MAX_SKIP`] keys are
-/// cached. Messages sent while the peer was offline are lost on DarkIRC (they
-/// are never relayed again once the DAG rotates), so a gap above `MAX_SKIP`
-/// used to wedge the contact: every later message failed with "exceed limit".
-/// Reaching the ratchet already requires the contact's outer saltbox key, so
-/// only the contact can make us walk the chain; blake3 makes 4096 steps cheap.
-const MAX_FAST_FORWARD: usize = 4096;
+/// Skipped message keys kept per session, oldest evicted first (libsignal's
+/// `MAX_MESSAGE_KEYS`). It must hold a whole [`MAX_FAST_FORWARD`] gap: live relay
+/// and history sync deliver DMs out of order, so the keys a gap skips over are
+/// needed by the older events that arrive after it. A smaller cache dropped them
+/// in the same decrypt, and the saved state made that loss permanent.
+const MAX_SKIP: usize = 2000;
+/// Largest counter gap a decrypt will walk. Messages sent while the peer was
+/// offline can be lost on DarkIRC (never relayed again once the DAG rotates);
+/// before this bound a gap above 100 wedged the contact, as every later message
+/// failed with "exceed limit". Reaching the ratchet already requires the
+/// contact's outer saltbox key, so only the contact can make us walk the chain.
+const MAX_FAST_FORWARD: usize = MAX_SKIP;
+const _: () = assert!(MAX_FAST_FORWARD <= MAX_SKIP);
 const STATE_FILE_MAGIC: &[u8; 6] = b"NHDRST";
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -332,9 +337,11 @@ impl RatchetSession {
             let (next_ck, mk) = kdf_ck(&ck);
             let pt = aead_open(&mk, body, header)?;
             // Commit state only after AEAD authentication succeeds.
-            for (sn, sk) in skipped_buf {
-                self.push_skipped(dh_pub, sn, true, sk);
-            }
+            self.push_skipped_batch(
+                skipped_buf
+                    .into_iter()
+                    .map(|(sn, sk)| (dh_pub, sn, true, sk)),
+            );
             self.init_recv_ck = Some(next_ck);
             self.init_recv_n = cur_n
                 .checked_add(1)
@@ -386,9 +393,7 @@ impl RatchetSession {
             let next_nr = cur_n
                 .checked_add(1)
                 .ok_or_else(|| "ratchet recv overflow".to_string())?;
-            for (pk, sn, init_flag, sk) in new_skipped {
-                self.push_skipped(pk, sn, init_flag, sk);
-            }
+            self.push_skipped_batch(new_skipped);
             self.root_key = rk_after_recv;
             self.dhr_public = Some(dh_pub);
             self.ckr = Some(final_ckr);
@@ -418,33 +423,39 @@ impl RatchetSession {
             let next_nr = cur_n
                 .checked_add(1)
                 .ok_or_else(|| "ratchet recv overflow".to_string())?;
-            for (pk, sn, init_flag, sk) in new_skipped {
-                self.push_skipped(pk, sn, init_flag, sk);
-            }
+            self.push_skipped_batch(new_skipped);
             self.ckr = Some(next_ck);
             self.nr = next_nr;
             Ok(pt)
         }
     }
 
-    fn push_skipped(&mut self, dh_pub: [u8; 32], n: u32, is_init: bool, key: [u8; 32]) {
-        let map_key = (dh_pub, n, is_init);
-        if self.skipped_index.contains_key(&map_key) {
-            return;
-        }
-        while self.skipped.len() >= MAX_SKIP {
-            if let Some(evicted) = self.skipped.pop_front() {
-                self.skipped_index
-                    .remove(&(evicted.dh_pub, evicted.n, evicted.is_init));
-                // Re-index offsets in HashMap? Simpler: store index-free or rebuild when needed.
+    /// Caches skipped keys, evicting the oldest past [`MAX_SKIP`]. Rebuilds the
+    /// index once per batch: per-key rebuilds made a 2000-key gap quadratic.
+    fn push_skipped_batch(
+        &mut self,
+        keys: impl IntoIterator<Item = ([u8; 32], u32, bool, [u8; 32])>,
+    ) {
+        for (dh_pub, n, is_init, key) in keys {
+            if self.skipped_index.contains_key(&(dh_pub, n, is_init)) {
+                continue;
             }
+            while self.skipped.len() >= MAX_SKIP {
+                if let Some(evicted) = self.skipped.pop_front() {
+                    self.skipped_index
+                        .remove(&(evicted.dh_pub, evicted.n, evicted.is_init));
+                }
+            }
+            // Positions are fixed by rebuild_skipped_index below; until then the
+            // index is only used to skip duplicates within this batch.
+            self.skipped_index.insert((dh_pub, n, is_init), usize::MAX);
+            self.skipped.push_back(SkippedEntry {
+                dh_pub,
+                n,
+                is_init,
+                key,
+            });
         }
-        self.skipped.push_back(SkippedEntry {
-            dh_pub,
-            n,
-            is_init,
-            key,
-        });
         self.rebuild_skipped_index();
     }
 
@@ -947,7 +958,7 @@ mod tests {
         let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
 
         // Alice sends while Bob is offline; none of these reach him.
-        for i in 0..(MAX_SKIP * 3) {
+        for i in 0..MAX_FAST_FORWARD {
             let _ = alice.encrypt(format!("lost-{i}").as_bytes()).unwrap();
         }
         let live = alice.encrypt(b"e2e-warm").unwrap();
@@ -956,12 +967,42 @@ mod tests {
         // The conversation keeps working in both directions afterwards.
         let reply = bob.encrypt(b"ack").unwrap();
         assert_eq!(alice.decrypt(&reply).unwrap().as_slice(), b"ack");
-        for i in 0..(MAX_SKIP * 2) {
+        for i in 0..MAX_FAST_FORWARD {
             let _ = alice.encrypt(format!("lost-dh-{i}").as_bytes()).unwrap();
         }
         let after = alice.encrypt(b"NHCALL1:O").unwrap();
         assert_eq!(bob.decrypt(&after).unwrap().as_slice(), b"NHCALL1:O");
         assert!(bob.skipped.len() <= MAX_SKIP);
+    }
+
+    #[test]
+    fn older_messages_arriving_after_a_large_gap_still_decrypt() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        // Establish the DH chain so the gap below is on a standard (non-init) chain too.
+        let hello = alice.encrypt(b"hello").unwrap();
+        assert_eq!(bob.decrypt(&hello).unwrap().as_slice(), b"hello");
+        let reply = bob.encrypt(b"hi").unwrap();
+        assert_eq!(alice.decrypt(&reply).unwrap().as_slice(), b"hi");
+
+        // Bob is offline while Alice sends 300; live relay delivers the newest first,
+        // history sync delivers the rest afterwards.
+        let backlog: Vec<String> = (0..300)
+            .map(|i| alice.encrypt(format!("old-{i}").as_bytes()).unwrap())
+            .collect();
+        let newest = alice.encrypt(b"newest").unwrap();
+        assert_eq!(bob.decrypt(&newest).unwrap().as_slice(), b"newest");
+
+        // Round-trip through the persisted form, as the daemon does between events.
+        let mut bob = RatchetSession::from_bytes(&bob.to_bytes()).unwrap();
+        for (i, wire) in backlog.iter().enumerate() {
+            assert_eq!(
+                bob.decrypt(wire).unwrap().as_slice(),
+                format!("old-{i}").as_bytes(),
+            );
+        }
+        assert!(bob.skipped.is_empty());
     }
 
     #[test]

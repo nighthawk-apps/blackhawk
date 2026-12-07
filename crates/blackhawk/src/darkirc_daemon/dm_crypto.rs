@@ -134,6 +134,12 @@ pub(super) fn register_dm_contact_with_ratchet(
                 return Ok(());
             }
         }
+        // Same name ignoring case but other keys: a different person. Replacing it would drop
+        // that contact's keys and ratchet echo. Only an exact-name match is a re-key.
+        if key != clean_nick {
+            secret_zero.zeroize();
+            return Err("DM contact name collides with an existing contact (case differs)".into());
+        }
         if let Some(replaced) = contacts.remove(key) {
             crate::ratchet::remove_contact_echo(&replaced.my_secret, &replaced.their_public);
         }
@@ -420,14 +426,11 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
     }
     ensure_legacy_dm_contacts_loaded();
     let contacts = DM_CONTACTS.read().map_err(|e| e.to_string())?;
-    let Some((canonical_name, contact)) = contacts
-        .get_key_value(trimmed_channel)
-        .or_else(|| {
-            contacts
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_channel))
-        })
-    else {
+    let Some((canonical_name, contact)) = contacts.get_key_value(trimmed_channel).or_else(|| {
+        contacts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_channel))
+    }) else {
         return Err(
             "DM contact is not registered; refusing plaintext channel/nick on the wire".into(),
         );

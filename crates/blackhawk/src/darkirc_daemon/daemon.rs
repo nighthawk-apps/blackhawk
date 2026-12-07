@@ -83,12 +83,10 @@ impl std::io::Write for LogcatWriter {
     }
 }
 
-/// `log` macros are compiled out of release builds (darkfi's drk enables
-/// `log/release_max_level_off`). Debug builds write to liblog directly.
-/// Release builds write nothing: logcat is readable by the OS, bugreports,
-/// and `adb`, and upstream P2P lines include peer addresses.
-/// Phase and failure tokens only. No peer addresses. Release builds stay
-/// silent in [write_logcat], so a stuck phone otherwise has nothing to read.
+/// Writes to logcat in release builds too, because [write_logcat] stays silent
+/// there and a stuck phone otherwise has nothing to read. Pass fixed phase and
+/// failure tokens only (see [failure_token]): never error text, paths or peer
+/// addresses, since logcat is readable by the OS, bugreports and `adb`.
 #[cfg(target_os = "android")]
 pub(super) fn write_phase_log(line: &str) {
     let Ok(text) = std::ffi::CString::new(line.replace('\0', " ")) else {
@@ -108,6 +106,27 @@ pub(super) fn write_phase_log(line: &str) {
     tracing::info!("{line}");
 }
 
+/// Reduces a daemon error to its stage name, for [write_phase_log]. Daemon
+/// errors read `"<stage>: <cause>"` and the cause can hold paths or peer and
+/// bind addresses, so only a short stage made of letters, digits, spaces and
+/// dashes is kept, as `p2p-start`; anything else becomes `unknown`.
+pub(super) fn failure_token(error: &str) -> String {
+    let stage = error.split(':').next().unwrap_or("").trim();
+    let plain = !stage.is_empty()
+        && stage.len() <= 32
+        && stage
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-');
+    if !plain {
+        return "unknown".into();
+    }
+    stage.to_ascii_lowercase().replace(' ', "-")
+}
+
+/// `log` macros are compiled out of release builds (darkfi's drk enables
+/// `log/release_max_level_off`). Debug builds write to liblog directly.
+/// Release builds write nothing: logcat is readable by the OS, bugreports,
+/// and `adb`, and upstream P2P lines include peer addresses.
 #[cfg(target_os = "android")]
 pub(super) fn write_logcat(line: &str) {
     if !cfg!(debug_assertions) {
@@ -376,12 +395,7 @@ pub(super) fn start_darkirc_inner(
                     Ok(Ok(())) => false,
                     Ok(Err(e)) => {
                         tracing::error!("darkirc daemon failed: {e}");
-                        let brief: String = e
-                            .chars()
-                            .filter(|c| *c != '\n' && *c != '\r')
-                            .take(120)
-                            .collect();
-                        write_phase_log(&format!("fail {brief}"));
+                        write_phase_log(&format!("fail {}", failure_token(&e)));
                         true
                     }
                     Err(_) => {
@@ -520,6 +534,7 @@ pub(super) fn send_chat_message_inner(
         };
 
         if let Some((eg, p2p)) = handles {
+            note_live_chat_activity();
             if let Ok(mut slot) = LAST_SELF_NICK.lock() {
                 *slot = nick.clone();
             }
@@ -893,6 +908,7 @@ pub(super) async fn run_darkirc_daemon(
     let relay_task = ex.spawn(async move {
         loop {
             let ev = ev_sub.receive().await;
+            note_live_chat_activity();
             if !is_mesh_sourced(mesh_event_id16(&ev)) {
                 mesh_gossip_event(&ev, &[]).await;
             }
@@ -1014,7 +1030,8 @@ pub(super) async fn run_darkirc_daemon(
 
         set_phase(PHASE_SYNCING_DAG);
         tracing::info!("darkirc daemon static sync complete. Starting sync_selected...");
-        // Full sync (bodies + headers), or header-only when fast_mode is enabled.
+        // Full body sync, or in fast mode headers for every retained DAG plus
+        // best-effort bodies for the current one (see sync_dags_for_live_relay).
         let sync_res = smol::future::race(
             async {
                 wait_for_stop(&stop_rx).await;
@@ -1073,6 +1090,8 @@ pub(super) async fn run_darkirc_daemon(
         let mut last_dag_refresh = std::time::Instant::now();
         let mut last_dag_refresh_wall = std::time::SystemTime::now();
         let mut last_catch_up = std::time::Instant::now();
+        let mut catch_up_secs = LIVE_CATCH_UP_SECS;
+        LIVE_CHAT_ACTIVITY.store(false, Ordering::Relaxed);
         loop {
             if this_daemon_should_exit(generation) {
                 break;
@@ -1084,7 +1103,7 @@ pub(super) async fn run_darkirc_daemon(
                 break;
             }
 
-            let catch_up_wait = std::time::Duration::from_secs(LIVE_CATCH_UP_SECS)
+            let catch_up_wait = std::time::Duration::from_secs(catch_up_secs)
                 .saturating_sub(last_catch_up.elapsed());
             let stop_or_disc = smol::future::race(
                 async {
@@ -1158,19 +1177,43 @@ pub(super) async fn run_darkirc_daemon(
                 // its parents) and the relay task delivers it. Without this a
                 // dropped DM or NHCALL1 frame only showed up after the hourly
                 // refresh, or never.
+                // Bounded: each run asks every peer for tips and, when a body is
+                // missing, re-fetches the current DAG's missing set. Capped by a
+                // timeout, and backed off while the chat is idle (see
+                // next_catch_up_secs) so a quiet connection is not polled every 5s.
                 let catch_up = smol::future::race(
                     async {
                         wait_for_stop(&stop_rx).await;
                         None
                     },
-                    async { Some(event_graph.sync_selected(BODY_SYNC_CURRENT_DAGS).await) },
+                    smol::future::race(
+                        async {
+                            Some(Some(
+                                event_graph.sync_selected(BODY_SYNC_CURRENT_DAGS).await,
+                            ))
+                        },
+                        async {
+                            smol::Timer::after(std::time::Duration::from_secs(
+                                LIVE_CATCH_UP_TIMEOUT_SECS,
+                            ))
+                            .await;
+                            Some(None)
+                        },
+                    ),
                 )
                 .await;
                 match catch_up {
                     None => break,
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => tracing::debug!("darkirc live catch-up sync: {e}"),
+                    Some(Some(Ok(()))) => {}
+                    Some(Some(Err(e))) => tracing::debug!("darkirc live catch-up sync: {e}"),
+                    Some(None) => tracing::debug!("darkirc live catch-up sync timed out"),
                 }
+                // Measure the next interval from the end of this run, not its start.
+                last_catch_up = std::time::Instant::now();
+                catch_up_secs = next_catch_up_secs(
+                    catch_up_secs,
+                    LIVE_CHAT_ACTIVITY.swap(false, Ordering::Relaxed),
+                );
             }
         }
 
@@ -1196,9 +1239,36 @@ pub(super) async fn run_darkirc_daemon(
     Ok(())
 }
 
-/// How often the connected monitor loop re-syncs the current DAG so events
-/// skipped on live relay still arrive. Tips only when nothing is missing.
+/// Shortest interval between live catch-up syncs of the current DAG, used
+/// while the chat is active, so events skipped on live relay still arrive.
 pub(super) const LIVE_CATCH_UP_SECS: u64 = 5;
+
+/// Longest interval between live catch-up syncs once the chat is idle.
+pub(super) const LIVE_CATCH_UP_MAX_SECS: u64 = 120;
+
+/// Upper bound on one catch-up run, so it cannot hold the monitor loop for a
+/// full outbound connect timeout.
+pub(super) const LIVE_CATCH_UP_TIMEOUT_SECS: u64 = 30;
+
+/// Set by live relay and by sends; resets the catch-up interval to
+/// [LIVE_CATCH_UP_SECS] because a skipped event is likeliest mid-conversation.
+pub(super) static LIVE_CHAT_ACTIVITY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_live_chat_activity() {
+    LIVE_CHAT_ACTIVITY.store(true, Ordering::Relaxed);
+}
+
+/// Next catch-up interval: back to the minimum after chat activity, otherwise
+/// doubled up to [LIVE_CATCH_UP_MAX_SECS].
+pub(super) fn next_catch_up_secs(current_secs: u64, chat_active: bool) -> u64 {
+    if chat_active {
+        LIVE_CATCH_UP_SECS
+    } else {
+        current_secs
+            .saturating_mul(2)
+            .clamp(LIVE_CATCH_UP_SECS, LIVE_CATCH_UP_MAX_SECS)
+    }
+}
 
 /// Number of newest DAGs whose bodies are always pulled, even in fast mode.
 pub(super) const BODY_SYNC_CURRENT_DAGS: usize = 1;
@@ -1221,15 +1291,29 @@ pub(super) fn body_sync_dag_count(dags_count: usize, fast_mode: bool) -> usize {
 /// current DAG full of tips we knew by header, and every live DM whose
 /// parents were among them was dropped before `event_pub`. Fast mode now
 /// syncs headers for the retained DAGs and bodies for the newest one.
+///
+/// In fast mode the body sync is best effort: one body that no peer serves
+/// (peers that are themselves header-only) fails the whole `sync_selected`,
+/// and treating that as fatal kept the daemon out of Connected forever. The
+/// live catch-up and hourly refresh retry it.
 pub(super) async fn sync_dags_for_live_relay(
     event_graph: &darkfi::event_graph::EventGraph,
     dags_count: usize,
     fast_mode: bool,
 ) -> darkfi::Result<()> {
-    if fast_mode {
-        event_graph.sync_selected_headers(dags_count).await?;
+    if !fast_mode {
+        return event_graph
+            .sync_selected(body_sync_dag_count(dags_count, false))
+            .await;
     }
-    event_graph.sync_selected(body_sync_dag_count(dags_count, fast_mode)).await
+    event_graph.sync_selected_headers(dags_count).await?;
+    if let Err(e) = event_graph
+        .sync_selected(body_sync_dag_count(dags_count, true))
+        .await
+    {
+        tracing::warn!("darkirc fast mode: current DAG body sync incomplete: {e}");
+    }
+    Ok(())
 }
 
 pub(super) fn needs_dag_refresh(
