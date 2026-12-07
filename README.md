@@ -10,6 +10,14 @@
 |---|---|---|
 | **`blackhawk`** | [`crates/blackhawk`](crates/blackhawk) | DarkFi wallet, gRPC sync (compact-block default + opt-in UnifOMR v2 / streaming Batch PIR), Nym + Arti Tor transport, DarkIRC + Double Ratchet DMs, and BLE mesh (`lib`, `cdylib`, `staticlib`, UniFFI + C ABI) |
 | **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clues, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), and streaming Batch PIR (zero DarkFi / AGPL deps) |
+| **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL1` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
+
+## Experimental
+
+Test-only, not a shipped product surface yet:
+
+- **Nighthawk ID (`nhid1…`)** in `crates/blackhawk/src/nhid.rs`. Derived from the 22-word seed under `nighthawk-nhid-root-v1`, separate from spend keys (`nighthawk-drk-v1`). The signed contact card carries the ID, the DM public key, and call capability. It does not carry a `drk:` address. Anyone who receives the ID can recognize it later. It does not reveal the seed or a balance.
+- **Voice and video** in `blackhawk-rtc`. Setup is a short `NHCALL1` frame inside an encrypted DarkIRC DM. Media is encrypted on the two endpoints. The default ICE policy sends those packets through a configured TURN relay so the peer does not learn your IP. The relay sees addresses and timing, not the decrypted call. `AllowDirectWithWarning` is opt-in and exposes the host address to the peer. Google STUN/TURN hosts are rejected.
 
 ## Quick start
 

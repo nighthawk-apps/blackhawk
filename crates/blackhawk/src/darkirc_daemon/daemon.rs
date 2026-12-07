@@ -940,20 +940,15 @@ pub(super) async fn run_darkirc_daemon(
             if this_daemon_should_exit(mesh_generation) {
                 break;
             }
-            if !crate::transport_manager::mesh_enabled() {
-                smol::future::race(
-                    wait_for_stop(&mesh_stop_rx),
-                    crate::mesh::wait_for_mesh_wake(),
-                )
-                .await;
-                continue;
+            if crate::transport_manager::mesh_enabled() {
+                drain_mesh_inbound(&mesh_eg).await;
             }
-            drain_mesh_inbound(&mesh_eg).await;
+            // Every inbound enqueue (`mesh_ingest_link_bytes`) and mesh toggle
+            // notifies the bounded(1) wake channel, so a packet that lands
+            // mid-drain leaves a token and the next wait returns at once.
             smol::future::race(
                 wait_for_stop(&mesh_stop_rx),
-                smol::future::race(crate::mesh::wait_for_mesh_wake(), async {
-                    smol::Timer::after(std::time::Duration::from_millis(250)).await;
-                }),
+                crate::mesh::wait_for_mesh_wake(),
             )
             .await;
         }

@@ -472,12 +472,12 @@ fn verify_and_build_signed_card(
     let clean_nick = clean_nick_opt(nick.as_deref())?;
     let cap_csv = caps.join(",");
 
-    let sig_raw = URL_SAFE_NO_PAD
-        .decode(sig_b64url.trim())
-        .map_err(|_| DarkfiWalletNativeError::CryptoError("invalid card signature encoding".into()))?;
-    let sig_arr: [u8; 64] = sig_raw
-        .try_into()
-        .map_err(|_| DarkfiWalletNativeError::CryptoError("invalid card signature length".into()))?;
+    let sig_raw = URL_SAFE_NO_PAD.decode(sig_b64url.trim()).map_err(|_| {
+        DarkfiWalletNativeError::CryptoError("invalid card signature encoding".into())
+    })?;
+    let sig_arr: [u8; 64] = sig_raw.try_into().map_err(|_| {
+        DarkfiWalletNativeError::CryptoError("invalid card signature length".into())
+    })?;
     let signature = Signature::from_bytes(&sig_arr);
 
     let msg = canonical_card_bytes(
@@ -509,16 +509,15 @@ fn extract_uri_with_prefix(text: &str, prefix_lower: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let start = lower.find(prefix_lower)?;
     let rest = &text[start..];
-    let end = rest
-        .find(char::is_whitespace)
-        .unwrap_or(rest.len());
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     let token = rest[..end].trim_end_matches(['.', ',', ';', ')', '>', ']', '"', '\'']);
     Some(token.to_string())
 }
 
 fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalletNativeError> {
-    let url = url::Url::parse(raw_uri)
-        .map_err(|_| DarkfiWalletNativeError::CryptoError("malformed nighthawk://card URI".into()))?;
+    let url = url::Url::parse(raw_uri).map_err(|_| {
+        DarkfiWalletNativeError::CryptoError("malformed nighthawk://card URI".into())
+    })?;
     let mut id: Option<String> = None;
     let mut k: Option<String> = None;
     let mut e: Option<u64> = None;
@@ -554,14 +553,14 @@ fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalle
     let dm_public_b58 = k
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing k in card URI".into()))?;
-    let dm_epoch = e
-        .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing e in card URI".into()))?;
+    let dm_epoch =
+        e.ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing e in card URI".into()))?;
     let cap_csv = cap_raw
         .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing cap in card URI".into()))?;
     let cap_items: Vec<String> = cap_csv.split(',').map(str::to_string).collect();
     let caps = normalize_capabilities(&cap_items, false)?;
-    let timestamp_unix = ts
-        .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing ts in card URI".into()))?;
+    let timestamp_unix =
+        ts.ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing ts in card URI".into()))?;
     let sig_str = sig
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing sig in card URI".into()))?;
@@ -664,7 +663,9 @@ fn parse_legacy_contact_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWa
     })
 }
 
-fn parse_legacy_share_line(text: &str) -> Option<Result<ParsedContactCard, DarkfiWalletNativeError>> {
+fn parse_legacy_share_line(
+    text: &str,
+) -> Option<Result<ParsedContactCard, DarkfiWalletNativeError>> {
     let idx = text.find(LEGACY_SHARE_PREFIX)?;
     let rest = &text[idx + LEGACY_SHARE_PREFIX.len()..];
     let token: String = rest
@@ -853,9 +854,9 @@ mod tests {
 
     fn alt_mnemonic_22() -> Vec<String> {
         vec![
-            "zoo", "zone", "zero", "youth", "young", "you", "yellow", "year",
-            "yard", "wrong", "write", "wrap", "worth", "worry", "world", "work",
-            "word", "wood", "wonder", "woman", "wolf", "witness",
+            "zoo", "zone", "zero", "youth", "young", "you", "yellow", "year", "yard", "wrong",
+            "write", "wrap", "worth", "worry", "world", "work", "word", "wood", "wonder", "woman",
+            "wolf", "witness",
         ]
         .into_iter()
         .map(str::to_string)
@@ -944,8 +945,14 @@ mod tests {
 
         let dm_sk_bytes = bs58::decode(&id0_e0.dm_secret_b58).into_vec().expect("b58");
         assert_ne!(dm_sk_bytes.as_slice(), &money_seed[..]);
-        assert_ne!(id0_e0.ed25519_public.as_slice(), money_pk.to_bytes().as_slice());
-        assert_ne!(id0_e0.ed25519_public.as_slice(), money_hd_pk.to_bytes().as_slice());
+        assert_ne!(
+            id0_e0.ed25519_public.as_slice(),
+            money_pk.to_bytes().as_slice()
+        );
+        assert_ne!(
+            id0_e0.ed25519_public.as_slice(),
+            money_hd_pk.to_bytes().as_slice()
+        );
 
         let dbg = format!("{id0_e0:?}");
         assert!(!dbg.contains(&id0_e0.dm_secret_b58));
@@ -966,8 +973,7 @@ mod tests {
 
         let ciphertext = crate::chacha_encrypt_dm(alice_sk, bob_pk, "hello nighthawk rtc".into())
             .expect("encrypt");
-        let plaintext =
-            crate::chacha_decrypt_dm(bob_sk, alice_pk, ciphertext).expect("decrypt");
+        let plaintext = crate::chacha_decrypt_dm(bob_sk, alice_pk, ciphertext).expect("decrypt");
         assert_eq!(plaintext, "hello nighthawk rtc");
     }
 
