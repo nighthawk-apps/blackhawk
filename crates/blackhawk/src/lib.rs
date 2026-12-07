@@ -6,6 +6,7 @@
 #[cfg(all(feature = "nym-android", target_os = "android"))]
 mod android_tls;
 mod birthday;
+pub use birthday::checkpoint_birthday;
 pub mod block_cache;
 mod block_times;
 pub mod bootstrap;
@@ -781,6 +782,34 @@ fn bridge_ping() -> String {
     "pong".to_owned()
 }
 
+/// Pin shape, userinfo smuggling (S8), and the pin requirement for remote
+/// HTTPS. Shared by wallet bootstrap and [`lightwallet_chain_tip`].
+fn validate_lightwallet_endpoint(url: &str, tls_pin: Option<&[u8]>) -> ResultWallet<()> {
+    if url.trim().is_empty() {
+        return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+    }
+    if let Some(pin) = tls_pin {
+        if pin.is_empty() || !pin.len().is_multiple_of(32) || pin.len() > 128 {
+            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+        }
+    }
+    if crate::lightwallet_client::url_has_userinfo(url) {
+        return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+    }
+    let parsed = crate::lightwallet_client::parse_lightwallet_endpoint(url);
+    let grpc = &parsed.grpc_url;
+    if grpc.starts_with("https://") {
+        let host = crate::lightwallet_client::extract_host_from_url(grpc);
+        let has_pin = tls_pin
+            .map(|p| !p.is_empty() && p.len().is_multiple_of(32))
+            .unwrap_or(false);
+        if !crate::lightwallet_client::is_loopback_host(host) && !has_pin {
+            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+        }
+    }
+    Ok(())
+}
+
 fn validate_bootstrap(config: &DrkBootstrapConfig) -> ResultWallet<()> {
     let network = config.network.trim();
     if network != "mainnet" && network != "testnet" && network != "localnet" {
@@ -798,31 +827,10 @@ fn validate_bootstrap(config: &DrkBootstrapConfig) -> ResultWallet<()> {
         return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
     }
 
-    if let Some(pin) = &config.lightwallet_tls_pin_sha256 {
-        if pin.is_empty() || !pin.len().is_multiple_of(32) || pin.len() > 128 {
-            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
-        }
-    }
-    // S8: reject userinfo smuggling and enforce TLS pin for remote HTTPS endpoints.
-    {
-        if crate::lightwallet_client::url_has_userinfo(&config.lightwallet_server_url) {
-            return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
-        }
-        let parsed =
-            crate::lightwallet_client::parse_lightwallet_endpoint(&config.lightwallet_server_url);
-        let grpc = &parsed.grpc_url;
-        if grpc.starts_with("https://") {
-            let host = crate::lightwallet_client::extract_host_from_url(grpc);
-            let has_pin = config
-                .lightwallet_tls_pin_sha256
-                .as_ref()
-                .map(|p| !p.is_empty() && p.len().is_multiple_of(32))
-                .unwrap_or(false);
-            if !crate::lightwallet_client::is_loopback_host(host) && !has_pin {
-                return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
-            }
-        }
-    }
+    validate_lightwallet_endpoint(
+        &config.lightwallet_server_url,
+        config.lightwallet_tls_pin_sha256.as_deref(),
+    )?;
     if let Some(rpc_url) = config
         .darkfid_rpc_url
         .as_deref()
@@ -913,6 +921,139 @@ impl Drop for ZeroizeConfigGuard {
     }
 }
 
+/// Select and start the lightwalletd route: Nym, then Tor, then direct.
+///
+/// Remote endpoints only; loopback stays direct. Fails closed when direct is
+/// disabled and neither proxy was requested. Sets the process-wide SOCKS
+/// default that every [`crate::lightwallet_client::LightwalletClient`] dials
+/// through, so callers must not open their own clearnet client.
+fn configure_lightwallet_route(
+    lightwallet_server_url: &str,
+    use_nym: bool,
+    nym_socks_port: u16,
+    use_tor: bool,
+    tor_socks_port: u16,
+) -> ResultWallet<sync::RouteGate> {
+    let remote_lwd = !lightwallet_url_is_loopback(lightwallet_server_url);
+    if remote_lwd && !use_nym && !use_tor && crate::transport_manager::direct_disabled() {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "direct connection is permanently disabled in settings; enable Nym or Tor".to_string(),
+        ));
+    }
+    let route = if remote_lwd && use_nym {
+        let port = start_nym_route(nym_socks_port)?;
+        crate::transport_manager::note_wallet_route(sync::RouteGate::Nym, port, tor_socks_port);
+        crate::lightwallet_client::set_default_socks5_proxy(Some(("127.0.0.1".to_string(), port)));
+        tracing::info!(
+            "Nym routing enabled: remote lightwalletd traffic via mixnet SOCKS5 on 127.0.0.1:{port}"
+        );
+        sync::RouteGate::Nym
+    } else if remote_lwd && use_tor {
+        stop_nym_proxy();
+        let port = if tor_socks_port == 0 {
+            9050
+        } else {
+            tor_socks_port
+        };
+        crate::tor::start_arti_proxy(port)?;
+        crate::transport_manager::note_wallet_route(sync::RouteGate::Tor, nym_socks_port, port);
+        // Circuit bootstrap can take ~2 minutes on first launch. The sync
+        // thread waits on `RouteGate::Tor` before its first dial.
+        crate::lightwallet_client::set_default_socks5_proxy(Some(("127.0.0.1".to_string(), port)));
+        tracing::info!(
+            "Tor routing enabled: remote lightwalletd traffic via arti SOCKS5 on 127.0.0.1:{port}"
+        );
+        sync::RouteGate::Tor
+    } else {
+        crate::transport_manager::note_wallet_route(
+            sync::RouteGate::Direct,
+            nym_socks_port,
+            tor_socks_port,
+        );
+        crate::lightwallet_client::set_default_socks5_proxy(None);
+        sync::RouteGate::Direct
+    };
+    Ok(route)
+}
+
+/// How long [`lightwallet_chain_tip`] waits for a Nym or Tor route. Arti's
+/// first bootstrap can take about two minutes.
+const CHAIN_TIP_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+const CHAIN_TIP_ATTEMPTS: u32 = 3;
+
+/// Current lightwalletd chain tip, read before a new wallet exists so the app
+/// can store a checkpoint birthday ([`checkpoint_birthday`]) and show it with
+/// the seed backup.
+///
+/// Uses the wallet's route (Nym, Tor, or direct, with the same fail-closed
+/// rules) and TLS pin, and `LightwalletClient::get_light_info`. It never
+/// opens a separate clearnet client. Blocks until the route is up, so call it
+/// off the UI thread.
+pub fn lightwallet_chain_tip(
+    lightwallet_server_url: String,
+    lightwallet_tls_pin_sha256: Option<Vec<u8>>,
+    use_tor: bool,
+    tor_socks_port: u16,
+    use_nym: bool,
+    nym_socks_port: u16,
+    cache_path: String,
+) -> ResultWallet<u32> {
+    install_panic_hook_once();
+    validate_lightwallet_endpoint(
+        &lightwallet_server_url,
+        lightwallet_tls_pin_sha256.as_deref(),
+    )?;
+    if cache_path.trim().is_empty() {
+        return Err(DarkfiWalletNativeError::InvalidBootstrapConfig);
+    }
+    let tls_pins = parse_tls_pins(lightwallet_tls_pin_sha256.as_deref())
+        .map_err(|_| DarkfiWalletNativeError::InvalidBootstrapConfig)?;
+    // Arti refuses to start until this directory exists.
+    crate::tor::set_arti_storage_dir(std::path::PathBuf::from(&cache_path));
+    crate::lightwallet_client::remember_tls_pins(&lightwallet_server_url, &tls_pins);
+    let route = configure_lightwallet_route(
+        &lightwallet_server_url,
+        use_nym,
+        nym_socks_port,
+        use_tor,
+        tor_socks_port,
+    )?;
+
+    block_on(async {
+        let deadline = std::time::Instant::now() + CHAIN_TIP_ROUTE_WAIT;
+        while !route.ready() {
+            if route.failed() {
+                return Err(DarkfiWalletNativeError::ConnectionFailed(
+                    route.failed_message().to_string(),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(DarkfiWalletNativeError::NetworkTimeout(
+                    route.waiting_message().to_string(),
+                ));
+            }
+            smol::Timer::after(std::time::Duration::from_millis(250)).await;
+        }
+        let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pins(
+            &lightwallet_server_url,
+            &tls_pins,
+        );
+        let mut last_err = String::new();
+        for attempt in 0..CHAIN_TIP_ATTEMPTS {
+            if attempt > 0 {
+                smol::Timer::after(std::time::Duration::from_secs(2u64 << attempt)).await;
+            }
+            match client.get_light_info().await {
+                Ok(info) => return Ok(info.chain_tip_height),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(DarkfiWalletNativeError::ConnectionFailed(
+            crate::sync::redact_sync_error(&last_err),
+        ))
+    })
+}
+
 impl DarkfiWalletHandle {
     pub fn new(config: DrkBootstrapConfig) -> ResultWallet<Self> {
         let guard = ZeroizeConfigGuard(config);
@@ -932,64 +1073,13 @@ impl DarkfiWalletHandle {
         // Nym or Tor routing (fail-closed) for remote lightwalletd only. Loopback
         // stays direct, so a local server must not block wallet open on bootstrap.
         // Nym wins when both are requested.
-        let remote_lwd = !lightwallet_url_is_loopback(&config.lightwallet_server_url);
-        if remote_lwd
-            && !config.use_nym
-            && !config.use_tor
-            && crate::transport_manager::direct_disabled()
-        {
-            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
-                "direct connection is permanently disabled in settings; enable Nym or Tor"
-                    .to_string(),
-            ));
-        }
-        let route = if remote_lwd && config.use_nym {
-            let port = start_nym_route(config.nym_socks_port)?;
-            crate::transport_manager::note_wallet_route(
-                sync::RouteGate::Nym,
-                port,
-                config.tor_socks_port,
-            );
-            crate::lightwallet_client::set_default_socks5_proxy(Some((
-                "127.0.0.1".to_string(),
-                port,
-            )));
-            tracing::info!(
-                "Nym routing enabled: remote lightwalletd traffic via mixnet SOCKS5 on 127.0.0.1:{port}"
-            );
-            sync::RouteGate::Nym
-        } else if remote_lwd && config.use_tor {
-            stop_nym_proxy();
-            let port = if config.tor_socks_port == 0 {
-                9050
-            } else {
-                config.tor_socks_port
-            };
-            crate::tor::start_arti_proxy(port)?;
-            crate::transport_manager::note_wallet_route(
-                sync::RouteGate::Tor,
-                config.nym_socks_port,
-                port,
-            );
-            // Circuit bootstrap can take ~2 minutes on first launch. The sync
-            // thread waits on `RouteGate::Tor` before its first dial.
-            crate::lightwallet_client::set_default_socks5_proxy(Some((
-                "127.0.0.1".to_string(),
-                port,
-            )));
-            tracing::info!(
-                "Tor routing enabled: remote lightwalletd traffic via arti SOCKS5 on 127.0.0.1:{port}"
-            );
-            sync::RouteGate::Tor
-        } else {
-            crate::transport_manager::note_wallet_route(
-                sync::RouteGate::Direct,
-                config.nym_socks_port,
-                config.tor_socks_port,
-            );
-            crate::lightwallet_client::set_default_socks5_proxy(None);
-            sync::RouteGate::Direct
-        };
+        let route = configure_lightwallet_route(
+            &config.lightwallet_server_url,
+            config.use_nym,
+            config.nym_socks_port,
+            config.use_tor,
+            config.tor_socks_port,
+        )?;
 
         let ex = try_shared_executor().map_err(DarkfiWalletNativeError::native)?;
         // Seeding dials lightwalletd. Before the tunnel is up it would only time
@@ -1857,6 +1947,33 @@ mod tests {
             validate_bootstrap(&cfg),
             Err(DarkfiWalletNativeError::InvalidBootstrapConfig)
         ));
+    }
+
+    #[test]
+    fn lightwallet_chain_tip_rejects_bad_endpoint_before_dialing() {
+        let reject = |url: &str, pin: Option<Vec<u8>>, cache: &str| {
+            matches!(
+                lightwallet_chain_tip(url.into(), pin, false, 0, false, 0, cache.into()),
+                Err(DarkfiWalletNativeError::InvalidBootstrapConfig)
+            )
+        };
+        assert!(reject("tcp+tls://lw.darkfi.xyz:9067", None, "/tmp/bh-tip"));
+        assert!(reject(
+            "https://user:pw@lw.darkfi.xyz:9067",
+            Some(vec![0xAB; 32]),
+            "/tmp/bh-tip"
+        ));
+        assert!(reject(
+            "https://lw.darkfi.xyz:9067",
+            Some(vec![0xAB; 31]),
+            "/tmp/bh-tip"
+        ));
+        assert!(reject(
+            "https://lw.darkfi.xyz:9067",
+            Some(vec![0xAB; 32]),
+            " "
+        ));
+        assert!(reject("", None, "/tmp/bh-tip"));
     }
 
     #[test]

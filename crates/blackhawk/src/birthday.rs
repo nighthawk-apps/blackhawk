@@ -75,9 +75,34 @@ pub fn pre_birthday_commitment_range(birthday_height: u32) -> Option<(u32, u32)>
     }
 }
 
+/// Birthday for a freshly created wallet: the greatest multiple of 1000
+/// strictly below the lightwalletd tip. `0` only when the tip is below 1001.
+///
+/// Same rule as Moonshine's `checkpoint_birthday`. Checkpoints are published
+/// every 1000 blocks, so the wallet restores from one at or below this height.
+pub fn checkpoint_birthday(tip: u32) -> u32 {
+    if tip == 0 {
+        return 0;
+    }
+    let behind = tip - 1;
+    behind - (behind % 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_birthday_is_last_thousand_strictly_behind_tip() {
+        assert_eq!(checkpoint_birthday(15_234), 15_000);
+        assert_eq!(checkpoint_birthday(15_000), 14_000);
+        assert_eq!(checkpoint_birthday(1_001), 1_000);
+        assert_eq!(checkpoint_birthday(1_000), 0);
+        assert_eq!(checkpoint_birthday(999), 0);
+        assert_eq!(checkpoint_birthday(1), 0);
+        assert_eq!(checkpoint_birthday(0), 0);
+        assert_eq!(checkpoint_birthday(u32::MAX), 4_294_967_000);
+    }
 
     #[test]
     fn fresh_wallet_has_no_pre_birthday_range() {

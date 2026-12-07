@@ -2,6 +2,10 @@ namespace blackhawk {
     string bridge_version();
     string bridge_ping();
     sequence<string> generate_darkfi_mnemonic();
+    /// Lightwalletd chain tip over the wallet route (Nym/Tor/direct, TLS pin).
+    /// Call before creating a wallet to derive its checkpoint birthday.
+    [Throws=DarkfiWalletNativeError]
+    u32 lightwallet_chain_tip(string lightwallet_server_url, sequence<u8>? lightwallet_tls_pin_sha256, boolean use_tor, u16 tor_socks_port, boolean use_nym, u16 nym_socks_port, string cache_path);
     sequence<string> generate_bip39_chat_mnemonic();
     boolean validate_darkfi_mnemonic(sequence<string> phrase);
     sequence<u8>? decode_chat_entropy(sequence<string> phrase);

@@ -192,7 +192,7 @@ impl RouteGate {
     }
 
     /// Bootstrap gave up or the proxy was stopped; only a proxy restart helps.
-    fn failed(self) -> bool {
+    pub(crate) fn failed(self) -> bool {
         if crate::transport_manager::session_direct() {
             return false;
         }
@@ -203,7 +203,7 @@ impl RouteGate {
         }
     }
 
-    fn waiting_message(self) -> &'static str {
+    pub(crate) fn waiting_message(self) -> &'static str {
         match self {
             RouteGate::Direct => "Connecting to lightwalletd…",
             RouteGate::Nym => "Waiting for Nym mixnet…",
@@ -211,7 +211,7 @@ impl RouteGate {
         }
     }
 
-    fn failed_message(self) -> &'static str {
+    pub(crate) fn failed_message(self) -> &'static str {
         match self {
             RouteGate::Nym => "Nym mixnet unavailable — waiting for it to restart",
             _ => "Tor unavailable — waiting for it to restart",
