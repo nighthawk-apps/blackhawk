@@ -105,3 +105,8 @@ else
 fi
 
 echo "Wrote $XCFRAMEWORK"
+if [ "$DEVICE_ONLY" = "1" ]; then
+  echo "warning: DarkfiCore.xcframework now has only the device slice; simulator builds fail until this runs without DEVICE_ONLY=1." >&2
+elif [ "$SIM_ONLY" = "1" ]; then
+  echo "warning: DarkfiCore.xcframework now has only the simulator slice; device builds and archives fail until this runs without SIM_ONLY=1." >&2
+fi
