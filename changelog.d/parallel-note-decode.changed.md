@@ -1,0 +1,1 @@
+- Decode notes in parallel when a window holds more than one 48-note chunk; decoding decompresses each ephemeral key and was the slowest sequential step left. The Zakura self-check now covers batch sizes 1, 16 and 40, one in each of its three internal paths.

@@ -64,54 +64,15 @@ impl SlidingWindowLimiter {
 /// Raise tonic's 4 MiB default for UnifOMR v2 detection-key uploads (~30 MiB each).
 pub(super) const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 
-/// `testnet.lightwalletd.com` is behind Cloudflare. A request whose
-/// `content-type` is exactly `application/grpc` is answered with HTTP 403 and
-/// an HTML page, which the sync loop reports as a lost connection. The same
-/// gRPC framing with a charset parameter is proxied, and lightwalletd accepts it.
-fn cloudflare_grpc_content_type(
-    mut request: tonic::Request<()>,
-) -> Result<tonic::Request<()>, tonic::Status> {
-    request.metadata_mut().insert(
-        "content-type",
-        tonic::metadata::MetadataValue::from_static("application/grpc; charset=utf-8"),
-    );
-    Ok(request)
-}
-
-pub(super) type LwdInterceptorFn =
-    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
-
 pub(super) type LwdGrpcClient =
     lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient<
-        tonic::service::interceptor::InterceptedService<
-            tonic::transport::Channel,
-            LwdInterceptorFn,
-        >,
+        tonic::transport::Channel,
     >;
 
 pub(super) fn lwd_client(channel: tonic::transport::Channel) -> LwdGrpcClient {
-    lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::with_interceptor(
-        channel,
-        cloudflare_grpc_content_type as LwdInterceptorFn,
-    )
-    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-}
-
-#[cfg(test)]
-mod content_type_tests {
-    #[test]
-    fn cloudflare_content_type_is_not_the_bare_grpc_value() {
-        let request = tonic::Request::new(());
-        let request = super::cloudflare_grpc_content_type(request).expect("interceptor");
-        let value = request
-            .metadata()
-            .get("content-type")
-            .expect("content-type")
-            .to_str()
-            .expect("ascii");
-        assert_eq!(value, "application/grpc; charset=utf-8");
-    }
+    lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
 }
 
 /// Process-wide default SOCKS5 proxy for **remote** lightwalletd traffic.

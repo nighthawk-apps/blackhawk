@@ -16,7 +16,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Check formatting
-        run: cargo fmt -p blackhawk-unifomr -p blackhawk -- --check
+        run: cargo fmt -p blackhawk-unifomr -p blackhawk-scan -p blackhawk -- --check
       - name: Clippy blackhawk-unifomr
         run: cargo clippy -p blackhawk-unifomr --all-targets --no-deps -- -D warnings
       - name: Test blackhawk-unifomr
@@ -40,3 +40,25 @@ jobs:
           else
             python3 scripts/check-changelog.py
           fi
+
+  scan:
+    # x86_64 runs portable Rust; the ARM64 runner also assembles and runs
+    # Zakura's AArch64 field multiplication.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy blackhawk-scan
+        run: cargo clippy -p blackhawk-scan --all-targets --no-deps -- -D warnings
+      - name: Test blackhawk-scan
+        run: cargo test -p blackhawk-scan
+      - name: Test blackhawk-scan without assembly
+        run: cargo test -p blackhawk-scan --no-default-features

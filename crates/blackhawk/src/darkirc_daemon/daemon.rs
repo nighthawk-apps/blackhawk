@@ -324,7 +324,6 @@ pub(super) fn start_darkirc_inner(
 
     let db_path = PathBuf::from(&datastore_path);
     set_datastore_path(db_path.clone());
-    load_dm_contacts_from_datastore(&db_path);
     let cb: Option<Arc<dyn DarkircEventCallback>> = callback.map(Arc::from);
     DAG_SYNCED.store(0, Ordering::Relaxed);
     set_phase(PHASE_STARTING);

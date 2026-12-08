@@ -1,0 +1,1 @@
+- Remove pre-release compatibility paths: the plaintext DarkIRC DM contact bundle loader, the outgoing-echo file purge, and plaintext rows in the compact-block cache and payment metadata. The cache key is now required, and a plaintext row is an error.

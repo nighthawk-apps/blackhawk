@@ -1582,9 +1582,9 @@ impl DarkfiWalletHandle {
         block_on(async {
             let cache_db = std::path::Path::new(&cache_path).join("compact_blocks.db");
             if cache_db.exists() {
-                if let Ok(cache) = block_cache::MobileBlockCache::open_with_key(
+                if let Ok(cache) = block_cache::MobileBlockCache::open(
                     cache_db.to_str().unwrap_or("compact_blocks.db"),
-                    Some(self.cache_key),
+                    self.cache_key,
                 ) {
                     let _ = cache.prune_above(rewind_to_height);
                 }

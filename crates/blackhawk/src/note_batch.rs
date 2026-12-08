@@ -40,13 +40,16 @@ pub fn decrypt_money_notes(
     secrets: &[SecretKey],
     notes: &[(Vec<u8>, Vec<u8>)],
 ) -> Vec<Option<(MoneyNote, SecretKey)>> {
-    let decoded: Vec<Option<AeadEncryptedNote>> = notes
-        .iter()
-        .map(|(_, encrypted)| {
-            let mut cursor = Cursor::new(encrypted.as_slice());
-            AeadEncryptedNote::decode(&mut cursor).ok()
-        })
-        .collect();
+    // Decoding decompresses the ephemeral key (a square root per note), which
+    // costs about a quarter of the batched multiply, so large windows split it too.
+    let decode = |(_, encrypted): &(Vec<u8>, Vec<u8>)| {
+        AeadEncryptedNote::decode(&mut Cursor::new(encrypted.as_slice())).ok()
+    };
+    let decoded: Vec<Option<AeadEncryptedNote>> = if notes.len() <= BATCH_CHUNK {
+        notes.iter().map(decode).collect()
+    } else {
+        notes.par_iter().map(decode).collect()
+    };
     let epks: Vec<pallas::Point> = decoded
         .iter()
         .map(|note| {

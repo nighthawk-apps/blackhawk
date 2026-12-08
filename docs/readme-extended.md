@@ -1,10 +1,10 @@
 # Blackhawk — Extended Documentation
 
-Detailed workspace layout, consumption notes, UnifOMR policy, and security guarantees moved out of the root [`README.md`](../README.md).
+Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, and security guarantees moved out of the root [`README.md`](../README.md).
 
 ## Workspace layout
 
-`crates/blackhawk` bundles upstream DarkFi at `third_party/darkfi` (`b87318e80968ea071fbd3a56eb1ea17110252753`) as a git submodule.
+`crates/blackhawk` bundles upstream DarkFi at `third_party/darkfi` (`ad255f5f847e2968ab62e772310e739516bc1614`) as a git submodule.
 
 Sibling Nighthawk workspace layout:
 
@@ -24,9 +24,52 @@ UnifOMR v2 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2`
 
 Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items tracked for the upcoming DarkFi `breaking-darkfid` merge are in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md); that merge will replace `third_party/darkfi` in one update without vendoring a second DarkFi tree ahead of it.
 
+## Faster trial decryption
+
+`crates/blackhawk-scan` opens DarkFi `AeadEncryptedNote`s in batches. It has no DarkFi dependency (DarkFi appears only in its tests), so Moonshine uses the same code without the FFI.
+
+### Pipeline
+
+For each sync window:
+
+1. `prepare` normalizes every ephemeral key with one shared inversion and keeps its 32-byte encoding, so key derivation never re-encodes a point. Identity keys open nothing.
+2. `agree_batch` multiplies a chunk of ephemeral keys by one scalar, `fp_mod_fv(secret)`.
+3. `open_note` derives the note key (BLAKE2b-256, personal `DarkFiSaplingKDF`, over shared ‖ epk) and opens the ChaCha20-Poly1305 ciphertext (zero nonce, no AAD), as DarkFi's `AeadEncryptedNote::decrypt` does.
+
+[`crates/blackhawk/src/note_batch.rs`](../crates/blackhawk/src/note_batch.rs) calls it for Android, iOS and desktop in chunks of 48 notes spread over rayon; note decoding, which decompresses each ephemeral key, is spread the same way. Moonshine calls it from `src/sync/trial.rs`. The FFI and its results are unchanged.
+
+### Backends
+
+| Backend | Library | How it works |
+|---|---|---|
+| `Zakura` (default) | [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) `=5.4.0` (MIT OR Apache-2.0), a fork of `pasta_curves` 0.5.2 | `batch_mul_same_scalar_vartime`: Eisenstein-integer joint NAF recoding of the scalar, then batch-affine ladder columns that share one inversion across points from 32 points up. The `aarch64-asm` feature, on by default, adds hand-written field multiplication on 64-bit little-endian AArch64 Unix targets: Android, iOS, macOS and Linux arm64. Other targets use portable Rust. |
+| `Glv` (fallback) | `pasta_curves` 0.5.2 with the `glv` feature | Decomposes the scalar once, builds the point tables with one shared normalization, then multiplies each point. |
+
+Zakura is a separate package under the alias `zpasta`, bridged through canonical encodings, because it moves `ff` and `group` to 0.14 while DarkFi stays on 0.13. The first call to `backend()` runs a self-check: three scalars (a fixed value, −1 and 3) against 40 multiples of the generator, at batch sizes 1, 16 and 40 (one in each of Zakura's three internal paths), compared with plain `P * k` from upstream `pasta_curves`. Any mismatch selects `Glv` for the rest of the process. The tests check that both backends give the same bytes as DarkFi's `decrypt` at batch sizes from 0 to 130.
+
+Both backends take time that depends only on the viewing-key scalar, never on a note's contents or on whether it decrypts. Upstream DarkFi's windowed NAF behaves the same way. Zakura's write-up is at [zakura.com/engineering/key-agreement](https://zakura.com/engineering/key-agreement/).
+
+### Measurements
+
+Volla Phone Quintus (MediaTek MT6877V, Android 16), one core, microseconds per note including key derivation and AEAD, batches of 48:
+
+| Path | Cortex-A78 | Cortex-A55 |
+|---|---|---|
+| Previous Nighthawk batch (wNAF) | 107 | 412 |
+| `pasta_curves` GLV batch | 61 | 222 |
+| Zakura with AArch64 assembly | 37 | 157 |
+
+On all eight cores, one 4,096-note window takes 129 ms with the previous batch and 50 ms with Zakura. Chunk sizes from 32 to 128 measure the same within noise.
+
+### DarkFi SDK
+
+The pinned DarkFi branch `nighthawk-testnet` also switches `sapling_ka_agree` to `pasta_curves` GLV. That speeds up a single-note `AeadEncryptedNote::decrypt` from 117 µs to 89 µs on the A78. The change is proposed upstream; once DarkFi merges it, the branch carries no cryptography changes.
+
+Run the tests with `cargo test -p blackhawk-scan`.
+
 ## Publishing & consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.3`; light-wallet proto is `2.2.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
+Crate version, `bridge_version()`, and git tag are `v0.4.5`; light-wallet proto is `2.2.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (pure Rust, MIT)
 
@@ -39,12 +82,12 @@ cargo package -p blackhawk-unifomr
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.3" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.5" }
 ```
 
 ### 2. `blackhawk` Rust FFI crate
 
-`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`b87318e80968ea071fbd3a56eb1ea17110252753`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
+`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`ad255f5f847e2968ab62e772310e739516bc1614`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 
@@ -61,7 +104,7 @@ cargo run -p blackhawk --bin uniffi-bindgen --features darkirc,nym -- generate \
 
 ## Security highlights
 
-- **Zero production `.unwrap()` calls** in `blackhawk` and `blackhawk-unifomr`; `[lints.rust] warnings = "deny"` is enforced on both crates.
+- **Zero production `.unwrap()` calls** in `blackhawk`, `blackhawk-unifomr` and `blackhawk-scan`; `[lints.rust] warnings = "deny"` is enforced on all three crates.
 - **Nym + Arti Tor + Direct lock:** `transport_manager` supports atomic route switching and a fail-closed `set_direct_disabled(true)` lock.
 - **Fail-closed optional features:** Calling chat or Nym entrypoints when built without `darkirc`/`nym` returns `DarkfiWalletNativeError::FeatureDisabled` without mutating active transport state.
 - **DarkIRC Double Ratchet (`NHDR1:`):** Optional wallet-level per-message forward secrecy layered inside the standard upstream `irc2::crypto::saltbox` wire envelope.

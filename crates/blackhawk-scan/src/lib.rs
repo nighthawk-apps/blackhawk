@@ -190,7 +190,9 @@ pub fn open_note(shared: &[u8; 32], epk: &Ephemeral, ciphertext: &[u8]) -> Optio
 }
 
 /// Compares Zakura's batch ladder with upstream's constant-time
-/// multiplication on fixed inputs, on both sides of its batch-affine gate.
+/// multiplication on fixed inputs. The batch sizes 1, 16 and 40 reach all
+/// three of Zakura's paths: per-point tables (under 8 points), the batched
+/// affine table builder (8 to 31) and the batch-affine ladder (32 and up).
 fn zakura_self_check() -> bool {
     let scalars = [
         pallas::Scalar::from_raw([
@@ -210,7 +212,7 @@ fn zakura_self_check() -> bool {
         return false;
     }
     for k in &scalars {
-        for n in [1usize, 7, prepared.len()] {
+        for n in [1usize, 16, prepared.len()] {
             let batch: Vec<&Ephemeral> = prepared[..n].iter().collect();
             let expected = affine_bytes(&points[..n].iter().map(|p| p * k).collect::<Vec<_>>());
             if agree_zakura(k, &batch) != expected {

@@ -66,7 +66,6 @@ cargo run -p blackhawk --bin uniffi-bindgen --features darkirc,nym -- generate \
     "$FFI_SRC/src/blackhawk.udl" \
     --language swift \
     --crate blackhawk \
-    --config "$FFI_SRC/uniffi.toml" \
     --metadata-no-deps \
     --out-dir "$BINDGEN_OUT" \
     --no-format

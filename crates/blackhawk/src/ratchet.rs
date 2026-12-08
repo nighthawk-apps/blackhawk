@@ -737,29 +737,15 @@ fn wire_digest(wire_text: &str) -> [u8; 32] {
     *blake3::hash(wire_text.as_bytes()).as_bytes()
 }
 
-fn outgoing_echo_path(dir: &Path, my_secret: &[u8; 32], their_public: &[u8; 32]) -> PathBuf {
-    let id = contact_echo_key(my_secret, their_public);
-    let hex_id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
-    dir.join(format!("nh_ratchet_{hex_id}_out.enc"))
-}
-
 /// Cache plaintext *strictly in memory* (`Zeroizing<String>`) for our own
 /// outgoing `NHDR1:` ciphertext so DarkIRC EventGraph echo/replay displays
 /// the sent message without writing sent DM plaintexts under static keys.
 pub fn store_outgoing_echo(
-    dir: Option<&Path>,
     my_secret: &[u8; 32],
     their_public: &[u8; 32],
     wire_text: &str,
     plaintext: &str,
 ) {
-    // Purge any legacy disk echo file encrypted under the static DM key.
-    if let Some(d) = dir {
-        let legacy = outgoing_echo_path(d, my_secret, their_public);
-        if legacy.exists() {
-            let _ = std::fs::remove_file(&legacy);
-        }
-    }
     let cid = contact_echo_key(my_secret, their_public);
     let dig = wire_digest(wire_text);
     if let Ok(mut cache) = OUTGOING_ECHO_CACHE.lock() {

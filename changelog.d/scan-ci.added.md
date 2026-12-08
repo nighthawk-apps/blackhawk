@@ -1,0 +1,1 @@
+- CI runs `cargo fmt`, `clippy -D warnings` and the tests for `blackhawk-scan`, with and without the `aarch64-asm` feature, on x86_64 and ARM64 runners. The build scripts no longer pass the old-style `uniffi.toml` as `--config`; uniffi reads it from the crate root.

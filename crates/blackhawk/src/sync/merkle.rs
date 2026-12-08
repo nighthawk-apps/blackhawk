@@ -37,11 +37,13 @@ pub(super) fn payment_meta_key() -> Option<[u8; 32]> {
 pub(super) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let key = payment_meta_key()
         .ok_or_else(|| "payment metadata encryption key unavailable".to_string())?;
-    crate::block_cache::wrap_cache_blob(Some(&key), plaintext)
+    crate::block_cache::wrap_cache_blob(&key, plaintext)
 }
 
 pub(super) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
-    crate::block_cache::unwrap_cache_blob(payment_meta_key().as_ref(), data)
+    let key = payment_meta_key()
+        .ok_or_else(|| "payment metadata encryption key unavailable".to_string())?;
+    crate::block_cache::unwrap_cache_blob(&key, data)
 }
 /// Cache flag: Money Merkle tree includes height-0 coins after the dummy ZERO leaf.
 pub(super) const WALLET_MERKLE_META_TREE: &str = "wallet_merkle_meta";

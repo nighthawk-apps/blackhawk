@@ -337,15 +337,10 @@ pub(super) const OUTBOUND_SLOTS_FILE: &str = "outbound_slots.json";
 pub(super) static DATASTORE_PATH: std::sync::LazyLock<std::sync::RwLock<Option<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
-/// Set once the legacy on-disk `darkirc_crypto_bundle.json` has been checked/migrated
-/// for the current datastore path so foreign DAG messages never hit the filesystem.
-pub(super) static DM_LEGACY_BUNDLE_LOADED: AtomicBool = AtomicBool::new(false);
-
 pub(super) fn set_datastore_path(path: PathBuf) {
     if let Ok(mut g) = DATASTORE_PATH.write() {
         *g = Some(path);
     }
-    DM_LEGACY_BUNDLE_LOADED.store(false, Ordering::Release);
 }
 
 pub(super) fn current_datastore_path() -> Option<PathBuf> {

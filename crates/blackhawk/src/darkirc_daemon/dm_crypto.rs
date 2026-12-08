@@ -75,14 +75,6 @@ impl Drop for DmContactBoxes {
 }
 
 /// Validate and register a DM contact in memory.
-pub(crate) fn register_dm_contact_checked(
-    nick: &str,
-    my_secret: &[u8],
-    their_public: &[u8],
-) -> Result<(), String> {
-    register_dm_contact_with_ratchet(nick, my_secret, their_public, false)
-}
-
 pub(super) fn register_dm_contact_with_ratchet(
     nick: &str,
     my_secret: &[u8],
@@ -223,70 +215,6 @@ pub fn clear_dm_contacts() {
     crate::ratchet::clear_outgoing_echo_cache();
 }
 
-pub(super) fn load_dm_contacts_from_datastore(dir: &std::path::Path) {
-    DM_LEGACY_BUNDLE_LOADED.store(true, Ordering::Release);
-    let path = dir.join("darkirc_crypto_bundle.json");
-    let Ok(mut raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    for (nick, mut sk, pk) in parse_dm_contacts_json(&raw) {
-        let _ = register_dm_contact_checked(&nick, &sk, &pk);
-        sk.zeroize();
-    }
-    // The legacy bundle holds DM private keys. Overwrite, unlink, and keep in memory only.
-    let _ = std::fs::write(&path, vec![0u8; raw.len()]);
-    let _ = std::fs::remove_file(&path);
-    raw.zeroize();
-}
-
-pub(super) fn parse_dm_contacts_json(raw: &str) -> Vec<(String, Vec<u8>, Vec<u8>)> {
-    // Minimal parse of DarkircCryptoBundle.contacts without a serde_json dep.
-    let mut out = Vec::new();
-    let Some(arr) = raw.split("\"contacts\"").nth(1) else {
-        return out;
-    };
-    for chunk in arr.split('{').skip(1) {
-        let Some(end) = chunk.find('}') else {
-            continue;
-        };
-        let obj = &chunk[..end];
-        let nick = json_string_field(obj, "nick");
-        let secret = json_string_field(obj, "myDmChachaSecretBase58")
-            .or_else(|| json_string_field(obj, "my_dm_chacha_secret_base58"));
-        let public = json_string_field(obj, "dmChachaPublicBase58")
-            .or_else(|| json_string_field(obj, "dm_chacha_public_base58"));
-        if let (Some(nick), Some(secret), Some(public)) = (nick, secret, public) {
-            if let (Ok(sk), Ok(pk)) = (
-                bs58::decode(secret).into_vec(),
-                bs58::decode(public).into_vec(),
-            ) {
-                if sk.len() == 32 && pk.len() == 32 {
-                    out.push((nick.to_string(), sk, pk));
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(super) fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let rest = obj.split(&pat).nth(1)?;
-    let rest = rest.trim_start_matches([' ', ':', '\t']);
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-pub(super) fn ensure_legacy_dm_contacts_loaded() {
-    if DM_LEGACY_BUNDLE_LOADED.load(Ordering::Acquire) {
-        return;
-    }
-    if let Some(dir) = current_datastore_path() {
-        load_dm_contacts_from_datastore(&dir);
-    }
-}
-
 pub(super) struct PresentedPrivmsg {
     pub(super) channel: String,
     pub(super) nick: String,
@@ -298,7 +226,6 @@ pub(super) struct PresentedPrivmsg {
 /// Returns `None` if no registered contact decrypts the payload or if the
 /// decrypted channel sentinel does not match `[0x00; MAX_NICK_LEN]`.
 pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg> {
-    ensure_legacy_dm_contacts_loaded();
     let contacts = DM_CONTACTS.read().ok()?;
     let channel_ct = bs58::decode(&privmsg.channel).into_vec().ok()?;
     let nick_ct = bs58::decode(&privmsg.nick).into_vec().ok()?;
@@ -424,7 +351,6 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
         }
         return Ok(privmsg.channel.clone());
     }
-    ensure_legacy_dm_contacts_loaded();
     let contacts = DM_CONTACTS.read().map_err(|e| e.to_string())?;
     let Some((canonical_name, contact)) = contacts.get_key_value(trimmed_channel).or_else(|| {
         contacts
@@ -475,7 +401,6 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
         }
         *sess = next_sess;
         crate::ratchet::store_outgoing_echo(
-            dir.as_deref(),
             &contact.my_secret,
             &contact.their_public,
             &nhdr_wire,

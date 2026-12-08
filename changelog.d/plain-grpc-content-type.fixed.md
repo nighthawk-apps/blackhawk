@@ -1,0 +1,1 @@
+- Send the standard `application/grpc` content type again. Cloudflare now ends `application/grpc; charset=utf-8` streams without trailers, so every call to `testnet.lightwalletd.com` failed with "missing grpc-status trailer": iOS wallet creation waited on the chain tip until it timed out, and Android sync failed.

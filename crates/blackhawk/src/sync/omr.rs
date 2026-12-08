@@ -365,9 +365,9 @@ pub(crate) async fn all_money_note_secrets(
     Ok(secrets)
 }
 
-/// Advance `key_version` when rotating from an older registration (for example,
-/// migrating a legacy wallet-wide clue_pk at version 1 to a per-address clue_pk)
-/// without bumping fresh registrations past `CLUE_KEY_VERSION` (1).
+/// Advance `key_version` when the server already holds a registration for this
+/// address (for example after a clue key rotation), without bumping fresh
+/// registrations past `CLUE_KEY_VERSION` (1).
 pub(super) fn next_clue_registration_version(current_version: u64, err: &str) -> Option<u64> {
     let lower = err.to_ascii_lowercase();
     if lower.contains("already registered at this key_version") {

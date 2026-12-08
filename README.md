@@ -2,7 +2,7 @@
 
 **Nighthawk's FFI and cryptography core for DarkFi** — standalone Rust workspace providing UniFFI bindings (Kotlin / Swift), C ABI, and pure-Rust UnifOMR v2 shared across Nighthawk Android, iOS, Desktop, Moonshine, and `darkfi-lightwalletd`.
 
-**v0.4.5** · Light-wallet proto `2.2.0` · DarkFi pin `b87318e80` · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
+**v0.4.5** · Light-wallet proto `2.2.0` · DarkFi pin `ad255f5f8` · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
 
 ## Crates
 
@@ -12,6 +12,12 @@
 | **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clues, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), and streaming Batch PIR (zero DarkFi / AGPL deps) |
 | **`blackhawk-scan`** | [`crates/blackhawk-scan`](crates/blackhawk-scan) | Batched trial decryption of DarkFi notes: Zakura's same-scalar GLV ladder (`zakura-pasta-curves`) with a self-checked fallback to upstream `pasta_curves` GLV, then DarkFi's note KDF and ChaCha20-Poly1305. No DarkFi dependency, so moonshine shares it |
 | **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL1` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
+
+## Faster trial decryption
+
+Sync trial-decrypts every note in a window with one viewing key. `blackhawk-scan` does that key agreement with Zakura's curve library, [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) 5.4.0 ([write-up](https://zakura.com/engineering/key-agreement/)). It multiplies many points by the same scalar in one shared ladder and uses AArch64 assembly on Android, iOS, macOS and Linux arm64.
+
+On a Volla Phone Quintus, one Cortex-A78 core opens a note in 37 µs instead of 107 µs. A 4,096-note window on all eight cores takes 50 ms instead of 129 ms. On first use, a self-check compares Zakura with upstream `pasta_curves`; if they ever disagree, the crate switches to upstream GLV. The results are byte-identical either way. Android, iOS, desktop and Moonshine all use it. See the [extended README](docs/readme-extended.md#faster-trial-decryption) for details.
 
 ## Experimental
 
@@ -40,7 +46,7 @@ cargo test -p blackhawk --lib --features darkirc,nym
 
 ## Documentation
 
-- [Extended README](docs/readme-extended.md) — workspace layout, publishing/consuming details, UnifOMR v2 policy, and security highlights
+- [Extended README](docs/readme-extended.md) — workspace layout, faster trial decryption with Zakura, publishing/consuming details, UnifOMR v2 policy, and security highlights
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 - [UnifOMR v2 wire format](crates/blackhawk-unifomr/WIRE.md)

@@ -16,24 +16,18 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 
-/// Legacy retention constant (unused). Prefer `prune_scanned` / `prune_for_sync`.
-pub const DEFAULT_MOBILE_BLOCK_RETENTION: u32 = 2000;
-
 const CACHE_MAGIC: &[u8] = b"NHC1";
 const NONCE_LEN: usize = 24;
 
-pub(crate) fn wrap_cache_blob(key: Option<&[u8; 32]>, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn wrap_cache_blob(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     wrap_blob(key, plaintext)
 }
 
-pub(crate) fn unwrap_cache_blob(key: Option<&[u8; 32]>, data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unwrap_cache_blob(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
     unwrap_blob(key, data)
 }
 
-fn wrap_blob(key: Option<&[u8; 32]>, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(key) = key else {
-        return Ok(plaintext.to_vec());
-    };
+fn wrap_blob(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -47,13 +41,10 @@ fn wrap_blob(key: Option<&[u8; 32]>, plaintext: &[u8]) -> Result<Vec<u8>, String
     Ok(out)
 }
 
-fn unwrap_blob(key: Option<&[u8; 32]>, data: &[u8]) -> Result<Vec<u8>, String> {
+fn unwrap_blob(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
     if !data.starts_with(CACHE_MAGIC) {
-        return Ok(data.to_vec());
+        return Err("compact-block cache entry is not encrypted".into());
     }
-    let Some(key) = key else {
-        return Err("encrypted compact-block cache requires wallet key".into());
-    };
     if data.len() <= CACHE_MAGIC.len() + NONCE_LEN {
         return Err("truncated encrypted compact block".into());
     }
@@ -68,26 +59,20 @@ fn unwrap_blob(key: Option<&[u8; 32]>, data: &[u8]) -> Result<Vec<u8>, String> {
 /// Thread-safe compact block cache for mobile.
 pub struct MobileBlockCache {
     conn: Mutex<Connection>,
-    key: Option<[u8; 32]>,
+    key: [u8; 32],
 }
 
 impl Drop for MobileBlockCache {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        if let Some(ref mut key) = self.key {
-            key.zeroize();
-        }
+        self.key.zeroize();
     }
 }
 
 impl MobileBlockCache {
-    /// Open or create the block cache at the given path (plaintext / legacy).
-    pub fn open(path: &str) -> Result<Self, String> {
-        Self::open_with_key(path, None)
-    }
-
-    /// Open with an optional XChaCha20-Poly1305 key derived from `wallet_pass`.
-    pub fn open_with_key(path: &str, key: Option<[u8; 32]>) -> Result<Self, String> {
+    /// Open or create the block cache. Rows are sealed with XChaCha20-Poly1305
+    /// under `key`, which is derived from `wallet_pass`.
+    pub fn open(path: &str, key: [u8; 32]) -> Result<Self, String> {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -114,7 +99,7 @@ impl MobileBlockCache {
 
     /// Insert a compact block.
     pub fn insert_block(&self, height: u32, data: &[u8]) -> Result<(), String> {
-        let stored = wrap_blob(self.key.as_ref(), data)?;
+        let stored = wrap_blob(&self.key, data)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO compact_blocks (height, data) VALUES (?1, ?2)",
@@ -134,7 +119,7 @@ impl MobileBlockCache {
         match rows.next().map_err(|e| e.to_string())? {
             Some(row) => {
                 let data: Vec<u8> = row.get(0).map_err(|e| e.to_string())?;
-                unwrap_blob(self.key.as_ref(), &data).map(Some)
+                unwrap_blob(&self.key, &data).map(Some)
             }
             None => Ok(None),
         }
@@ -226,7 +211,7 @@ impl MobileBlockCache {
                 )
                 .map_err(|e| e.to_string())?;
             for (height, data) in blocks {
-                let stored = wrap_blob(self.key.as_ref(), data)?;
+                let stored = wrap_blob(&self.key, data)?;
                 stmt.execute(params![height, stored])
                     .map_err(|e| e.to_string())?;
             }
@@ -255,7 +240,7 @@ impl MobileBlockCache {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|(h, data)| unwrap_blob(self.key.as_ref(), &data).map(|pt| (h, pt)))
+            .map(|(h, data)| unwrap_blob(&self.key, &data).map(|pt| (h, pt)))
             .collect()
     }
 
@@ -302,13 +287,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encrypted_roundtrip_and_legacy_plaintext() {
+    fn encrypted_roundtrip_and_plaintext_rows_rejected() {
         let dir = std::env::temp_dir().join(format!("nh-cache-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("compact_blocks.db");
         let path_s = path.to_str().unwrap();
         let key = [7u8; 32];
-        let cache = MobileBlockCache::open_with_key(path_s, Some(key)).unwrap();
+        let cache = MobileBlockCache::open(path_s, key).unwrap();
         cache.insert_block(10, b"compact-plain").unwrap();
         let got = cache.get_block(10).unwrap().unwrap();
         assert_eq!(got, b"compact-plain");
@@ -323,6 +308,15 @@ mod tests {
         };
         assert!(raw.starts_with(b"NHC1"));
         assert_ne!(raw, b"compact-plain");
+        {
+            let conn = rusqlite::Connection::open(path_s).unwrap();
+            conn.execute(
+                "INSERT INTO compact_blocks (height, data) VALUES (11, ?1)",
+                [b"compact-plain".to_vec()],
+            )
+            .unwrap();
+        }
+        assert!(cache.get_block(11).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -331,7 +325,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nh-cache-range-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("compact_blocks.db");
-        let cache = MobileBlockCache::open(path.to_str().unwrap()).unwrap();
+        let cache = MobileBlockCache::open(path.to_str().unwrap(), [3u8; 32]).unwrap();
         assert!(!cache.is_range_cached(10, 5).unwrap());
         cache.insert_block(10, b"b10").unwrap();
         assert!(cache.is_range_cached(10, 10).unwrap());
