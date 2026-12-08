@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "android_log-sys",
  "android_logger",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-rtc"
-version = "0.4.3"
+version = "0.4.5"
 dependencies = [
  "opus-pure",
  "rand 0.8.8",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-rtc-ffi"
-version = "0.4.3"
+version = "0.4.5"
 dependencies = [
  "blackhawk-rtc",
  "log",
