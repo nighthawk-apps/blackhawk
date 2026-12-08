@@ -1359,6 +1359,7 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "bip39 2.2.2",
+ "blackhawk-scan",
  "blackhawk-unifomr",
  "blake3",
  "bs58",
@@ -1433,6 +1434,19 @@ dependencies = [
  "log",
  "thiserror 2.0.21",
  "uniffi",
+]
+
+[[package]]
+name = "blackhawk-scan"
+version = "0.4.5"
+dependencies = [
+ "blake2b_simd",
+ "chacha20poly1305 0.10.1",
+ "darkfi-sdk",
+ "darkfi-serial",
+ "pasta_curves",
+ "rand 0.8.8",
+ "zakura-pasta-curves",
 ]
 
 [[package]]
@@ -3320,7 +3334,7 @@ dependencies = [
  "quote",
  "sha3",
  "strum 0.28.0",
- "syn 2.0.119",
+ "syn 3.0.10",
  "unicode-ident",
  "void",
 ]
@@ -15888,6 +15902,21 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zakura-pasta-curves"
+version = "5.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c44217b06f4ef394c4812b714cf2d334d849187ff9bde959319202670c342e9d"
+dependencies = [
+ "blake2b_simd",
+ "cc",
+ "ff 0.14.0",
+ "group 0.14.0",
+ "rand 0.10.4",
+ "static_assertions",
+ "subtle",
 ]
 
 [[package]]

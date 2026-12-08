@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/blackhawk-unifomr",
+    "crates/blackhawk-scan",
     "crates/blackhawk-rtc",
     "crates/blackhawk-rtc-ffi",
     "crates/blackhawk",

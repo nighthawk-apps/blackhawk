@@ -1,0 +1,1 @@
+- Trial decryption prepares each window's ephemeral keys once and reuses them for every wallet secret. On a Volla Phone Quintus Cortex-A78 core a note now costs 37 us instead of 107 us, and a 4096-note window on all eight cores takes about 50 ms instead of 129 ms.

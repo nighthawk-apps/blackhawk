@@ -1,0 +1,1 @@
+- Add `zakura-pasta-curves` `=5.4.0` (MIT OR Apache-2.0) for key agreement only, with its AArch64 field assembly, and enable the `glv` feature of `pasta_curves` `0.5.2`. The `blackhawk` MSRV rises to 1.97.

@@ -1,0 +1,34 @@
+[package]
+name = "blackhawk-scan"
+version = "0.4.5"
+edition = "2021"
+rust-version = "1.97"
+license = "MIT"
+description = "Batched trial decryption of DarkFi AEAD notes: one wallet secret against many ephemeral keys."
+repository = "https://github.com/nighthawk-apps/blackhawk"
+homepage = "https://nighthawkapps.com"
+keywords = ["darkfi", "pallas", "glv", "trial-decryption"]
+categories = ["cryptography"]
+
+[features]
+default = ["aarch64-asm"]
+# Zakura's AArch64 field assembly. It builds only for 64-bit little-endian
+# Unix AArch64 (Android arm64, iOS, Apple silicon); other targets ignore it.
+aarch64-asm = ["zpasta/aarch64-asm"]
+
+[dependencies]
+blake2b_simd = "1.0.4"
+chacha20poly1305 = "0.10.1"
+pasta_curves = { version = "0.5.2", features = ["glv"] }
+# The Eisenstein batch-affine ladder from Zakura's pasta_curves fork. It is a
+# separate package, used only for key agreement and bridged through canonical
+# encodings; consensus code keeps upstream pasta_curves.
+zpasta = { package = "zakura-pasta-curves", version = "=5.4.0", default-features = false, features = ["glv"] }
+
+[dev-dependencies]
+darkfi-sdk = { path = "../../third_party/darkfi/src/sdk" }
+darkfi-serial = { path = "../../third_party/darkfi/src/serial" }
+rand = "0.8.5"
+
+[lints.rust]
+warnings = "deny"

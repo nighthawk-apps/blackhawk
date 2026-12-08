@@ -1,0 +1,1 @@
+- Add `blackhawk-scan`, batched trial decryption of DarkFi `AeadEncryptedNote`s. One wallet secret meets a whole window of ephemeral keys through Zakura's same-scalar GLV ladder, with a one-time self-check that falls back to upstream `pasta_curves` GLV. Key derivation and ChaCha20-Poly1305 match DarkFi byte for byte. Moonshine depends on it too.

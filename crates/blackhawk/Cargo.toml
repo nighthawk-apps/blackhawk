@@ -2,7 +2,7 @@
 name = "blackhawk"
 version = "0.4.5"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.97"
 license = "MIT"
 description = "Blackhawk: Nighthawk's UniFFI and C-ABI core to DarkFi (wallet, sync, Nym/Tor transport, DarkIRC, BLE mesh)."
 repository = "https://github.com/nighthawk-apps/blackhawk"
@@ -37,6 +37,7 @@ required-features = ["localnet"]
 
 [dependencies]
 blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.4" }
+blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.5" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }

@@ -10,6 +10,7 @@
 |---|---|---|
 | **`blackhawk`** | [`crates/blackhawk`](crates/blackhawk) | DarkFi wallet, gRPC sync (compact-block default + opt-in UnifOMR v2 / streaming Batch PIR), Nym + Arti Tor transport, DarkIRC + Double Ratchet DMs, and BLE mesh (`lib`, `cdylib`, `staticlib`, UniFFI + C ABI) |
 | **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clues, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), and streaming Batch PIR (zero DarkFi / AGPL deps) |
+| **`blackhawk-scan`** | [`crates/blackhawk-scan`](crates/blackhawk-scan) | Batched trial decryption of DarkFi notes: Zakura's same-scalar GLV ladder (`zakura-pasta-curves`) with a self-checked fallback to upstream `pasta_curves` GLV, then DarkFi's note KDF and ChaCha20-Poly1305. No DarkFi dependency, so moonshine shares it |
 | **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL1` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
 
 ## Experimental
@@ -48,4 +49,4 @@ cargo test -p blackhawk --lib --features darkirc,nym
 
 **MIT** ([`LICENSE`](LICENSE)).
 
-> Compiled `blackhawk` binaries statically link upstream DarkFi crates (`darkfi`, `darkfi-sdk`, `darkirc`, money/DAO contracts), which are **AGPL-3.0-or-later** when distributed. `blackhawk-unifomr` depends only on crates.io packages and has no AGPL dependencies.
+> Compiled `blackhawk` binaries statically link upstream DarkFi crates (`darkfi`, `darkfi-sdk`, `darkirc`, money/DAO contracts), which are **AGPL-3.0-or-later** when distributed. `blackhawk-unifomr` and `blackhawk-scan` depend only on crates.io packages and have no AGPL dependencies (`blackhawk-scan` uses DarkFi only in its tests).

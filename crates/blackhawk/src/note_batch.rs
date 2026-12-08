@@ -1,21 +1,28 @@
 //! Batched note trial decrypt for a sync window.
 //!
-//! This is the production trial-decrypt path for Android and for desktop,
-//! which links this crate. UnifOMR is not involved.
+//! This is the production trial-decrypt path for Android, iOS and desktop,
+//! which all link this crate. UnifOMR is not involved.
 //!
-//! Chunks of 48 notes run Diffie-Hellman and AEAD together on the Rayon pool,
-//! then the caller writes SQLite. Smaller windows stay on the caller.
+//! Ephemeral keys are prepared once per window. For each wallet secret,
+//! chunks of 48 notes share one batch key agreement (`blackhawk-scan`), then
+//! key derivation and AEAD, on the Rayon pool. The caller writes SQLite.
+//! Smaller windows stay on the caller.
 
 use std::io::Cursor;
 
+use blackhawk_scan::Ephemeral;
 use darkfi_money_contract::client::MoneyNote;
 use darkfi_money_contract::model::CoinAttributes;
 use darkfi_sdk::crypto::note::AeadEncryptedNote;
+use darkfi_sdk::crypto::util::fp_mod_fv;
 use darkfi_sdk::crypto::{PublicKey, SecretKey};
+use darkfi_sdk::pasta::{group::Group, pallas};
 use darkfi_serial::Decodable;
 use rayon::prelude::*;
 
-/// Notes below this count stay on one thread. Larger windows split the multiply.
+/// Notes below this count stay on one thread. Larger windows split the
+/// multiply. On a Volla Phone Quintus, 32 to 128 all run a 4096-note window
+/// within noise of each other; 48 keeps small windows on several cores.
 const BATCH_CHUNK: usize = 48;
 
 /// `MoneyFunction::TokenMintV1`. Strict UnifOMR still trial-decrypts these.
@@ -40,21 +47,31 @@ pub fn decrypt_money_notes(
             AeadEncryptedNote::decode(&mut cursor).ok()
         })
         .collect();
+    let epks: Vec<pallas::Point> = decoded
+        .iter()
+        .map(|note| {
+            note.as_ref()
+                .map_or(pallas::Point::identity(), |n| n.ephem_public.inner())
+        })
+        .collect();
+    let ephemerals = blackhawk_scan::prepare(&epks);
 
     let mut found = vec![None; notes.len()];
     for secret in secrets {
         let pending: Vec<usize> = (0..notes.len())
-            .filter(|index| found[*index].is_none() && decoded[*index].is_some())
+            .filter(|index| found[*index].is_none() && ephemerals[*index].is_some())
             .collect();
         if pending.is_empty() {
             break;
         }
+        let key = fp_mod_fv(secret.inner());
+        let open = |chunk: &[usize]| open_chunk(&key, secret, &decoded, &ephemerals, notes, chunk);
         let hits = if pending.len() <= BATCH_CHUNK {
-            open_chunk(secret, &decoded, notes, &pending)
+            open(&pending)
         } else {
             pending
                 .par_chunks(BATCH_CHUNK)
-                .flat_map_iter(|chunk| open_chunk(secret, &decoded, notes, chunk))
+                .flat_map_iter(open)
                 .collect::<Vec<_>>()
         };
         for (index, note) in hits {
@@ -64,30 +81,32 @@ pub fn decrypt_money_notes(
     found
 }
 
-/// One Rayon task: batched Diffie-Hellman, then AEAD and the coin check.
+/// One Rayon task: batched key agreement, then key derivation, AEAD and the
+/// coin check. `indexes` only names notes that decoded with a usable key.
 fn open_chunk(
+    key: &pallas::Scalar,
     secret: &SecretKey,
     decoded: &[Option<AeadEncryptedNote>],
+    ephemerals: &[Option<Ephemeral>],
     notes: &[(Vec<u8>, Vec<u8>)],
     indexes: &[usize],
 ) -> Vec<(usize, MoneyNote)> {
-    use darkfi_sdk::crypto::diffie_hellman::sapling_ka_agree_batch as note_key_agree_batch;
-
-    let epks: Vec<PublicKey> = indexes
+    let batch: Vec<&Ephemeral> = indexes
         .iter()
-        .filter_map(|index| decoded[*index].as_ref().map(|n| n.ephem_public))
+        .filter_map(|i| ephemerals[*i].as_ref())
         .collect();
-    if epks.len() != indexes.len() {
+    if batch.len() != indexes.len() {
         return Vec::new();
     }
-    let shared = note_key_agree_batch(secret, &epks);
+    let shared = blackhawk_scan::agree_batch(key, &batch);
     indexes
         .iter()
+        .zip(batch)
         .zip(shared)
-        .filter_map(|(index, shared)| {
-            let shared = shared.ok()?;
+        .filter_map(|((index, epk), shared)| {
             let enc = decoded[*index].as_ref()?;
-            let note = enc.decrypt_with_shared::<MoneyNote>(&shared).ok()?;
+            let plaintext = blackhawk_scan::open_note(&shared?, epk, &enc.ciphertext)?;
+            let note = MoneyNote::decode(&mut Cursor::new(plaintext.as_slice())).ok()?;
             if !note_matches_coin(&note, secret, &notes[*index].0) {
                 return None;
             }
