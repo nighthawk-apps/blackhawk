@@ -33,6 +33,18 @@ ignore = [
     { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 via arti-client 0.48.0" },
     { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via rusqlite -> tor-dirmgr -> arti-client 0.48.0; blackhawk builds rusqlite directly for wallet DB without C SQLite from artid" },
     { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via arti-client 0.48.0" },
+
+    # Only with --features nym (Android, iOS, desktop builds). No patched release
+    # exists on these major lines, and Nym master (c822e56a) still pins
+    # cosmrs 0.22.0 and tendermint-rpc 0.40.4, which pull them in.
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101.7 via nym-smolmix -> cosmrs 0.22.0 -> tendermint-rpc 0.40.4 -> reqwest 0.11 -> rustls 0.21" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101.7 via nym-smolmix -> cosmrs -> tendermint-rpc -> reqwest 0.11" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101.7 via nym-smolmix -> cosmrs -> tendermint-rpc -> reqwest 0.11" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101.7 via nym-smolmix -> cosmrs -> tendermint-rpc -> reqwest 0.11" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21.12 via nym-smolmix -> cosmrs -> tendermint-rpc -> reqwest 0.11; rustls 0.23 is patched" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21.12 via nym-smolmix -> cosmrs -> tendermint-rpc -> reqwest 0.11; rustls 0.23 is patched" },
+    { id = "RUSTSEC-2026-0258", reason = "h2 0.3.27 via hyper 0.14 -> reqwest 0.11 -> tendermint-rpc 0.40.4 under nym-smolmix; h2 0.4 is patched" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via elliptic-curve 0.13 -> ecdsa 0.16 -> cosmrs 0.22.0 under nym-smolmix; crypto-bigint 0.7 is patched" },
 ]
 
 [sources]
