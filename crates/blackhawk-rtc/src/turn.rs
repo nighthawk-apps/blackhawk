@@ -45,6 +45,8 @@ pub(crate) struct ParsedTurnUri {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) is_tls: bool,
+    /// `?transport=tcp` was requested (TURN over TCP, RFC 6062 / RFC 5766 §2.1).
+    pub(crate) wants_tcp: bool,
     pub(crate) username: Option<String>,
     pub(crate) password: Option<String>,
 }
@@ -61,7 +63,12 @@ impl ParsedTurnUri {
             return None;
         };
         let rest = rest.strip_prefix("//").unwrap_or(rest);
-        let (authority, _query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let wants_tcp = query.split('&').any(|kv| {
+            kv.split_once('=').is_some_and(|(k, v)| {
+                k.eq_ignore_ascii_case("transport") && v.eq_ignore_ascii_case("tcp")
+            })
+        });
         let (userinfo, hostport) = match authority.rsplit_once('@') {
             Some((u, h)) => (Some(u), h),
             None => (None, authority),
@@ -94,9 +101,17 @@ impl ParsedTurnUri {
             host,
             port,
             is_tls,
+            wants_tcp,
             username,
             password,
         })
+    }
+
+    /// This client only speaks plain UDP TURN on the call's shared socket.
+    /// `turns:` (TLS over TCP) and `?transport=tcp` need a stream transport we
+    /// do not have, so they must never be sent as cleartext UDP.
+    pub(crate) fn is_plain_udp(&self) -> bool {
+        !self.is_tls && !self.wants_tcp
     }
 
     pub(crate) fn resolve_socket_addr(&self) -> Option<SocketAddr> {
@@ -134,8 +149,14 @@ impl TurnClient {
             let Some(parsed) = ParsedTurnUri::parse(raw) else {
                 continue;
             };
-            // UDP TURN runs directly on our shared UDP socket; turns: TLS fallback
-            // without TCP tunnel tries UDP on the resolved endpoint when possible.
+            // Only plain UDP TURN is implemented. Sending a `turns:` or TCP entry
+            // over UDP would put the STUN/TURN exchange (username, realm, nonce,
+            // MESSAGE-INTEGRITY) in cleartext where TLS was configured, and a
+            // TLS-only listener never answers, so the relay would silently fail.
+            // Skip those before any DNS lookup and use the next UDP `turn:` entry.
+            if !parsed.is_plain_udp() {
+                continue;
+            }
             let Some(server_addr) = parsed.resolve_socket_addr() else {
                 continue;
             };
@@ -266,6 +287,11 @@ impl TurnClient {
         txn.copy_from_slice(&packet[8..20]);
         let attrs = parse_attrs(&packet[STUN_HEADER_LEN..STUN_HEADER_LEN + msg_len]);
 
+        // Allocate responses must answer our outstanding request. A spoofed UDP
+        // source alone must not plant a relayed address, realm or nonce.
+        if matches!(msg_type, MSG_ALLOCATE_RES | MSG_ALLOCATE_ERR) && txn != self.txn_id {
+            return Some(Err(false));
+        }
         match msg_type {
             MSG_ALLOCATE_RES => {
                 if let Some(val) = attrs.iter().find(|(t, _)| *t == ATTR_XOR_RELAYED_ADDRESS).map(|(_, v)| v) {
@@ -650,6 +676,8 @@ mod tests {
         let parsed = ParsedTurnUri::parse("turns:alice:secret@turn.nighthawkapps.com:443?transport=tcp")
             .expect("valid turns uri");
         assert!(parsed.is_tls);
+        assert!(parsed.wants_tcp);
+        assert!(!parsed.is_plain_udp());
         assert_eq!(parsed.host, "turn.nighthawkapps.com");
         assert_eq!(parsed.port, 443);
         assert_eq!(parsed.username.as_deref(), Some("alice"));
@@ -657,8 +685,31 @@ mod tests {
 
         let v6 = ParsedTurnUri::parse("turn:[2001:db8::1]:3478").expect("valid v6 turn uri");
         assert!(!v6.is_tls);
+        assert!(v6.is_plain_udp());
         assert_eq!(v6.host, "2001:db8::1");
         assert_eq!(v6.port, 3478);
+
+        let tcp = ParsedTurnUri::parse("turn:relay.example:3478?Transport=TCP").expect("tcp turn");
+        assert!(!tcp.is_tls);
+        assert!(!tcp.is_plain_udp());
+        let udp = ParsedTurnUri::parse("turn:relay.example?transport=udp").expect("udp turn");
+        assert!(udp.is_plain_udp());
+    }
+
+    #[test]
+    fn turn_client_never_sends_tls_or_tcp_entries_over_udp() {
+        // `turns:` sorts first in `preferred_ice_servers`; it must be skipped,
+        // not dialled as cleartext UDP on the TLS port.
+        let servers = vec![
+            "turns:u:p@192.0.2.1:5349".to_string(),
+            "turn:u:p@192.0.2.2:3478?transport=tcp".to_string(),
+            "turn:u:p@192.0.2.3:3478?transport=udp".to_string(),
+        ];
+        let client = TurnClient::from_config(&servers, None).expect("udp turn entry");
+        assert_eq!(client.server_addr(), "192.0.2.3:3478".parse().unwrap());
+
+        let tls_only = vec!["turns:u:p@192.0.2.1:5349".to_string()];
+        assert!(TurnClient::from_config(&tls_only, None).is_none());
     }
 
     #[test]
@@ -683,6 +734,33 @@ mod tests {
         let mut rx_client = client;
         let res = rx_client.handle_packet(server, &ind);
         assert_eq!(res, Some(Ok((peer, b"hello-dtls".to_vec()))));
+    }
+
+    #[test]
+    fn allocate_response_with_foreign_txn_is_ignored() {
+        let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
+        let mut client = TurnClient {
+            server_addr: server,
+            username: "u".into(),
+            password: "p".into(),
+            realm: None,
+            nonce: None,
+            relayed_addr: None,
+            last_allocate_tx: None,
+            last_refresh_tx: None,
+            permitted_peers: HashSet::new(),
+            txn_id: [1u8; 12],
+        };
+        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let mk = |txn: [u8; 12]| {
+            let mut attrs = Vec::new();
+            push_attr(&mut attrs, ATTR_XOR_RELAYED_ADDRESS, &encode_xor_addr(relayed, &txn));
+            build_stun_packet(MSG_ALLOCATE_RES, txn, &attrs, None, false)
+        };
+        assert_eq!(client.handle_packet(server, &mk([9u8; 12])), Some(Err(false)));
+        assert_eq!(client.relayed_addr(), None);
+        assert_eq!(client.handle_packet(server, &mk([1u8; 12])), Some(Err(true)));
+        assert_eq!(client.relayed_addr(), Some(relayed));
     }
 
     #[test]

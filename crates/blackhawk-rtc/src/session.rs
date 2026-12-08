@@ -776,7 +776,9 @@ impl LiveCallSession {
                     } else {
                         false
                     };
-                    if !sent_via_turn {
+                    // Relay-only must never reach the peer from our own address, even if
+                    // a transmit shows up before (or without) a TURN allocation.
+                    if !sent_via_turn && !self.handle.config().requires_turn_relay() {
                         let _ = self.socket.send_to(&tx.contents, tx.destination);
                     }
                 }
@@ -790,10 +792,10 @@ impl LiveCallSession {
                         IceConnectionState::Disconnected => {
                             self.media_linked = false;
                         }
-                        IceConnectionState::Connected | IceConnectionState::Completed => {
-                            if self.dtls_connected {
-                                self.media_linked = true;
-                            }
+                        IceConnectionState::Connected | IceConnectionState::Completed
+                            if self.dtls_connected =>
+                        {
+                            self.media_linked = true;
                         }
                         _ => {}
                     },
