@@ -301,6 +301,7 @@ pub async fn propose_transfer(
     prepare_dao_spend(drk, lwd)
         .await
         .map_err(|e| format!("prepare DAO propose: {e}"))?;
+    check_propose_witnesses(drk, dao_name).await?;
 
     let proposal_record = drk
         .dao_propose_transfer(
@@ -380,6 +381,39 @@ fn parse_proposal_bulla(proposal_bulla_b58: &str) -> Result<DaoProposalBulla, St
     DaoProposalBulla::from_bytes(repr).map_err(|e| format!("{e}"))
 }
 
+/// drk unwraps the DAO and governance-coin witnesses when it builds a
+/// proposal. Check them first so a stale tree is an error, not a panic.
+async fn check_propose_witnesses(drk: &Drk, dao_name: &str) -> Result<(), String> {
+    let dao = drk
+        .get_dao_by_name(dao_name)
+        .await
+        .map_err(|e| format!("load DAO: {e}"))?;
+    let leaf = dao
+        .leaf_position
+        .ok_or("The DAO is not confirmed on chain yet")?;
+    let (daos_tree, _) = drk
+        .get_dao_trees()
+        .await
+        .map_err(|e| format!("load DAO trees: {e}"))?;
+    daos_tree
+        .witness(leaf, 0)
+        .map_err(|e| format!("DAO is missing from the local DAO tree ({e:?}); sync and retry"))?;
+    let money_tree = drk
+        .get_money_tree()
+        .await
+        .map_err(|e| format!("load Money tree: {e}"))?;
+    let coins = drk
+        .spendable_token_coins(&dao.params.dao.gov_token_id)
+        .await
+        .map_err(|e| format!("load governance coins: {e}"))?;
+    for coin in coins {
+        money_tree.witness(coin.leaf_position, 0).map_err(|e| {
+            format!("governance coin is missing from the Money tree ({e:?}); sync and retry")
+        })?;
+    }
+    Ok(())
+}
+
 fn dao_exec_spend_hook() -> darkfi_sdk::crypto::FuncId {
     use darkfi_dao_contract::DaoFunction;
     use darkfi_sdk::crypto::{FuncRef, DAO_CONTRACT_ID};
@@ -392,6 +426,14 @@ fn dao_exec_spend_hook() -> darkfi_sdk::crypto::FuncId {
 
 async fn prepare_dao_spend(drk: &Drk, lwd: &LightwalletClient) -> Result<(), String> {
     crate::sync::ensure_spendable_money_tree(drk, lwd).await?;
+    let tip = lwd.get_chain_tip().await?.height;
+    let height = crate::sync::spendable_rebuild_height(drk, tip)?;
+    if height == 0 {
+        return Err("Wallet has not synced yet; wait for sync before using a DAO".into());
+    }
+    crate::dao_compact::rebuild_dao_trees(drk, lwd, height)
+        .await
+        .map_err(|e| format!("rebuild DAO trees: {e}"))?;
     use darkfi_sdk::crypto::contract_id::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
     let money = MONEY_CONTRACT_ID.to_string();
     let dao = DAO_CONTRACT_ID.to_string();

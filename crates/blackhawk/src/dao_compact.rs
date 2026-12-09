@@ -531,6 +531,107 @@ pub struct DiscoveredDao {
     pub height: u32,
 }
 
+/// Rebuild the DAOs and proposals Merkle trees from every DAO call through
+/// `height`, and rewrite this wallet's DAO and proposal leaf positions.
+///
+/// Sync cannot keep these trees whole: a non-strict scan never appends to them
+/// and a strict scan starts at the wallet birthday. A stored leaf can then name
+/// a position the local tree never marked (drk panics with `PositionNotMarked`),
+/// or the tree root is one the chain never had. DAO transactions rebuild first.
+pub(crate) async fn rebuild_dao_trees(
+    drk: &Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+) -> Result<(), String> {
+    let calls = fetch_dao_calls_through(client, height).await?;
+    install_dao_trees(drk, &calls).await
+}
+
+async fn fetch_dao_calls_through(
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+) -> Result<Vec<CompactDaoCall>, String> {
+    const CHUNK: u32 = 4096;
+    // lightwalletd refuses a bucket cut below its tip, so pad against the real tip.
+    let tip = client.get_chain_tip().await?.height.max(height);
+    let mut calls = Vec::new();
+    let mut start = 0u32;
+    loop {
+        let end = height.min(start.saturating_add(CHUNK - 1));
+        let (padded_start, padded_end) =
+            crate::lightwallet_client::pad_block_range(start, end, tip);
+        let chunk = client
+            .get_compact_dao_calls(padded_start, padded_end)
+            .await?;
+        calls.extend(
+            chunk
+                .into_iter()
+                .filter(|call| (start..=end).contains(&call.height)),
+        );
+        if end >= height {
+            return Ok(calls);
+        }
+        start = end + 1;
+    }
+}
+
+/// Replace both DAO trees with ones built from `calls` (every DAO call from
+/// genesis, in chain order) and mark the leaves this wallet owns.
+pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), String> {
+    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
+    let mut proposals = drk.get_proposals().await.map_err(|e| e.to_string())?;
+    let mut ordered: Vec<&CompactDaoCall> = calls.iter().collect();
+    // Stable: calls within one block keep the server's transaction order.
+    ordered.sort_by_key(|call| call.height);
+
+    let mut daos_tree = MerkleTree::new(u32::MAX as usize);
+    let mut proposals_tree = MerkleTree::new(u32::MAX as usize);
+    for call in ordered {
+        match call.kind {
+            DAO_KIND_MINT => {
+                let bulla = dao_bulla(&call.bulla)?;
+                daos_tree.append(MerkleNode::from(bulla.inner()));
+                let Some(dao) = daos.iter().find(|dao| dao.bulla() == bulla) else {
+                    continue;
+                };
+                let leaf = daos_tree
+                    .mark()
+                    .ok_or_else(|| "DAO Merkle tree mark failed".to_string())?;
+                if dao.leaf_position != Some(leaf) || dao.mint_height != Some(call.height) {
+                    drk.confirm_dao(&bulla, &leaf, &tx_hash(&call.tx_hash)?, &0, &call.height)
+                        .await
+                        .map_err(|e| format!("confirm DAO: {e}"))?;
+                }
+            }
+            DAO_KIND_PROPOSE => {
+                let bulla = proposal_bulla(&call.bulla)?;
+                proposals_tree.append(MerkleNode::from(bulla.inner()));
+                let Some(proposal) = proposals.iter_mut().find(|p| p.bulla() == bulla) else {
+                    continue;
+                };
+                let leaf = proposals_tree
+                    .mark()
+                    .ok_or_else(|| "DAO proposals Merkle tree mark failed".to_string())?;
+                if proposal.leaf_position != Some(leaf) {
+                    proposal.leaf_position = Some(leaf);
+                    drk.put_dao_proposal(proposal)
+                        .await
+                        .map_err(|e| format!("update proposal leaf: {e}"))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    drk.cache
+        .insert_merkle_trees(&[
+            (KVDB_MERKLE_TREES_DAO_DAOS, &daos_tree),
+            (KVDB_MERKLE_TREES_DAO_PROPOSALS, &proposals_tree),
+        ])
+        .map_err(|e| format!("persist DAO merkle trees: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
 fn dao_bulla(bytes: &[u8]) -> Result<DaoBulla, String> {
     let bytes: [u8; 32] = bytes
         .try_into()
@@ -566,6 +667,163 @@ mod tests {
     use drk::dao::DaoParams;
     use rand::rngs::OsRng;
 
+    /// Fresh wallet with Money and DAO tables, one nullifier in the Money SMT,
+    /// and the DAO "alpha" imported (not yet confirmed on chain).
+    async fn wallet_with_dao(
+        dir: &std::path::Path,
+        ex: &std::sync::Arc<smol::Executor<'static>>,
+    ) -> Drk {
+        let drk = Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        let mut out = Vec::new();
+        drk.initialize_money(&mut out).await.unwrap();
+        drk.initialize_dao().await.unwrap();
+
+        // Seed one nullifier into KVDB_MONEY_SMT_TREE so snapshots are non-empty.
+        {
+            let overlay = CacheOverlay::new(&drk.cache).unwrap();
+            let store = CacheSmtStorage::new(overlay, KVDB_MONEY_SMT_TREE);
+            let mut smt = CacheSmt::new(store, PoseidonFp::new(), &EMPTY_NODES_FP);
+            let nf = Nullifier::from(pallas::Base::from(42u64));
+            drk.smt_insert(&mut smt, &[nf]).unwrap();
+            let diff = smt.store.overlay.0.diff(&[]).unwrap();
+            smt.store.overlay.0.apply_diff(&diff).unwrap();
+        }
+
+        let notes = Keypair::random(&mut OsRng);
+        let proposer = Keypair::random(&mut OsRng);
+        let proposals = Keypair::random(&mut OsRng);
+        let votes = Keypair::random(&mut OsRng);
+        let exec = Keypair::random(&mut OsRng);
+        let early_exec = Keypair::random(&mut OsRng);
+        let params = DaoParams::new(
+            100,
+            100,
+            200,
+            100,
+            50,
+            *DARK_TOKEN_ID,
+            Some(notes.secret),
+            notes.public,
+            Some(proposer.secret),
+            proposer.public,
+            Some(proposals.secret),
+            proposals.public,
+            Some(votes.secret),
+            votes.public,
+            Some(exec.secret),
+            exec.public,
+            Some(early_exec.secret),
+            early_exec.public,
+            BaseBlind::random(&mut OsRng),
+        );
+        drk.import_dao("alpha", &params, &mut out).await.unwrap();
+        drk
+    }
+
+    /// A non-strict scan applies DAO calls without appending to the DAO trees,
+    /// so our DAO gets a leaf the tree never marked and proposing panicked with
+    /// `PositionNotMarked`. The spend-time rebuild must repair the leaves.
+    #[test]
+    fn rebuild_marks_dao_and_proposal_leaves_a_full_scan_left_unmarked() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = wallet_with_dao(&dir, &ex).await;
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let foreign_pk = Keypair::random(&mut OsRng).public;
+            let proposal = DaoProposal {
+                auth_calls: vec![],
+                creation_blockwindow: 2,
+                duration_blockwindows: 5,
+                user_data: pallas::Base::ZERO,
+                dao_bulla: dao.bulla(),
+                blind: Blind::random(&mut OsRng),
+            };
+            let note = AeadEncryptedNote::encrypt(
+                &proposal,
+                &dao.params.dao.proposals_public_key,
+                &mut OsRng,
+            )
+            .unwrap();
+            let call =
+                |height: u32, tx: u8, kind: u32, bulla: Vec<u8>, payload: Vec<u8>| CompactDaoCall {
+                    height,
+                    tx_hash: vec![tx; 32],
+                    kind,
+                    bulla,
+                    payload,
+                };
+            let calls = vec![
+                call(
+                    10,
+                    1,
+                    DAO_KIND_MINT,
+                    DaoBulla::from(pallas::Base::from(99u64))
+                        .to_bytes()
+                        .to_vec(),
+                    serialize(&foreign_pk),
+                ),
+                call(
+                    10,
+                    2,
+                    DAO_KIND_MINT,
+                    dao.bulla().to_bytes().to_vec(),
+                    serialize(&dao.params.dao.notes_public_key),
+                ),
+                call(
+                    11,
+                    3,
+                    DAO_KIND_PROPOSE,
+                    proposal.to_bulla().to_bytes().to_vec(),
+                    serialize(&(pallas::Base::ZERO, note)),
+                ),
+            ];
+
+            // What a full scan does today: confirm without touching the trees.
+            let money_tree = crate::sync::empty_money_tree();
+            apply_dao_calls_with_state(&drk, &calls, &money_tree, &HashMap::new(), false)
+                .await
+                .unwrap();
+            let stale = drk.get_dao_by_name("alpha").await.unwrap();
+            let (daos_tree, _) = drk.get_dao_trees().await.unwrap();
+            assert!(daos_tree.witness(stale.leaf_position.unwrap(), 0).is_err());
+
+            // The rebuild sorts by height, so feed the calls out of order.
+            let mut shuffled = calls.clone();
+            shuffled.rotate_left(2);
+            for _ in 0..2 {
+                install_dao_trees(&drk, &shuffled).await.unwrap();
+                let fixed = drk.get_dao_by_name("alpha").await.unwrap();
+                assert_eq!(fixed.leaf_position.map(u64::from), Some(1));
+                assert_eq!(fixed.mint_height, Some(10));
+                let stored = drk
+                    .get_dao_proposal_by_bulla(&proposal.to_bulla())
+                    .await
+                    .unwrap();
+                assert_eq!(stored.leaf_position.map(u64::from), Some(0));
+                let (daos_tree, proposals_tree) = drk.get_dao_trees().await.unwrap();
+                assert!(daos_tree.witness(fixed.leaf_position.unwrap(), 0).is_ok());
+                assert!(proposals_tree
+                    .witness(stored.leaf_position.unwrap(), 0)
+                    .is_ok());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn apply_dao_calls_populates_merkle_trees_and_proposal_snapshots_on_insert_and_update() {
         let dir = std::env::temp_dir().join(format!("nh-dao-compact-{}", std::process::id()));
@@ -573,61 +831,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
-            let drk = Drk::new(
-                darkfi_sdk::crypto::keypair::Network::Testnet,
-                dir.join("cache").to_string_lossy().into_owned(),
-                dir.join("wallet.db").to_string_lossy().into_owned(),
-                "test-pass".to_string(),
-                None,
-                &ex,
-                false,
-            )
-            .await
-            .unwrap();
-            drk.initialize_wallet().await.unwrap();
-            let mut out = Vec::new();
-            drk.initialize_money(&mut out).await.unwrap();
-            drk.initialize_dao().await.unwrap();
-
-            // Seed one nullifier into KVDB_MONEY_SMT_TREE so snapshots are non-empty.
-            {
-                let overlay = CacheOverlay::new(&drk.cache).unwrap();
-                let store = CacheSmtStorage::new(overlay, KVDB_MONEY_SMT_TREE);
-                let mut smt = CacheSmt::new(store, PoseidonFp::new(), &EMPTY_NODES_FP);
-                let nf = Nullifier::from(pallas::Base::from(42u64));
-                drk.smt_insert(&mut smt, &[nf]).unwrap();
-                let diff = smt.store.overlay.0.diff(&[]).unwrap();
-                smt.store.overlay.0.apply_diff(&diff).unwrap();
-            }
-
-            let notes = Keypair::random(&mut OsRng);
-            let proposer = Keypair::random(&mut OsRng);
-            let proposals = Keypair::random(&mut OsRng);
-            let votes = Keypair::random(&mut OsRng);
-            let exec = Keypair::random(&mut OsRng);
-            let early_exec = Keypair::random(&mut OsRng);
-            let params = DaoParams::new(
-                100,
-                100,
-                200,
-                100,
-                50,
-                *DARK_TOKEN_ID,
-                Some(notes.secret),
-                notes.public,
-                Some(proposer.secret),
-                proposer.public,
-                Some(proposals.secret),
-                proposals.public,
-                Some(votes.secret),
-                votes.public,
-                Some(exec.secret),
-                exec.public,
-                Some(early_exec.secret),
-                early_exec.public,
-                BaseBlind::random(&mut OsRng),
-            );
-            drk.import_dao("alpha", &params, &mut out).await.unwrap();
+            let drk = wallet_with_dao(&dir, &ex).await;
             let dao = drk.get_dao_by_name("alpha").await.unwrap();
 
             // Foreign DAO mint first (position 0) + our DAO mint (position 1).

@@ -1,0 +1,1 @@
+- Proposing from a DAO no longer panics with `PositionNotMarked` after a full-scan restore. Sync never kept the DAO trees whole, so DAO propose, vote and exec now rebuild the DAO and proposal trees from lightwalletd first. Proposing now returns an error, not a panic, if a DAO or governance-coin witness is missing.
