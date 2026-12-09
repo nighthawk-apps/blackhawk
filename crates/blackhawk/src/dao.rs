@@ -319,12 +319,22 @@ pub async fn propose_transfer(
     let proposal_bulla = proposal_record.bulla();
 
     // Step 2: Build the on-chain propose transaction (ZK proofs + fee)
-    let tx = drk
-        .dao_transfer_proposal_tx(&proposal_record)
-        .await
-        .map_err(|e| format!("dao_transfer_proposal_tx: {e}"))?;
-
-    broadcast_wallet_tx(drk, &tx, None, lwd).await?;
+    let sent = async {
+        let tx = drk
+            .dao_transfer_proposal_tx(&proposal_record)
+            .await
+            .map_err(|e| format!("dao_transfer_proposal_tx: {e}"))?;
+        broadcast_wallet_tx(drk, &tx, None, lwd).await
+    }
+    .await;
+    if let Err(e) = sent {
+        // Never broadcast: drop the local record so no ghost proposal waits
+        // for the network.
+        if let Err(remove) = remove_unsent_proposal(drk, &proposal_bulla).await {
+            tracing::warn!(target: "wallet-dao", "remove unsent proposal failed: {remove}");
+        }
+        return Err(e);
+    }
 
     Ok(base_to_b58(proposal_bulla.inner()))
 }
@@ -382,6 +392,31 @@ fn parse_proposal_bulla(proposal_bulla_b58: &str) -> Result<DaoProposalBulla, St
         .try_into()
         .map_err(|_| "proposal bulla must be 32 bytes".to_string())?;
     DaoProposalBulla::from_bytes(repr).map_err(|e| format!("{e}"))
+}
+
+async fn confirm_imported_dao(drk: &Drk, lwd: &LightwalletClient) -> Result<(), String> {
+    let tip = lwd.get_chain_tip().await?.height;
+    let height = crate::sync::spendable_rebuild_height(drk, tip)?;
+    if height == 0 {
+        return Err("wallet has not synced yet".into());
+    }
+    crate::dao_compact::rebuild_dao_trees(drk, lwd, height).await
+}
+
+/// Delete a proposal this wallet created but never got on chain.
+async fn remove_unsent_proposal(drk: &Drk, bulla: &DaoProposalBulla) -> Result<(), String> {
+    use drk::dao::{DAO_PROPOSALS_COL_BULLA, DAO_PROPOSALS_COL_TX_HASH, DAO_PROPOSALS_TABLE};
+    let query = format!(
+        "DELETE FROM {} WHERE {} = ?1 AND {} IS NULL;",
+        *DAO_PROPOSALS_TABLE, DAO_PROPOSALS_COL_BULLA, DAO_PROPOSALS_COL_TX_HASH,
+    );
+    drk.wallet
+        .exec_sql(
+            &query,
+            vec![drk::walletdb::Value::from(darkfi_serial::serialize(bulla))],
+        )
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// drk unwraps the DAO and governance-coin witnesses when it builds a
@@ -807,7 +842,12 @@ fn exact_ratio_field(toml: &str, key: &str) -> Option<u64> {
 }
 
 /// Import a DAO from [`export_role`] output or a `drk dao create` file.
-pub async fn import_dao_toml(drk: &Drk, name: &str, toml: &str) -> Result<String, String> {
+pub async fn import_dao_toml(
+    drk: &Drk,
+    name: &str,
+    toml: &str,
+    lwd: &LightwalletClient,
+) -> Result<String, String> {
     use drk::dao::DaoParams;
 
     let name = name.trim();
@@ -829,6 +869,11 @@ pub async fn import_dao_toml(drk: &Drk, name: &str, toml: &str) -> Result<String
     drk.import_dao(name, &params, &mut output)
         .await
         .map_err(|e| format!("import dao: {e}"))?;
+    // A DAO minted before the import was scanned without this wallet knowing
+    // it, so confirm it from the chain now. Offline, the next DAO action does.
+    if let Err(e) = confirm_imported_dao(drk, lwd).await {
+        tracing::info!(target: "wallet-dao", "imported DAO not confirmed yet: {e}");
+    }
     Ok(name.to_string())
 }
 

@@ -1408,7 +1408,8 @@ impl DarkfiWalletHandle {
     }
 
     pub fn dao_import(&self, name: String, toml: String) -> ResultWallet<String> {
-        self.with_drk_mut(async |drk| dao::import_dao_toml(drk, &name, &toml).await)
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| dao::import_dao_toml(drk, &name, &toml, &lwd).await)
     }
 
     pub fn token_generate(&self, alias: Option<String>) -> ResultWallet<String> {

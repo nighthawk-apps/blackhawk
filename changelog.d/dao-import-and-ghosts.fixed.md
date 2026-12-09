@@ -1,0 +1,1 @@
+- Importing a DAO that is already on chain now confirms it right away. Before, its card waited for the network until the next DAO action. A proposal whose transaction fails to build or broadcast is removed again, so no ghost proposal is left waiting for the network.
