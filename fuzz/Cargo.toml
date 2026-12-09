@@ -1,0 +1,72 @@
+[package]
+name = "blackhawk-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+blackhawk = { path = "../crates/blackhawk" }
+blackhawk-rtc = { path = "../crates/blackhawk-rtc" }
+blackhawk-unifomr = { path = "../crates/blackhawk-unifomr" }
+bs58 = "0.5.1"
+crypto_box = { version = "0.9.1", features = ["chacha20"] }
+fhe = "0.1.1"
+
+# Not part of the main workspace: fuzz builds need nightly and sanitizer flags.
+[workspace]
+
+# Same patches as the main workspace, so the fuzzed code is the shipped code.
+[patch.crates-io]
+# Rust 1.91 Android std::fs::File::try_lock returns Unsupported. F-Droid pins 1.91.
+fjall = { path = "../vendor/fjall" }
+halo2_proofs = { git = "https://github.com/parazyd/halo2", branch = "v050" }
+halo2_gadgets = { git = "https://github.com/parazyd/halo2", branch = "v050" }
+url = { git = "https://github.com/darkrenaissance/rust-url", branch = "v258" }
+# Keep one form_urlencoded: the url fork's copy, so serde_urlencoded (reqwest,
+# pulled in by nym) agrees with url::form_urlencoded.
+form_urlencoded = { git = "https://github.com/darkrenaissance/rust-url", branch = "v258" }
+# Pin choice (Android + iOS lockstep): 5f0dba82. Do not advance one platform alone.
+nym-smolmix = { git = "https://github.com/nymtech/nym.git", rev = "5f0dba82d7a4c3d32fb21f78a0e3ddb6320b4ae8" }
+# Self-contained vendored sysinfo 0.38.4 (open_files + RTM_IFINFO2 iOS/macOS build fix).
+sysinfo = { path = "../vendor/sysinfo-0.38.4" }
+
+
+[[bin]]
+name = "call_signal"
+path = "fuzz_targets/call_signal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contact_card"
+path = "fuzz_targets/contact_card.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nhdr_decrypt"
+path = "fuzz_targets/nhdr_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unifomr_clue"
+path = "fuzz_targets/unifomr_clue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unifomr_detection_key"
+path = "fuzz_targets/unifomr_detection_key.rs"
+test = false
+doc = false
+bench = false

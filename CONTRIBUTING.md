@@ -19,6 +19,12 @@ python3 scripts/check-changelog.py
 When editing TOML, shell scripts, YAML, or Python tools, also run `taplo check`,
 `shellcheck`, `yq`, and `ruff check`.
 
+## Fuzzing
+
+Parsers of untrusted input have libFuzzer targets in [`fuzz/`](fuzz/README.md).
+When you change one of them, run its target for a few minutes:
+`scripts/fuzz.sh <target> 300`.
+
 ## Changelog Fragments (`changelog.d/`)
 
 Do not edit `CHANGELOG.md` directly on feature or fix branches. Add a fragment file
