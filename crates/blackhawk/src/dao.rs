@@ -343,6 +343,9 @@ pub async fn vote_on_proposal(
         .map_err(|e| format!("prepare DAO vote: {e}"))?;
 
     let bulla = parse_proposal_bulla(proposal_bulla_b58)?;
+    crate::dao_compact::rebuild_proposal_snapshot(drk, lwd, &bulla)
+        .await
+        .map_err(|e| format!("rebuild proposal snapshot: {e}"))?;
 
     // Build vote tx (full weight, no fractional voting)
     let tx = drk

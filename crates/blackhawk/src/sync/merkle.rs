@@ -684,29 +684,51 @@ pub(super) async fn install_prefetched_commitments(
     Ok(())
 }
 
-pub(super) async fn fetch_commitment_chunks(
+pub(crate) async fn fetch_commitment_chunks(
     client: &crate::lightwallet_client::LightwalletClient,
     rollback_height: u32,
 ) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+    fetch_from_genesis(client, rollback_height, |start, end, tip| {
+        crate::sync_pipeline::fetch_padded_note_commitments(client, start, end, tip)
+    })
+    .await
+}
+
+/// Every nullifier revealed in `0..=height`, by height.
+pub(crate) async fn fetch_nullifier_chunks(
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+    fetch_from_genesis(client, height, |start, end, tip| {
+        crate::sync_pipeline::fetch_padded_nullifiers(client, start, end, tip)
+    })
+    .await
+}
+
+/// Run `fetch(start, end, tip)` over `0..=height` in chunks and concatenate.
+pub(crate) async fn fetch_from_genesis<T, F, Fut>(
+    client: &crate::lightwallet_client::LightwalletClient,
+    height: u32,
+    fetch: F,
+) -> Result<Vec<T>, String>
+where
+    F: Fn(u32, u32, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, String>>,
+{
     const CHUNK: u32 = 4096;
-    // A bucket cut at `rollback_height` far below the chain tip is refused by
+    // A bucket cut at `height` far below the chain tip is refused by
     // lightwalletd, so pad against the real tip.
-    let tip = client.get_chain_tip().await?.height.max(rollback_height);
+    let tip = client.get_chain_tip().await?.height.max(height);
     let mut start = 0u32;
     let mut all = Vec::new();
-    while start <= rollback_height {
-        let chunk_end = rollback_height.min(start.saturating_add(CHUNK.saturating_sub(1)));
-        let updates =
-            crate::sync_pipeline::fetch_padded_note_commitments(client, start, chunk_end, tip)
-                .await?;
-        all.extend(updates);
-        let next = chunk_end.saturating_add(1);
-        if next <= start {
-            break;
+    loop {
+        let end = height.min(start.saturating_add(CHUNK - 1));
+        all.extend(fetch(start, end, tip).await?);
+        if end >= height {
+            return Ok(all);
         }
-        start = next;
+        start = end + 1;
     }
-    Ok(all)
 }
 
 /// Same replay as [`rebuild_money_tree_to_height`], but the FFI write lock is

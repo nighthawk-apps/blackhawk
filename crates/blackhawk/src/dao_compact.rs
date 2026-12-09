@@ -551,28 +551,18 @@ async fn fetch_dao_calls_through(
     client: &crate::lightwallet_client::LightwalletClient,
     height: u32,
 ) -> Result<Vec<CompactDaoCall>, String> {
-    const CHUNK: u32 = 4096;
-    // lightwalletd refuses a bucket cut below its tip, so pad against the real tip.
-    let tip = client.get_chain_tip().await?.height.max(height);
-    let mut calls = Vec::new();
-    let mut start = 0u32;
-    loop {
-        let end = height.min(start.saturating_add(CHUNK - 1));
+    crate::sync::fetch_from_genesis(client, height, |start, end, tip| async move {
         let (padded_start, padded_end) =
             crate::lightwallet_client::pad_block_range(start, end, tip);
-        let chunk = client
+        let calls = client
             .get_compact_dao_calls(padded_start, padded_end)
             .await?;
-        calls.extend(
-            chunk
-                .into_iter()
-                .filter(|call| (start..=end).contains(&call.height)),
-        );
-        if end >= height {
-            return Ok(calls);
-        }
-        start = end + 1;
-    }
+        Ok(calls
+            .into_iter()
+            .filter(|call| (start..=end).contains(&call.height))
+            .collect())
+    })
+    .await
 }
 
 /// Replace both DAO trees with ones built from `calls` (every DAO call from
@@ -630,6 +620,161 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
         .map_err(|e| format!("persist DAO merkle trees: {e}"))?;
     let _ = drk.cache.kvdb.flush_default_mode();
     Ok(())
+}
+
+/// Rebuild the Money tree and nullifier SMT snapshots a vote on `bulla` proves
+/// against, and store them on the proposal.
+///
+/// The DAO contract snapshots Money's latest roots when the propose call runs:
+/// every earlier block, plus the transactions before the proposal in its own
+/// block. Not the proposal's own fee call, which runs after it. Sync stores the
+/// tree as of the end of the block (and a full scan does not keep the tree at
+/// all), so votes built from it prove against a root the chain never recorded.
+pub(crate) async fn rebuild_proposal_snapshot(
+    drk: &Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+    bulla: &DaoProposalBulla,
+) -> Result<(), String> {
+    let mut proposal = drk
+        .get_dao_proposal_by_bulla(bulla)
+        .await
+        .map_err(|e| format!("load proposal: {e}"))?;
+    let height = proposal
+        .mint_height
+        .ok_or("The proposal is not confirmed on chain yet")?;
+    let propose_tx = proposal
+        .tx_hash
+        .ok_or("The proposal is not confirmed on chain yet")?;
+    let tip = client.get_chain_tip().await?.height.max(height);
+
+    let commitments = crate::sync::fetch_commitment_chunks(client, height).await?;
+    let nullifiers = crate::sync::fetch_nullifier_chunks(client, height).await?;
+    // Padded range: the server cannot tell which block holds the proposal.
+    let block = client
+        .get_compact_block_range(height, height, tip)
+        .await?
+        .into_iter()
+        .find(|block| block.height == height)
+        .ok_or_else(|| format!("lightwalletd returned no block at height {height}"))?;
+    let inputs = snapshot_inputs(commitments, nullifiers, &block, propose_tx.inner())?;
+
+    let own: std::collections::HashSet<Vec<u8>> = drk
+        .get_coins(false)
+        .await
+        .map_err(|e| format!("load wallet coins: {e}"))?
+        .iter()
+        .map(|(coin, ..)| coin.coin.to_bytes().to_vec())
+        .collect();
+    let (tree, smt) = build_snapshot(&inputs.coins, &inputs.nullifiers, &own)?;
+    proposal.money_snapshot_tree = Some(tree);
+    proposal.nullifiers_smt_snapshot = Some(smt);
+    drk.put_dao_proposal(&proposal)
+        .await
+        .map_err(|e| format!("store proposal snapshot: {e}"))
+}
+
+/// Per-height lists of 32-byte values, as lightwalletd streams them.
+type HeightLists = Vec<(u32, Vec<Vec<u8>>)>;
+
+/// What Money held when a propose call ran.
+#[derive(Debug, PartialEq)]
+struct SnapshotInputs {
+    /// Coin commitments in tree order.
+    coins: Vec<Vec<u8>>,
+    nullifiers: Vec<Vec<u8>>,
+}
+
+/// Coins (in tree order) and nullifiers on chain when the propose call in
+/// `propose_tx` ran: all of `0..block.height`, plus the transactions listed
+/// before `propose_tx` in `block`. Blocks apply transactions in list order,
+/// and drk appends the fee call after the propose call, so the proposal's own
+/// coins and nullifiers are after the snapshot.
+fn snapshot_inputs(
+    commitments: HeightLists,
+    nullifiers: HeightLists,
+    block: &crate::lightwallet_client::LightCompactBlock,
+    propose_tx: &[u8],
+) -> Result<SnapshotInputs, String> {
+    use std::collections::{BTreeMap, HashSet};
+
+    let height = block.height;
+    let position = block
+        .txs
+        .iter()
+        .position(|tx| tx.tx_hash == propose_tx)
+        .ok_or_else(|| format!("proposal transaction is not in block {height}"))?;
+    let later = &block.txs[position..];
+    let later_coins: HashSet<&[u8]> = later
+        .iter()
+        .flat_map(|tx| tx.outputs.iter().map(|output| output.coin.as_slice()))
+        .collect();
+    let later_nullifiers: HashSet<&[u8]> = later
+        .iter()
+        .flat_map(|tx| tx.nullifiers.iter().map(Vec::as_slice))
+        .collect();
+
+    let mut coins_by_height: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+    for (h, coins) in commitments {
+        coins_by_height.entry(h).or_default().extend(coins);
+    }
+    let mut coins = Vec::new();
+    for (h, list) in coins_by_height.range(..=height) {
+        if *h < height {
+            coins.extend(list.iter().cloned());
+        } else {
+            // Coins are in execution order, so the proposal's block is cut at
+            // the first coin from the proposal transaction or a later one.
+            coins.extend(
+                list.iter()
+                    .take_while(|coin| !later_coins.contains(coin.as_slice()))
+                    .cloned(),
+            );
+        }
+    }
+    let nullifiers = nullifiers
+        .into_iter()
+        .filter(|(h, _)| *h <= height)
+        .flat_map(|(h, list)| list.into_iter().map(move |nf| (h, nf)))
+        .filter(|(h, nf)| *h < height || !later_nullifiers.contains(nf.as_slice()))
+        .map(|(_, nf)| nf)
+        .collect();
+    Ok(SnapshotInputs { coins, nullifiers })
+}
+
+/// Money tree with this wallet's coins marked, and the nullifier SMT node map
+/// in the form drk keeps in `ProposalRecord::nullifiers_smt_snapshot`.
+fn build_snapshot(
+    coins: &[Vec<u8>],
+    nullifiers: &[Vec<u8>],
+    own: &std::collections::HashSet<Vec<u8>>,
+) -> Result<(MerkleTree, HashMap<BigUint, pallas::Base>), String> {
+    use darkfi_sdk::crypto::smt::{MemoryStorageFp, PoseidonFp, SmtMemoryFp, EMPTY_NODES_FP};
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+
+    let mut tree = crate::sync::empty_money_tree();
+    for coin in coins {
+        let node = crate::sync::merkle_node_from_coin_bytes(coin)
+            .ok_or("note commitment is not a canonical pallas::Base")?;
+        tree.append(node);
+        if own.contains(coin) {
+            tree.mark().ok_or("Money Merkle tree mark failed")?;
+        }
+    }
+
+    let mut leaves = Vec::with_capacity(nullifiers.len());
+    for nf in nullifiers {
+        let repr: [u8; 32] = nf
+            .as_slice()
+            .try_into()
+            .map_err(|_| "nullifier must be 32 bytes")?;
+        let value = Option::<pallas::Base>::from(pallas::Base::from_repr(repr))
+            .ok_or("nullifier is not a canonical pallas::Base")?;
+        leaves.push((value, value));
+    }
+    let mut smt = SmtMemoryFp::new(MemoryStorageFp::new(), PoseidonFp::new(), &EMPTY_NODES_FP);
+    smt.insert_batch(leaves)
+        .map_err(|e| format!("build nullifier SMT: {e}"))?;
+    Ok((tree, smt.store.tree))
 }
 
 fn dao_bulla(bytes: &[u8]) -> Result<DaoBulla, String> {
@@ -729,6 +874,104 @@ mod tests {
         );
         drk.import_dao("alpha", &params, &mut out).await.unwrap();
         drk
+    }
+
+    fn coin(n: u64) -> Vec<u8> {
+        use darkfi_sdk::pasta::group::ff::PrimeField;
+        pallas::Base::from(n).to_repr().to_vec()
+    }
+
+    fn compact_tx(
+        hash: u8,
+        coins: &[u64],
+        nullifiers: &[u64],
+    ) -> crate::lightwallet_client::LightCompactTx {
+        crate::lightwallet_client::LightCompactTx {
+            tx_hash: vec![hash; 32],
+            outputs: coins
+                .iter()
+                .map(|n| crate::lightwallet_client::LightCompactOutput {
+                    coin: coin(*n),
+                    encrypted_note: vec![],
+                    value_commit: vec![],
+                    token_commit: vec![],
+                    omr_clue: vec![],
+                    omr_metadata_enc: vec![],
+                    func_code: 0,
+                })
+                .collect(),
+            nullifiers: nullifiers.iter().map(|n| coin(*n)).collect(),
+            fee: 0,
+        }
+    }
+
+    /// Block 5 runs A, then the proposal T (its fee call spends 41 and makes
+    /// change 51), then B, then the producer reward. The snapshot holds block 3
+    /// and A only.
+    #[test]
+    fn proposal_snapshot_stops_before_the_proposal_transaction() {
+        let block = crate::lightwallet_client::LightCompactBlock {
+            height: 5,
+            hash: vec![],
+            prev_hash: vec![],
+            timestamp: 0,
+            txs: vec![
+                compact_tx(0xa, &[50], &[40]),
+                compact_tx(0x7, &[51], &[41]),
+                compact_tx(0xb, &[52], &[42]),
+                compact_tx(0xc, &[53], &[]),
+            ],
+        };
+        let commitments = vec![
+            (3, vec![coin(30)]),
+            (5, vec![coin(50), coin(51), coin(52), coin(53)]),
+            (6, vec![coin(60)]),
+        ];
+        let nullifiers = vec![
+            (3, vec![coin(31)]),
+            (5, vec![coin(40), coin(41), coin(42)]),
+            (6, vec![coin(61)]),
+        ];
+        let inputs = snapshot_inputs(commitments, nullifiers, &block, &[0x7; 32]).unwrap();
+        assert_eq!(
+            inputs,
+            SnapshotInputs {
+                coins: vec![coin(30), coin(50)],
+                nullifiers: vec![coin(31), coin(40)],
+            }
+        );
+
+        assert!(snapshot_inputs(vec![], vec![], &block, &[0x9; 32]).is_err());
+    }
+
+    #[test]
+    fn proposal_snapshot_marks_own_coins_and_matches_drk_smt() {
+        use darkfi_sdk::crypto::smt::{MemoryStorageFp, PoseidonFp, SmtMemoryFp, EMPTY_NODES_FP};
+
+        let coins = vec![coin(1), coin(2), coin(3)];
+        let nullifiers = vec![coin(7), coin(8)];
+        let own: std::collections::HashSet<Vec<u8>> = [coin(2)].into_iter().collect();
+        let (tree, smt_nodes) = build_snapshot(&coins, &nullifiers, &own).unwrap();
+        // Position 0 is empty_money_tree's zero leaf, so coin 2 sits at 2.
+        assert!(tree.witness(2.into(), 0).is_ok());
+        assert!(tree.witness(1.into(), 0).is_err());
+
+        // drk's dao_vote rebuilds the SMT from the node map; it must have the
+        // same root as one built from the nullifiers directly.
+        let restored = SmtMemoryFp::new(
+            MemoryStorageFp { tree: smt_nodes },
+            PoseidonFp::new(),
+            &EMPTY_NODES_FP,
+        );
+        let mut direct =
+            SmtMemoryFp::new(MemoryStorageFp::new(), PoseidonFp::new(), &EMPTY_NODES_FP);
+        direct
+            .insert_batch(vec![
+                (pallas::Base::from(7u64), pallas::Base::from(7u64)),
+                (pallas::Base::from(8u64), pallas::Base::from(8u64)),
+            ])
+            .unwrap();
+        assert_eq!(restored.root(), direct.root());
     }
 
     /// A non-strict scan applies DAO calls without appending to the DAO trees,
