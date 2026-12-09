@@ -52,8 +52,8 @@ easy-parallel = "3.3.1"
 semver = "1.0.28"
 kvdb-overlay = { git = "https://gitlab.com/nighthawk24/kvdb-overlay", rev = "accd2689f42e17d8db05294fbe9c3dac1ef307f4", version = "0.1.0" }
 tracing = "0.1.44"
-arti-client = { version = "0.48.0", default-features = false, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
-tor-rtcompat = { version = "0.48.0", features = ["async-std", "rustls"] }
+arti-client = { version = "0.49.0", default-features = false, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
+tor-rtcompat = { version = "0.49.0", features = ["async-std", "rustls"] }
 bip39 = "2.2.2"
 blake3 = "1.8.3"
 bech32 = "0.11"

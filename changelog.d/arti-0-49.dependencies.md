@@ -1,0 +1,1 @@
+- Move Tor to Arti 0.49 and pin DarkFi to `nighthawk-testnet` `8d2a24c48`. That fork commit ports DarkFi to Arti 0.49: stream ports are now `NonZero<u16>`.
