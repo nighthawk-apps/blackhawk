@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! High-bandwidth bulk session (UnifOMR). Never rides BLE.
 //!
 //! Quotas: one window, ~200 MiB, 15 minutes. Offer/join travel inside
@@ -13,8 +12,6 @@ pub const KIND_AWARE: u8 = 1;
 pub const KIND_SOFTAP: u8 = 2;
 pub const KIND_MULTIPEER: u8 = 3;
 
-pub const CTRL_RATE_MAX: usize = 8;
-pub const CTRL_RATE_WINDOW_MS: u64 = 60_000;
 pub const ID_ROTATE_MS: u64 = 6 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +23,13 @@ pub struct BulkOffer {
     pub psk: Vec<u8>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mesh bulk transfer is not wired to the radios yet"
+    )
+)]
 pub fn encode_offer(o: &BulkOffer) -> Result<Vec<u8>, LwdCtrlError> {
     if o.ssid.len() > 32 || o.psk.len() > 64 {
         return Err(LwdCtrlError::TooLarge);
@@ -44,6 +48,13 @@ pub fn encode_offer(o: &BulkOffer) -> Result<Vec<u8>, LwdCtrlError> {
     Ok(out)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mesh bulk transfer is not wired to the radios yet"
+    )
+)]
 pub fn decode_offer(bytes: &[u8]) -> Result<BulkOffer, LwdCtrlError> {
     if bytes.len() < 16 + 1 + 2 + 1 + 1 {
         return Err(LwdCtrlError::Empty);
@@ -73,12 +84,26 @@ pub fn decode_offer(bytes: &[u8]) -> Result<BulkOffer, LwdCtrlError> {
     })
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mesh bulk transfer is not wired to the radios yet"
+    )
+)]
 #[derive(Debug, Clone)]
 pub struct BulkQuota {
     started_ms: u64,
     bytes: u64,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mesh bulk transfer is not wired to the radios yet"
+    )
+)]
 impl BulkQuota {
     pub fn start(now_ms: u64) -> Self {
         Self {
@@ -98,6 +123,10 @@ impl BulkQuota {
         true
     }
 
+    #[expect(
+        dead_code,
+        reason = "mesh bulk transfer is not wired to the radios yet"
+    )]
     pub fn expired(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.started_ms) > MAX_BULK_SECS * 1000
             || self.bytes >= MAX_BULK_BYTES

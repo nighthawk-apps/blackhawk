@@ -34,7 +34,6 @@ mod types;
 mod validation;
 
 pub use pool::*;
-#[allow(unused_imports)]
 use tls::*;
 pub use types::*;
 pub use validation::*;

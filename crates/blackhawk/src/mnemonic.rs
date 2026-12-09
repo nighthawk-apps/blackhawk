@@ -88,7 +88,6 @@ pub enum MnemonicError {
     InvalidWord(String),
     #[error("Cannot extract same entropy from mnemonic!")]
     EntropyMismatch,
-    #[allow(dead_code)]
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -183,7 +182,6 @@ impl Default for DarkfiMnemonic {
 }
 
 impl DarkfiMnemonic {
-    #[allow(dead_code)]
     pub fn mnemonic_to_seed(mnemonic: &str, passphrase: Option<&str>) -> [u8; 64] {
         const PBKDF_ROUNDS: u32 = 2048;
         let mnemonic = normalize_text(mnemonic);

@@ -23,7 +23,6 @@ mod transport;
 
 pub use daemon::*;
 pub use dm_crypto::*;
-#[allow(unused_imports)]
 use transport::*;
 
 pub(super) const MAX_RELAYED_IDS: usize = 10_000;
@@ -345,23 +344,6 @@ pub(super) fn set_datastore_path(path: PathBuf) {
 
 pub(super) fn current_datastore_path() -> Option<PathBuf> {
     DATASTORE_PATH.read().ok().and_then(|g| g.clone())
-}
-
-#[allow(dead_code)]
-pub(super) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 pub(super) fn format_outbound_slots_json(connected: usize, handshake: bool) -> String {

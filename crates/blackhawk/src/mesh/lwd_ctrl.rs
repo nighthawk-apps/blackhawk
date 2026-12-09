@@ -1,7 +1,5 @@
 //! Inner `NH_LWD_CTRL` body (plaintext only after Noise decrypt).
 
-use rand::RngCore;
-
 use super::allowlist::{validate_lwd_ctrl, LwdCtrlError};
 use super::types::{EVENT_INNER_MAX, LWD_CTRL_MAX};
 
@@ -19,13 +17,6 @@ pub struct LwdInner {
     pub corr_id: [u8; 16],
     pub method: String,
     pub body: Vec<u8>,
-}
-
-#[allow(dead_code)]
-pub fn new_corr_id() -> [u8; 16] {
-    let mut id = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut id);
-    id
 }
 
 pub fn encode_inner(inner: &LwdInner) -> Result<Vec<u8>, LwdCtrlError> {

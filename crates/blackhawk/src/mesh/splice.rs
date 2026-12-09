@@ -17,7 +17,10 @@ pub fn set_lwd_splice(f: Option<LwdSpliceFn>) {
     }
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "registered by DarkfiWalletHandle; the mesh gateway relay does not call it yet"
+)]
 pub fn call_lwd_splice(method: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let f = slot()
         .lock()

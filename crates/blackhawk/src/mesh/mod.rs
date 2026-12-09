@@ -1,6 +1,5 @@
 //! Nighthawk Mesh protocol (sans-I/O). Radios live in Kotlin / Swift.
 
-#[allow(dead_code)]
 mod abi;
 mod allowlist;
 mod bulk_session;

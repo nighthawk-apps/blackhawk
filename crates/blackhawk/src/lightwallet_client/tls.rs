@@ -1,6 +1,3 @@
-#[allow(unused_imports)]
-use super::*;
-
 /// Return the `*ring*`-backed rustls [`CryptoProvider`].
 ///
 /// `rustls` 0.23.48 deprecated `ring::default_provider` because `*ring*` does not

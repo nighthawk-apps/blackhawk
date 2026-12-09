@@ -39,16 +39,16 @@ use smol::Executor;
 use crate::lightwallet_sync::{LightSyncStatus, LightSyncType, SyncEngine};
 use crate::DrkPtr;
 
-mod block_apply;
 mod merkle;
 mod omr;
+mod pir_fetch;
 #[cfg(test)]
 mod tests;
 mod trial;
 
-use block_apply::*;
 pub use merkle::*;
 pub use omr::*;
+use pir_fetch::*;
 pub(crate) use trial::*;
 
 /// Apply a full darkfid [`BlockInfo`] through official `Drk::scan_block`.

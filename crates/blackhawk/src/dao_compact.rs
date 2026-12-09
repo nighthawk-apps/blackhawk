@@ -18,7 +18,6 @@ use darkfi_sdk::crypto::{MerkleNode, MerkleTree, PublicKey, SecretKey};
 use darkfi_sdk::pasta::pallas;
 use darkfi_sdk::tx::TransactionHash;
 use darkfi_serial::{deserialize, serialize};
-use drk::cache::{CacheOverlay, CacheSmtStorage, KVDB_MONEY_SMT_TREE};
 use drk::dao::{
     ProposalRecord, VoteRecord, KVDB_MERKLE_TREES_DAO_DAOS, KVDB_MERKLE_TREES_DAO_PROPOSALS,
 };
@@ -133,8 +132,11 @@ fn prune_discovered_daos(drk: &Drk, rollback_height: u32) -> Result<(), String> 
     Ok(())
 }
 
-#[allow(dead_code)]
+/// Test entry point: apply DAO calls against the wallet's current Money tree
+/// and nullifier SMT. Sync uses [`apply_dao_calls_with_state`] directly.
+#[cfg(test)]
 pub async fn apply_dao_calls(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), String> {
+    use drk::cache::{CacheOverlay, CacheSmtStorage, KVDB_MONEY_SMT_TREE};
     if calls.is_empty() {
         return Ok(());
     }
@@ -513,13 +515,10 @@ pub fn discovered_daos(drk: &Drk) -> Vec<DiscoveredDao> {
         }
         let mut bulla = [0u8; 32];
         bulla.copy_from_slice(&key);
-        let mut notes = [0u8; 32];
-        notes.copy_from_slice(&value[..32]);
         let mut height_bytes = [0u8; 4];
         height_bytes.copy_from_slice(&value[32..36]);
         out.push(DiscoveredDao {
             bulla,
-            notes_public: notes,
             height: u32::from_le_bytes(height_bytes),
         });
     }
@@ -529,8 +528,6 @@ pub fn discovered_daos(drk: &Drk) -> Vec<DiscoveredDao> {
 #[derive(Debug, Clone)]
 pub struct DiscoveredDao {
     pub bulla: [u8; 32],
-    #[allow(dead_code)]
-    pub notes_public: [u8; 32],
     pub height: u32,
 }
 

@@ -164,39 +164,6 @@ pub(crate) fn placeholder_leaf_position() -> Result<darkfi_sdk::bridgetree::Posi
         .ok_or_else(|| "placeholder merkle mark failed".to_string())
 }
 
-/// Write the real leaf and creation height for a coin row. Rows recorded at
-/// broadcast carry a placeholder until a commitment walk reaches them.
-pub(super) async fn update_coin_leaf(
-    drk: &drk::Drk,
-    coin: &darkfi_money_contract::model::Coin,
-    leaf_position: &darkfi_sdk::bridgetree::Position,
-    height: u32,
-) -> Result<(), String> {
-    use darkfi_serial::serialize;
-    use drk::money::{
-        MONEY_COINS_COL_COIN, MONEY_COINS_COL_CREATION_HEIGHT, MONEY_COINS_COL_LEAF_POSITION,
-        MONEY_COINS_TABLE,
-    };
-    let query = format!(
-        "UPDATE {} SET {} = ?1, {} = ?2 WHERE {} = ?3;",
-        *MONEY_COINS_TABLE,
-        MONEY_COINS_COL_LEAF_POSITION,
-        MONEY_COINS_COL_CREATION_HEIGHT,
-        MONEY_COINS_COL_COIN,
-    );
-    drk.wallet
-        .exec_sql(
-            &query,
-            vec![
-                drk::walletdb::Value::from(serialize(leaf_position)),
-                drk::walletdb::Value::from(i64::from(height)),
-                drk::walletdb::Value::from(coin.to_bytes().to_vec()),
-            ],
-        )
-        .await
-        .map_err(|e| format!("update coin leaf at height {height}: {e}"))
-}
-
 /// Highest height a spend-time rebuild may cover: the scan cursor, capped by the tip.
 ///
 /// Every block root is on chain, so the scanned height is enough. Rebuilding
@@ -569,61 +536,6 @@ pub(crate) fn merkle_node_from_coin_bytes(
     let mut repr = [0u8; 32];
     repr.copy_from_slice(coin_bytes);
     darkfi_sdk::crypto::MerkleNode::from_bytes(repr)
-}
-
-/// Append LWD `GetNoteCommitments` leaves for `[start_height, end_height]`.
-///
-/// Height 0 is genesis (real coins). Callers must start from an
-/// `empty_money_tree()` so the ZERO sentinel is already present.
-/// Spend-safe rebuilds go through [`rebuild_money_tree_to_height`] so SQL
-/// leaf positions stay aligned; this helper remains for prefix-only backfill.
-#[allow(dead_code)]
-pub(crate) async fn append_note_commitments(
-    tree: &mut darkfi_sdk::crypto::MerkleTree,
-    client: &crate::lightwallet_client::LightwalletClient,
-    start_height: u32,
-    end_height: u32,
-    owned: &std::collections::HashSet<Vec<u8>>,
-) -> Result<u64, String> {
-    use std::collections::BTreeMap;
-
-    if start_height > end_height {
-        return Ok(0);
-    }
-
-    const CHUNK: u32 = 4096;
-    let mut appended = 0u64;
-    let mut start = start_height;
-    while start <= end_height {
-        let chunk_end = end_height.min(start.saturating_add(CHUNK.saturating_sub(1)));
-        let updates = crate::sync_pipeline::fetch_padded_note_commitments(
-            client, start, chunk_end, end_height,
-        )
-        .await?;
-        let mut by_h: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
-        for (height, coins) in updates {
-            if crate::sync_pipeline::in_scan_window(height, start, chunk_end) {
-                by_h.entry(height).or_default().extend(coins);
-            }
-        }
-        for height in start..=chunk_end {
-            for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
-                    continue;
-                };
-                tree.append(node);
-                appended += 1;
-                if owned.contains(coin_bytes) {
-                    let _ = tree.mark();
-                }
-            }
-        }
-        start = chunk_end.saturating_add(1);
-        if start == 0 {
-            break;
-        }
-    }
-    Ok(appended)
 }
 
 /// Rewind coins, Money Merkle tree, scan cursor, and tx history after a reorg.
