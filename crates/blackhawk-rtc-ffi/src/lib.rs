@@ -8,8 +8,9 @@
 use std::sync::Mutex;
 
 use blackhawk_rtc::{
-    derive_call_sas as core_derive_call_sas, LiveCallSession, LiveSessionError, RtcCallConfig,
-    RtcCallState, RtcIcePolicy, RtcMediaKind, TurnCredentials, VideoCodec, VideoFrameEncoded,
+    derive_call_sas as core_derive_call_sas, LiveCallSession, LiveSessionError, RelayProxy,
+    RtcCallConfig, RtcCallState, RtcIcePolicy, RtcMediaKind, TurnCredentials, VideoCodec,
+    VideoFrameEncoded,
 };
 use thiserror::Error;
 
@@ -116,6 +117,8 @@ pub struct RtcEngineConfig {
     pub ice_servers: Vec<String>,
     pub disable_direct_connection: bool,
     pub turn_credentials: Option<RtcTurnCredentials>,
+    /// Local Tor or Nym SOCKS5 port: reach TURN over TCP/TLS through it.
+    pub relay_socks_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +159,9 @@ impl CallEngine {
             ice_policy: config.ice_policy.into(),
             ice_servers: config.ice_servers,
             disable_direct_connection: config.disable_direct_connection,
+            relay_proxy: config.relay_socks_port.map(|port| RelayProxy {
+                socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            }),
         };
         let turn_creds = config.turn_credentials.map(|c| TurnCredentials {
             username: c.username,
@@ -179,6 +185,7 @@ impl CallEngine {
             ice_policy: config.ice_policy.into(),
             ice_servers: config.ice_servers,
             disable_direct_connection: config.disable_direct_connection,
+            relay_proxy: None,
         };
         let session = LiveCallSession::new_with_bind_ip(
             rtc_cfg,
@@ -324,6 +331,7 @@ mod tests {
             ice_servers: Vec::new(),
             disable_direct_connection: false,
             turn_credentials: None,
+            relay_socks_port: None,
         };
         let engine = CallEngine::new(cfg).unwrap();
         let fp = engine.local_dtls_fingerprint_hex();
@@ -350,6 +358,7 @@ mod tests {
             ice_servers: Vec::new(),
             disable_direct_connection: false,
             turn_credentials: None,
+            relay_socks_port: None,
         };
         let caller = CallEngine::new_loopback(cfg.clone()).unwrap();
         let callee = CallEngine::new_loopback(cfg).unwrap();

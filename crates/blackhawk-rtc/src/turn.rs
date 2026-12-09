@@ -1,4 +1,6 @@
-//! Pure-Rust RFC 5389 / RFC 5766 UDP TURN client helper for Nighthawk calls.
+//! Pure-Rust RFC 5389 / RFC 5766 TURN client helper for Nighthawk calls, over
+//! the call's UDP socket or, in relay-proxy mode, a Tor/Nym stream
+//! ([`crate::turn_stream`]).
 //!
 //! Handles `turn:` / `turns:` URI parsing, STUN Allocate with RFC 5389
 //! long-term credentials (`REALM` + `NONCE` + `MESSAGE-INTEGRITY`),
@@ -13,6 +15,7 @@ use rand::RngCore;
 
 use crate::media::TurnCredentials;
 use crate::signaling::{IceCandidateFrame, IceCandidateType, IceTransport};
+use crate::turn_stream::StreamTarget;
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_HEADER_LEN: usize = 20;
@@ -129,6 +132,7 @@ impl ParsedTurnUri {
 #[derive(Debug)]
 pub(crate) struct TurnClient {
     server_addr: SocketAddr,
+    stream_target: Option<StreamTarget>,
     username: String,
     password: String,
     realm: Option<String>,
@@ -141,6 +145,7 @@ pub(crate) struct TurnClient {
 }
 
 impl TurnClient {
+    /// The TURN client for the call's UDP socket: the first plain `turn:` entry.
     pub(crate) fn from_config(
         ice_servers: &[String],
         explicit_creds: Option<&TurnCredentials>,
@@ -149,9 +154,9 @@ impl TurnClient {
             let Some(parsed) = ParsedTurnUri::parse(raw) else {
                 continue;
             };
-            // Only plain UDP TURN is implemented. Sending a `turns:` or TCP entry
-            // over UDP would put the STUN/TURN exchange (username, realm, nonce,
-            // MESSAGE-INTEGRITY) in cleartext where TLS was configured, and a
+            // Only plain UDP TURN goes over the UDP socket. Sending a `turns:` or
+            // TCP entry over UDP would put the STUN/TURN exchange (username, realm,
+            // nonce, MESSAGE-INTEGRITY) in cleartext where TLS was configured, and a
             // TLS-only listener never answers, so the relay would silently fail.
             // Skip those before any DNS lookup and use the next UDP `turn:` entry.
             if !parsed.is_plain_udp() {
@@ -160,30 +165,72 @@ impl TurnClient {
             let Some(server_addr) = parsed.resolve_socket_addr() else {
                 continue;
             };
-            let username = explicit_creds
-                .map(|c| c.username.clone())
-                .or(parsed.username)
-                .unwrap_or_default();
-            let password = explicit_creds
-                .map(|c| c.credential.clone())
-                .or(parsed.password)
-                .unwrap_or_default();
-            let mut txn_id = [0u8; 12];
-            rand::thread_rng().fill_bytes(&mut txn_id);
-            return Some(Self {
-                server_addr,
-                username,
-                password,
-                realm: None,
-                nonce: None,
-                relayed_addr: None,
-                last_allocate_tx: None,
-                last_refresh_tx: None,
-                permitted_peers: HashSet::new(),
-                txn_id,
-            });
+            return Some(Self::new(parsed, server_addr, explicit_creds, None));
         }
         None
+    }
+
+    /// The TURN client for relay-proxy mode: the first `turns:` entry, else the
+    /// first `?transport=tcp` one, reached as a stream through Tor or Nym. The
+    /// host is not resolved here; the proxy does that. TURN packets from the
+    /// stream are attributed to [`Self::server_addr`], a placeholder.
+    pub(crate) fn from_config_for_stream(
+        ice_servers: &[String],
+        explicit_creds: Option<&TurnCredentials>,
+    ) -> Option<Self> {
+        let parsed: Vec<ParsedTurnUri> = ice_servers
+            .iter()
+            .filter_map(|raw| ParsedTurnUri::parse(raw))
+            .filter(|p| !p.is_plain_udp())
+            .collect();
+        let pick = parsed
+            .iter()
+            .find(|p| p.is_tls)
+            .or_else(|| parsed.first())?
+            .clone();
+        let target = StreamTarget {
+            host: pick.host.clone(),
+            port: pick.port,
+            tls: pick.is_tls,
+        };
+        let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), pick.port);
+        Some(Self::new(pick, placeholder, explicit_creds, Some(target)))
+    }
+
+    fn new(
+        parsed: ParsedTurnUri,
+        server_addr: SocketAddr,
+        explicit_creds: Option<&TurnCredentials>,
+        stream_target: Option<StreamTarget>,
+    ) -> Self {
+        let username = explicit_creds
+            .map(|c| c.username.clone())
+            .or(parsed.username)
+            .unwrap_or_default();
+        let password = explicit_creds
+            .map(|c| c.credential.clone())
+            .or(parsed.password)
+            .unwrap_or_default();
+        let mut txn_id = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut txn_id);
+        Self {
+            server_addr,
+            stream_target,
+            username,
+            password,
+            realm: None,
+            nonce: None,
+            relayed_addr: None,
+            last_allocate_tx: None,
+            last_refresh_tx: None,
+            permitted_peers: HashSet::new(),
+            txn_id,
+        }
+    }
+
+    /// Set in relay-proxy mode: where the stream must connect.
+    pub(crate) fn stream_target(&self) -> Option<&StreamTarget> {
+        self.stream_target.as_ref()
     }
 
     pub(crate) fn server_addr(&self) -> SocketAddr {
@@ -733,11 +780,36 @@ mod tests {
     }
 
     #[test]
+    fn stream_mode_prefers_turns_and_never_resolves_the_host() {
+        let servers = vec![
+            "turn:relay.invalid:3478?transport=udp".to_string(),
+            "turn:relay.invalid:3478?transport=tcp".to_string(),
+            "turns:relay.invalid:443?transport=tcp".to_string(),
+        ];
+        // `.invalid` cannot resolve, so success proves no local DNS lookup.
+        let client = TurnClient::from_config_for_stream(&servers, None).unwrap();
+        let target = client.stream_target().unwrap();
+        assert_eq!(
+            (target.host.as_str(), target.port, target.tls),
+            ("relay.invalid", 443, true)
+        );
+        assert!(client.server_addr().ip().is_unspecified());
+
+        let tcp_only = vec!["turn:relay.invalid:3478?transport=tcp".to_string()];
+        let client = TurnClient::from_config_for_stream(&tcp_only, None).unwrap();
+        assert!(!client.stream_target().unwrap().tls);
+
+        let udp_only = vec!["turn:relay.invalid:3478".to_string()];
+        assert!(TurnClient::from_config_for_stream(&udp_only, None).is_none());
+    }
+
+    #[test]
     fn turn_send_and_data_indication_roundtrip() {
         let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
         let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
         let client = TurnClient {
             server_addr: server,
+            stream_target: None,
             username: "u".into(),
             password: "p".into(),
             realm: None,
@@ -761,6 +833,7 @@ mod tests {
         let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
         let mut client = TurnClient {
             server_addr: server,
+            stream_target: None,
             username: "u".into(),
             password: "p".into(),
             realm: None,
@@ -800,6 +873,7 @@ mod tests {
         let now = Instant::now();
         let mut client = TurnClient {
             server_addr: server,
+            stream_target: None,
             username: "u".into(),
             password: "p".into(),
             realm: Some("nighthawk".into()),

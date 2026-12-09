@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES};
 use rand::Rng;
@@ -24,6 +24,7 @@ use crate::signaling::{
     decode_any, CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError,
 };
 use crate::turn::TurnClient;
+use crate::turn_stream::TurnStream;
 use crate::video_rtp::{packetize_h264_annex_b, H264Depacketizer};
 use crate::{CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError};
 
@@ -83,6 +84,11 @@ pub struct LiveCallSession {
     local_pwd: String,
     local_dtls_fp_hex: String,
     turn_client: Option<TurnClient>,
+    /// Relay-proxy mode: the TURN connection over Tor/Nym. `None` uses `socket`.
+    turn_stream: Option<TurnStream>,
+    /// Last time a dropped relay-proxy stream was redialled.
+    turn_stream_redial_at: Option<Instant>,
+    relay_proxy: Option<crate::RelayProxy>,
     is_caller: Option<bool>,
     dtls_configured: bool,
     dtls_connected: bool,
@@ -166,8 +172,18 @@ impl LiveCallSession {
             rtc.add_local_candidate(host_cand);
         }
 
-        let turn_client =
-            TurnClient::from_config(&config.preferred_ice_servers(), turn_credentials.as_ref());
+        let ice_servers = config.preferred_ice_servers();
+        let turn_client = match config.relay_proxy {
+            Some(_) => TurnClient::from_config_for_stream(&ice_servers, turn_credentials.as_ref()),
+            None => TurnClient::from_config(&ice_servers, turn_credentials.as_ref()),
+        };
+        let turn_stream = match (
+            &config.relay_proxy,
+            turn_client.as_ref().and_then(TurnClient::stream_target),
+        ) {
+            (Some(proxy), Some(target)) => Some(TurnStream::connect(proxy, target.clone())),
+            _ => None,
+        };
 
         let mut opus_encoder = OpusEncoder::new(
             AUDIO_SAMPLE_RATE_HZ as i32,
@@ -198,6 +214,9 @@ impl LiveCallSession {
             local_pwd,
             local_dtls_fp_hex,
             turn_client,
+            turn_stream,
+            turn_stream_redial_at: None,
+            relay_proxy: config.relay_proxy.clone(),
             is_caller: None,
             dtls_configured: false,
             dtls_connected: false,
@@ -464,6 +483,73 @@ impl LiveCallSession {
         self.rx_video_queue.pop_front()
     }
 
+    /// Tor circuits and Nym routes drop. Redial a closed relay-proxy stream (at
+    /// most every [`TURN_STREAM_REDIAL`]) and allocate again on the new one.
+    fn redial_dropped_turn_stream(&mut self, now: Instant) {
+        let closed = self.turn_stream.as_ref().is_some_and(TurnStream::is_closed);
+        let due = self
+            .turn_stream_redial_at
+            .is_none_or(|at| now.duration_since(at) >= TURN_STREAM_REDIAL);
+        if !closed || !due {
+            return;
+        }
+        let (Some(proxy), Some(turn)) = (self.relay_proxy.as_ref(), self.turn_client.as_mut())
+        else {
+            return;
+        };
+        let Some(target) = turn.stream_target().cloned() else {
+            return;
+        };
+        self.turn_stream = Some(TurnStream::connect(proxy, target));
+        self.turn_stream_redial_at = Some(now);
+        turn.trigger_regather();
+    }
+
+    /// Feed one packet from the TURN server to the TURN client and, for relayed
+    /// data, to `str0m`. False when it is not TURN traffic.
+    fn handle_turn_packet(
+        &mut self,
+        source: SocketAddr,
+        pkt: &[u8],
+        now: Instant,
+        now_unix_s: u64,
+    ) -> bool {
+        let Some(turn) = self.turn_client.as_mut() else {
+            return false;
+        };
+        match turn.handle_packet(source, pkt) {
+            Some(Ok((peer, inner))) => {
+                let dest = turn.relayed_addr().unwrap_or(self.local_addr);
+                if let Ok(contents) = inner.as_slice().try_into() {
+                    let _ = self.rtc.handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: peer,
+                            destination: dest,
+                            contents,
+                        },
+                    ));
+                    self.drain_rtc(now);
+                }
+                true
+            }
+            Some(Err(new_relay)) => {
+                if new_relay {
+                    if let Some(relayed) = turn.relayed_addr() {
+                        if let Ok(cand) = Candidate::relayed(relayed, self.local_addr, "udp") {
+                            self.rtc.add_local_candidate(cand);
+                            self.drain_rtc(now);
+                        }
+                        self.queue_local_candidates(now_unix_s);
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Drive UDP receive, TURN control/indications, and `str0m` timeouts/events.
     pub fn poll(&mut self, now_unix_s: u64) -> LivePollResult {
         let now = Instant::now();
@@ -472,43 +558,7 @@ impl LiveCallSession {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, source)) => {
                     let pkt = &buf[..n];
-                    let handled_by_turn = if let Some(turn) = self.turn_client.as_mut() {
-                        match turn.handle_packet(source, pkt) {
-                            Some(Ok((peer, inner))) => {
-                                let dest = turn.relayed_addr().unwrap_or(self.local_addr);
-                                if let Ok(contents) = inner.as_slice().try_into() {
-                                    let _ = self.rtc.handle_input(Input::Receive(
-                                        now,
-                                        Receive {
-                                            proto: Protocol::Udp,
-                                            source: peer,
-                                            destination: dest,
-                                            contents,
-                                        },
-                                    ));
-                                    self.drain_rtc(now);
-                                }
-                                true
-                            }
-                            Some(Err(new_relay)) => {
-                                if new_relay {
-                                    if let Some(relayed) = turn.relayed_addr() {
-                                        if let Ok(cand) =
-                                            Candidate::relayed(relayed, self.local_addr, "udp")
-                                        {
-                                            self.rtc.add_local_candidate(cand);
-                                            self.drain_rtc(now);
-                                        }
-                                        self.queue_local_candidates(now_unix_s);
-                                    }
-                                }
-                                true
-                            }
-                            None => false,
-                        }
-                    } else {
-                        false
-                    };
+                    let handled_by_turn = self.handle_turn_packet(source, pkt, now, now_unix_s);
 
                     if !handled_by_turn {
                         if let Ok(contents) = pkt.try_into() {
@@ -532,10 +582,22 @@ impl LiveCallSession {
             }
         }
 
+        self.redial_dropped_turn_stream(now);
+
+        // Relay-proxy mode: TURN messages that arrived over the Tor/Nym stream.
+        if let (Some(stream), Some(server)) = (
+            self.turn_stream.as_ref(),
+            self.turn_client.as_ref().map(TurnClient::server_addr),
+        ) {
+            for pkt in stream.drain() {
+                self.handle_turn_packet(server, &pkt, now, now_unix_s);
+            }
+        }
+
         if let Some(turn) = self.turn_client.as_mut() {
             let server = turn.server_addr();
             for ctrl in turn.poll_control(now) {
-                let _ = self.socket.send_to(&ctrl, server);
+                send_turn(&self.socket, self.turn_stream.as_ref(), server, &ctrl);
             }
         }
 
@@ -590,7 +652,12 @@ impl LiveCallSession {
                 .collect();
             for addr in peer_addrs {
                 if let Some(perm) = turn.build_create_permission(addr) {
-                    let _ = self.socket.send_to(&perm, turn.server_addr());
+                    send_turn(
+                        &self.socket,
+                        self.turn_stream.as_ref(),
+                        turn.server_addr(),
+                        &perm,
+                    );
                 }
             }
         }
@@ -709,7 +776,12 @@ impl LiveCallSession {
             let addr = SocketAddr::new(cand.address, cand.port);
             if let Some(turn) = self.turn_client.as_mut() {
                 if let Some(perm) = turn.build_create_permission(addr) {
-                    let _ = self.socket.send_to(&perm, turn.server_addr());
+                    send_turn(
+                        &self.socket,
+                        self.turn_stream.as_ref(),
+                        turn.server_addr(),
+                        &perm,
+                    );
                 }
             }
             let str0m_cand = match cand.candidate_type {
@@ -798,7 +870,12 @@ impl LiveCallSession {
                         if let Some(relayed) = turn.relayed_addr() {
                             if tx.source == relayed || self.handle.config().requires_turn_relay() {
                                 let ind = turn.wrap_send_indication(tx.destination, &tx.contents);
-                                let _ = self.socket.send_to(&ind, turn.server_addr());
+                                send_turn(
+                                    &self.socket,
+                                    self.turn_stream.as_ref(),
+                                    turn.server_addr(),
+                                    &ind,
+                                );
                                 true
                             } else {
                                 false
@@ -914,6 +991,20 @@ fn random_alnum(len: usize) -> String {
         .collect()
 }
 
+/// Minimum gap between redials of a dropped relay-proxy stream.
+const TURN_STREAM_REDIAL: Duration = Duration::from_secs(5);
+
+/// Send a TURN message over the relay-proxy stream when there is one, else
+/// over the call's UDP socket.
+fn send_turn(socket: &UdpSocket, stream: Option<&TurnStream>, server: SocketAddr, pkt: &[u8]) {
+    match stream {
+        Some(stream) => stream.send(pkt),
+        None => {
+            let _ = socket.send_to(pkt, server);
+        }
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -983,6 +1074,7 @@ mod tests {
             ice_policy: RtcIcePolicy::AllowDirectWithWarning,
             ice_servers: Vec::new(),
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
@@ -1120,6 +1212,7 @@ mod tests {
             ice_policy: RtcIcePolicy::AllowDirectWithWarning,
             ice_servers: Vec::new(),
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
@@ -1155,6 +1248,7 @@ mod tests {
             ice_policy: RtcIcePolicy::AllowDirectWithWarning,
             ice_servers: Vec::new(),
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();

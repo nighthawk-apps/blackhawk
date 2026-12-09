@@ -82,9 +82,14 @@ except for its own media socket. Your app moves signaling strings between
 
 ## Privacy model and its limits
 
-- **TURN relay operator:** sees both peers' IP addresses, packet sizes and
-  timing. It does not see decrypted media or who the peers are in DarkIRC.
-  Run your own relay, or reach it over Tor or Nym, if that matters to you.
+- **TURN relay operator:** over plain UDP TURN it sees both peers' IP
+  addresses, packet sizes and timing, even when DarkIRC runs over Tor or Nym,
+  because neither carries UDP. It never sees decrypted media or who the peers
+  are in DarkIRC. Set `relay_socks_port` to reach the relay over TCP/TLS
+  through the local Tor or Nym SOCKS5 proxy: the operator then sees only the
+  proxy's exit. The hostname is resolved by the proxy, and Arti gets a fresh
+  circuit per call. Expect added latency, most on Nym's mixnet. Each peer
+  chooses this independently.
 - **`AllowDirectWithWarning`:** sends host and server-reflexive candidates,
   so the peer learns your IP address. Only offer it behind an explicit
   warning. `disable_direct_connection = true` overrides it.

@@ -157,6 +157,7 @@ val engine = CallEngine(
 | `ice_servers` | `turn:`, `turns:`, `stun:`, `stuns:` URIs. Google hosts are rejected. STUN is rejected under relay-only. |
 | `disable_direct_connection` | Forces relay-only even with `AllowDirectWithWarning`. Wire it to your app's "never connect directly" setting. |
 | `turn_credentials` | Long-term credentials for the first TURN server. Required for relay-only calls. |
+| `relay_socks_port` | Optional. The local Tor (Arti) or Nym SOCKS5 port: TURN then runs over TCP/TLS through that proxy, so the relay never sees the device's IP. Needs relay-only and a `turns:` or `?transport=tcp` server; `turns:` is preferred. Adds latency. |
 
 Construction fails with `ConfigError` for a bad URI or a policy violation.
 Each engine binds one UDP socket and handles one call at a time. Create a new

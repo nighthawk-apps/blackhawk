@@ -42,6 +42,9 @@ dictionary RtcEngineConfig {
     sequence<string> ice_servers;
     boolean disable_direct_connection;
     RtcTurnCredentials? turn_credentials;
+    // Reach TURN over TCP/TLS through the local Tor or Nym SOCKS5 proxy on
+    // 127.0.0.1:<port>, hiding the device IP from the relay. Needs relay-only.
+    u16? relay_socks_port;
 };
 
 dictionary RtcVideoFrame {

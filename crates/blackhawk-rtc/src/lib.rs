@@ -8,6 +8,7 @@ mod media;
 mod session;
 mod signaling;
 mod turn;
+mod turn_stream;
 mod video_rtp;
 
 pub use media::{
@@ -21,6 +22,7 @@ pub use signaling::{
     CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError,
     PREFIX as SIGNALING_PREFIX,
 };
+pub use turn_stream::RelayProxy;
 
 use std::collections::{HashSet, VecDeque};
 
@@ -82,6 +84,10 @@ pub enum RtcConfigError {
     ProhibitedGoogleStun(String),
     #[error("STUN-only server {0} is not allowed under TurnRelayOnly or disable_direct_connection policy")]
     StunDisallowedInRelayPolicy(String),
+    #[error("relay over Tor/Nym needs the TurnRelayOnly policy or disable_direct_connection")]
+    RelayProxyNeedsRelayOnly,
+    #[error("relay over Tor/Nym needs a turns: or ?transport=tcp TURN server")]
+    RelayProxyNeedsStreamTurn,
 }
 
 /// Candidate ingestion errors for [`RtcCallHandle`].
@@ -115,6 +121,10 @@ pub struct RtcCallConfig {
     /// Honors the global wallet/chat `disableDirectConnection` setting.
     /// When true, direct P2P ICE candidates are blocked even if `AllowDirectWithWarning` is set.
     pub disable_direct_connection: bool,
+    /// Reach the TURN server over TCP/TLS through this local SOCKS5 proxy (Tor or
+    /// Nym), so the relay operator never sees the device's IP. Relay-only; needs a
+    /// `turns:` or `?transport=tcp` server. Costs latency, most on Nym.
+    pub relay_proxy: Option<RelayProxy>,
 }
 
 impl RtcCallConfig {
@@ -142,7 +152,23 @@ impl RtcCallConfig {
                 ));
             }
         }
+        if self.relay_proxy.is_some() {
+            if !relay_only {
+                return Err(RtcConfigError::RelayProxyNeedsRelayOnly);
+            }
+            if !self.has_stream_turn_server() {
+                return Err(RtcConfigError::RelayProxyNeedsStreamTurn);
+            }
+        }
         Ok(())
+    }
+
+    /// True when a `turns:` or `?transport=tcp` TURN server is configured.
+    pub fn has_stream_turn_server(&self) -> bool {
+        self.ice_servers
+            .iter()
+            .filter_map(|raw| crate::turn::ParsedTurnUri::parse(raw))
+            .any(|p| !p.is_plain_udp())
     }
 
     /// True when direct P2P media candidates must be blocked and TURN relay is mandatory.
@@ -620,6 +646,38 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
+    fn relay_proxy_needs_relay_only_and_a_stream_turn_server() {
+        let proxy = Some(RelayProxy {
+            socks_addr: "127.0.0.1:9050".parse().unwrap(),
+        });
+        let ok = RtcCallConfig {
+            ice_policy: RtcIcePolicy::TurnRelayOnly,
+            ice_servers: vec!["turns:turn.example.org:443?transport=tcp".into()],
+            relay_proxy: proxy.clone(),
+            ..Default::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+
+        let direct = RtcCallConfig {
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ..ok.clone()
+        };
+        assert_eq!(
+            direct.validate(),
+            Err(RtcConfigError::RelayProxyNeedsRelayOnly)
+        );
+
+        let udp_only = RtcCallConfig {
+            ice_servers: vec!["turn:turn.example.org:3478".into()],
+            ..ok
+        };
+        assert_eq!(
+            udp_only.validate(),
+            Err(RtcConfigError::RelayProxyNeedsStreamTurn)
+        );
+    }
+
+    #[test]
     fn constants_match_spec() {
         assert_eq!(SIGNALING_PREFIX, "NHCALL1:");
         assert_eq!(MAX_OFFER_TLV_BYTES, 512);
@@ -655,6 +713,7 @@ mod tests {
                     ice_policy: policy,
                     ice_servers: vec![url.to_string()],
                     disable_direct_connection: false,
+                    relay_proxy: None,
                 };
                 assert!(
                     matches!(cfg.validate(), Err(RtcConfigError::ProhibitedGoogleStun(_))),
@@ -671,6 +730,7 @@ mod tests {
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec!["stun:turn.nighthawkapps.com:3478".to_string()],
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         assert!(matches!(
             stun_cfg.validate(),
@@ -682,6 +742,7 @@ mod tests {
             ice_policy: RtcIcePolicy::AllowDirectWithWarning,
             ice_servers: vec!["stun:turn.nighthawkapps.com:3478".to_string()],
             disable_direct_connection: true,
+            relay_proxy: None,
         };
         assert!(matches!(
             direct_disabled_cfg.validate(),
@@ -700,6 +761,7 @@ mod tests {
                 "turns:turn.nighthawkapps.com:443?transport=tcp".to_string(),
             ],
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         assert!(mixed_cfg.validate().is_ok());
         assert!(mixed_cfg.prefers_turn_relay());
@@ -720,6 +782,7 @@ mod tests {
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec!["turns:turn.nighthawkapps.com:443?transport=tcp".to_string()],
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         let mut handle = RtcCallHandle::new(cfg).expect("valid config");
         assert_eq!(handle.state(), RtcCallState::Idle);
@@ -737,6 +800,7 @@ mod tests {
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec!["turns:turn.nighthawkapps.com:443?transport=tcp".to_string()],
             disable_direct_connection: false,
+            relay_proxy: None,
         };
         let mut alice = RtcCallHandle::new(cfg.clone()).unwrap();
         let mut bob = RtcCallHandle::new(cfg).unwrap();
