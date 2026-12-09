@@ -9,8 +9,9 @@
 //! The hostname goes to the proxy unresolved (SOCKS5 domain address), so no DNS
 //! query leaves the device. Random SOCKS credentials ask Arti for a fresh
 //! circuit per call; a proxy that declines authentication is used without.
-//! Media inside is already DTLS-SRTP; `turns:` adds TLS so an exit node sees
-//! neither the TURN credentials nor that this is TURN.
+//! Media inside is already DTLS-SRTP; `turns:` adds TLS (post-quantum
+//! X25519MLKEM768 where the server supports it) so an exit node sees neither
+//! the TURN credentials nor that this is TURN.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -235,20 +236,13 @@ fn socks5_connect<S: Read + Write>(s: &mut S, host: &str, port: u16) -> io::Resu
     s.read_exact(&mut rest)
 }
 
-/// `*ring*` has no post-quantum ML-KEM, so rustls deprecated its default
-/// provider; blackhawk pins `*ring*` anyway because CMake-based `aws-lc-rs`
-/// breaks mobile and F-Droid reproducible builds (as in the lightwalletd client).
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 fn tls_wrap(
     tcp: TcpStream,
     host: &str,
 ) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+    // Post-quantum X25519MLKEM768 first, falling back to X25519.
+    let config = rustls::ClientConfig::builder_with_provider(blackhawk_pq::tls::arc_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(e.to_string()))?
         .with_root_certificates(roots)

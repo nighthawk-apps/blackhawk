@@ -1,0 +1,22 @@
+[package]
+name = "blackhawk-pq"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Post-quantum building blocks for Nighthawk: ML-KEM-768 DM keys and an X25519MLKEM768 rustls key exchange on ring, all pure Rust."
+publish = false
+
+[dependencies]
+# Pure Rust (RustCrypto): no CMake/C toolchain, so F-Droid builds stay reproducible.
+ml-kem = { version = "0.3.2", features = ["getrandom", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+blake3 = "1"
+rand = "0.8.5"
+zeroize = "1"
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[lints.rust]
+warnings = "deny"

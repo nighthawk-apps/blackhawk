@@ -10,6 +10,7 @@ homepage = "https://nighthawkapps.com"
 publish = false
 
 [dependencies]
+blackhawk-pq = { path = "../blackhawk-pq" }
 opus-pure = "0.2.6"
 rand = "0.8.5"
 # TLS for TURN over a Tor/Nym stream (`turns:`); same versions as blackhawk.

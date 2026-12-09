@@ -433,8 +433,9 @@ impl LightwalletClient {
                     let verifier = std::sync::Arc::new(PinnedVerifier {
                         pinned_sha256: pins,
                     });
+                    // Post-quantum X25519MLKEM768 first, falling back to X25519.
                     let mut rustls_config = rustls::ClientConfig::builder_with_provider(
-                        std::sync::Arc::new(super::tls::ring_crypto_provider()),
+                        blackhawk_pq::tls::arc_provider(),
                     )
                     .with_safe_default_protocol_versions()
                     .map_err(|e| {
