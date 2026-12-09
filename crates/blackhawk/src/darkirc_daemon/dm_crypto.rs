@@ -220,6 +220,10 @@ pub(super) struct PresentedPrivmsg {
     pub(super) nick: String,
     pub(super) msg: String,
     pub(super) is_outgoing: bool,
+    /// Delivery id of an enveloped text ([`super::delivery`]).
+    pub(super) message_id: Option<String>,
+    /// Set when this is an acknowledgement of our message with this id.
+    pub(super) ack_for: Option<String>,
 }
 
 /// Attempt to decrypt a DM against in-memory `DM_CONTACTS`.
@@ -245,7 +249,10 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
             continue;
         };
         let outer_text = String::from_utf8_lossy(&msg_dec).into_owned();
-        let final_msg = if outer_text.starts_with(crate::ratchet::NHDR_PREFIX) {
+        // Envelopes count only inside the ratchet, so a plain-saltbox sender
+        // cannot fake a delivery acknowledgement.
+        let via_ratchet = outer_text.starts_with(crate::ratchet::NHDR_PREFIX);
+        let final_msg = if via_ratchet {
             contact.ratchet_capable.store(true, Ordering::Release);
             let dir = current_datastore_path();
             if outgoing {
@@ -303,6 +310,16 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
         } else {
             outer_text
         };
+        let (msg, message_id, ack_for) = match via_ratchet {
+            true => match super::delivery::parse(&final_msg) {
+                super::delivery::Inner::Text { id, text } => {
+                    (text.to_string(), Some(id.to_string()), None)
+                }
+                super::delivery::Inner::Ack { id } => (String::new(), None, Some(id.to_string())),
+                super::delivery::Inner::Plain(_) => (final_msg, None, None),
+            },
+            false => (final_msg, None, None),
+        };
         return Some(PresentedPrivmsg {
             channel: name.clone(),
             nick: if outgoing && !self_nick.is_empty() {
@@ -310,8 +327,10 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
             } else {
                 name.clone()
             },
-            msg: final_msg,
+            msg,
             is_outgoing: outgoing,
+            message_id,
+            ack_for,
         });
     }
     None
@@ -331,9 +350,36 @@ pub(super) fn present_privmsg(privmsg: Privmsg) -> Option<PresentedPrivmsg> {
             nick: privmsg.nick,
             msg: privmsg.msg,
             is_outgoing,
+            message_id: None,
+            ack_for: None,
         });
     }
     try_decrypt_privmsg(&privmsg)
+}
+
+/// True when a DM to `channel` goes through the Double Ratchet, i.e. the
+/// contact is a Nighthawk peer and can acknowledge delivery.
+pub(super) fn dm_contact_uses_ratchet(channel: &str) -> bool {
+    let trimmed = channel.trim();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let Ok(contacts) = DM_CONTACTS.read() else {
+        return false;
+    };
+    let Some(contact) = contacts.get(trimmed).or_else(|| {
+        contacts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, c)| c)
+    }) else {
+        return false;
+    };
+    contact.ratchet_capable.load(Ordering::Acquire)
+        || current_datastore_path().is_some_and(|d| {
+            crate::ratchet::ratchet_state_path(&d, &contact.my_secret, &contact.their_public)
+                .exists()
+        })
 }
 
 /// Encrypt channel, nick, and message for DMs exactly as upstream `try_encrypt`.

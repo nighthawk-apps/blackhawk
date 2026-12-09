@@ -36,6 +36,10 @@ impl DarkircEventCallback for CountingCallback {
             println!("[{n}] {ts} {channel} <{nick}> {msg}");
         }
     }
+
+    fn on_delivered(&self, channel: String, message_id: String) {
+        println!("delivered to {channel}: {message_id}");
+    }
 }
 
 fn main() {
@@ -108,7 +112,7 @@ fn main() {
     if args.iter().any(|a| a == "--send") {
         let msg = format!("nighthawk mobile ffi e2e {}", std::process::id());
         match send_chat_message("#random".into(), "nh-e2e".into(), msg.clone()) {
-            Ok(()) => println!("sent to #random: {msg}"),
+            Ok(_) => println!("sent to #random: {msg}"),
             Err(e) => eprintln!("send failed: {e:?}"),
         }
         std::thread::sleep(std::time::Duration::from_secs(10));

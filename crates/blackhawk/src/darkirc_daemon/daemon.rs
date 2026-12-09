@@ -482,13 +482,34 @@ pub fn stop_darkirc() -> Result<(), DarkfiWalletNativeError> {
 }
 
 /// Send a chat message natively
+/// Send a DM or channel message. Returns the delivery id when the contact
+/// acknowledges delivery (a Nighthawk contact, text message), otherwise `""`.
+/// Keep the text queued until `on_delivered` reports that id.
 pub fn send_chat_message(
     channel: String,
     nick: String,
     message: String,
-) -> Result<(), DarkfiWalletNativeError> {
+) -> Result<String, DarkfiWalletNativeError> {
     crate::panic_fence::catch_wallet("send_chat_message", || {
-        send_chat_message_inner(channel, nick, message)
+        send_chat_message_inner(channel, nick, message, None)
+    })
+}
+
+/// Send a queued, unacknowledged DM again under its original delivery id, so
+/// the recipient shows one message. Pace calls with [`dm_retry_delay_secs`].
+pub fn resend_chat_message(
+    channel: String,
+    nick: String,
+    message: String,
+    message_id: String,
+) -> Result<(), DarkfiWalletNativeError> {
+    crate::panic_fence::catch_wallet("resend_chat_message", || {
+        if !super::delivery::is_message_id(&message_id) {
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+                "message_id must be 16 lowercase hex characters".into(),
+            ));
+        }
+        send_chat_message_inner(channel, nick, message, Some(message_id)).map(|_| ())
     })
 }
 
@@ -496,7 +517,8 @@ pub(super) fn send_chat_message_inner(
     channel: String,
     nick: String,
     message: String,
-) -> Result<(), DarkfiWalletNativeError> {
+    resend_id: Option<String>,
+) -> Result<String, DarkfiWalletNativeError> {
     let current = DAEMON_STATUS.load(Ordering::Relaxed);
     if current != STATUS_RUNNING {
         return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
@@ -518,114 +540,163 @@ pub(super) fn send_chat_message_inner(
         ));
     }
 
-    crate::block_on(async move {
-        // Clone the handles and drop the read guards at once. Holding them
-        // across DAG insert, broadcast and the UI callback deadlocked teardown
-        // (`release_shared_session` takes both write locks) and any callback
-        // that re-entered FFI behind a queued writer.
-        let handles = {
-            let eg_lock = EVENT_GRAPH.read().await;
-            let p2p_lock = P2P.read().await;
-            match (&*eg_lock, &*p2p_lock) {
-                (Some(eg), Some(p2p)) => Some((eg.clone(), p2p.clone())),
-                _ => None,
-            }
-        };
-
-        if let Some((eg, p2p)) = handles {
-            note_live_chat_activity();
-            if let Ok(mut slot) = LAST_SELF_NICK.lock() {
-                *slot = nick.clone();
-            }
-            let mut msg = new_privmsg(channel.clone(), nick.clone(), message.clone());
-            let echo_channel = match try_encrypt_privmsg(&mut msg) {
-                Ok(resolved) => resolved,
-                Err(e) => return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e)),
-            };
-
-            let event =
-                match darkfi::event_graph::Event::new(serialize_async(&msg).await, &eg).await {
-                    Ok(ev) => ev,
-                    Err(e) => {
-                        tracing::error!("Failed building Event: {}", e);
-                        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
-                            "Event::new failed: {}",
-                            e
-                        )));
-                    }
-                };
-            let event_id = event.id().to_hex().to_string();
-            let event_ts = event.header.timestamp;
-
-            // The DAG is keyed by the current genesis timestamp, NOT the channel.
-            let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
-
-            // Public insert path used by upstream darkirc (`insert_signal_with_blob`):
-            // header insert + optional RLN blob verify + body commit.
-            // `dag_insert` is crate-private; with RLN disabled the blob is empty.
-            let blob: Vec<u8> = Vec::new();
-            let inserted = match eg.insert_signal_with_blob(&event, &blob, &dag_name).await {
-                Ok(ids) => ids,
-                Err(e) => {
-                    tracing::error!("Failed inserting signal event to DAG: {}", e);
-                    return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
-                        "insert_signal_with_blob failed: {}",
-                        e
-                    )));
-                }
-            };
-
-            // Empty insert = silent skip (missing header / NULL parents / dup).
-            // Treat as failure so the UI does not clear the compose box thinking
-            // the send succeeded while nothing was relayed.
-            if inserted.is_empty() {
-                tracing::error!("insert_signal_with_blob returned no ids (event skipped)");
-                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
-                    "insert_signal_with_blob skipped event (empty result)".to_string(),
-                ));
-            }
-
-            mesh_gossip_event(&event, &blob).await;
-
-            if let Err(e) = p2p
-                .broadcast(&darkfi::event_graph::proto::EventPut(event, blob))
-                .await
-            {
-                tracing::error!("Event broadcast was not admitted: {}", e);
-                return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
-                    "EventPut broadcast failed: {}",
-                    e
-                )));
-            }
-
-            // Direct self-echo to the UI callback. `event_pub` also notifies the
-            // relay task, but that path can miss on mobile when notify races
-            // across the send `block_on` executor and the daemon executor —
-            // leaving Connected UI with no visible message. Dedup is by event id.
-            // Clone the callback and release `CALLBACK` before crossing into
-            // Kotlin/Swift: a callback that calls `start_darkirc` takes the
-            // write lock and would deadlock on this thread.
-            let cb = CALLBACK.read().await.clone();
-            if let Some(cb) = cb {
-                dispatch_darkirc_message(
-                    cb.as_ref(),
-                    event_id.clone(),
-                    echo_channel,
-                    nick.clone(),
-                    message,
-                    event_ts,
-                    true,
-                );
-            }
-
-            tracing::info!("send_chat_message ok event={}", event_id);
-            Ok(())
-        } else {
-            Err(DarkfiWalletNativeError::NativeDrkUnavailable(
-                "EventGraph or P2P not initialized".to_string(),
+    let ratchet = dm_contact_uses_ratchet(&channel);
+    let delivery_id = match (super::delivery::wants_ack(&message, ratchet), resend_id) {
+        (true, Some(id)) => Some(id),
+        (true, None) => Some(super::delivery::new_message_id()),
+        (false, Some(_)) => {
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+                "this contact cannot acknowledge delivery; nothing to resend".into(),
             ))
         }
+        (false, None) => None,
+    };
+    let payload = match &delivery_id {
+        Some(id) => super::delivery::wrap(id, &message),
+        None => message.clone(),
+    };
+
+    crate::block_on(async move {
+        note_live_chat_activity();
+        if let Ok(mut slot) = LAST_SELF_NICK.lock() {
+            *slot = nick.clone();
+        }
+        let published = publish_dm(&channel, &nick, payload).await?;
+
+        // Direct self-echo to the UI callback. `event_pub` also notifies the
+        // relay task, but that path can miss on mobile when notify races
+        // across the send `block_on` executor and the daemon executor —
+        // leaving Connected UI with no visible message. Dedup is by event id.
+        // Clone the callback and release `CALLBACK` before crossing into
+        // Kotlin/Swift: a callback that calls `start_darkirc` takes the
+        // write lock and would deadlock on this thread.
+        let event_id = match &delivery_id {
+            Some(id) => format!("{}{id}", super::delivery::EVENT_ID_PREFIX),
+            None => published.event_id.clone(),
+        };
+        let cb = CALLBACK.read().await.clone();
+        if let Some(cb) = cb {
+            dispatch_darkirc_message(
+                cb.as_ref(),
+                event_id,
+                published.echo_channel,
+                nick.clone(),
+                message,
+                published.timestamp,
+                true,
+            );
+        }
+
+        tracing::info!("send_chat_message ok event={}", published.event_id);
+        Ok(delivery_id.unwrap_or_default())
     })
+}
+
+/// A DM or channel message inserted into the DAG and broadcast.
+pub(super) struct PublishedDm {
+    pub(super) event_id: String,
+    pub(super) echo_channel: String,
+    pub(super) timestamp: u64,
+}
+
+/// Encrypt `payload` for `channel`, insert it into the DAG and broadcast it.
+pub(super) async fn publish_dm(
+    channel: &str,
+    nick: &str,
+    payload: String,
+) -> Result<PublishedDm, DarkfiWalletNativeError> {
+    // Clone the handles and drop the read guards at once. Holding them
+    // across DAG insert, broadcast and the UI callback deadlocked teardown
+    // (`release_shared_session` takes both write locks) and any callback
+    // that re-entered FFI behind a queued writer.
+    let handles = {
+        let eg_lock = EVENT_GRAPH.read().await;
+        let p2p_lock = P2P.read().await;
+        match (&*eg_lock, &*p2p_lock) {
+            (Some(eg), Some(p2p)) => Some((eg.clone(), p2p.clone())),
+            _ => None,
+        }
+    };
+    let Some((eg, p2p)) = handles else {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "EventGraph or P2P not initialized".to_string(),
+        ));
+    };
+    let mut msg = new_privmsg(channel.to_string(), nick.to_string(), payload);
+    let echo_channel = match try_encrypt_privmsg(&mut msg) {
+        Ok(resolved) => resolved,
+        Err(e) => return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e)),
+    };
+
+    let event = match darkfi::event_graph::Event::new(serialize_async(&msg).await, &eg).await {
+        Ok(ev) => ev,
+        Err(e) => {
+            tracing::error!("Failed building Event: {}", e);
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                "Event::new failed: {}",
+                e
+            )));
+        }
+    };
+    let event_id = event.id().to_hex().to_string();
+    let event_ts = event.header.timestamp;
+
+    // The DAG is keyed by the current genesis timestamp, NOT the channel.
+    let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
+
+    // Public insert path used by upstream darkirc (`insert_signal_with_blob`):
+    // header insert + optional RLN blob verify + body commit.
+    // `dag_insert` is crate-private; with RLN disabled the blob is empty.
+    let blob: Vec<u8> = Vec::new();
+    let inserted = match eg.insert_signal_with_blob(&event, &blob, &dag_name).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!("Failed inserting signal event to DAG: {}", e);
+            return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+                "insert_signal_with_blob failed: {}",
+                e
+            )));
+        }
+    };
+
+    // Empty insert = silent skip (missing header / NULL parents / dup).
+    // Treat as failure so the UI does not clear the compose box thinking
+    // the send succeeded while nothing was relayed.
+    if inserted.is_empty() {
+        tracing::error!("insert_signal_with_blob returned no ids (event skipped)");
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "insert_signal_with_blob skipped event (empty result)".to_string(),
+        ));
+    }
+
+    mesh_gossip_event(&event, &blob).await;
+
+    if let Err(e) = p2p
+        .broadcast(&darkfi::event_graph::proto::EventPut(event, blob))
+        .await
+    {
+        tracing::error!("Event broadcast was not admitted: {}", e);
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+            "EventPut broadcast failed: {}",
+            e
+        )));
+    }
+
+    Ok(PublishedDm {
+        event_id,
+        echo_channel,
+        timestamp: event_ts,
+    })
+}
+
+/// Publish queued delivery acknowledgements until the daemon stops.
+pub(super) async fn run_ack_sender(acks: smol::channel::Receiver<(String, String)>) {
+    while let Ok((contact, id)) = acks.recv().await {
+        let nick = LAST_SELF_NICK.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Err(e) = publish_dm(&contact, &nick, super::delivery::ack(&id)).await {
+            tracing::warn!(target: "darkirc", "delivery ack not sent: {e:?}");
+        }
+    }
 }
 
 pub(super) struct FailedProtocol(String);
@@ -901,6 +972,12 @@ pub(super) async fn run_darkirc_daemon(
     // Relay events — track bounded relayed IDs so history replay skips them.
     let relayed_ids: Arc<smol::lock::Mutex<BoundedIdSet>> =
         Arc::new(smol::lock::Mutex::new(BoundedIdSet::new(MAX_RELAYED_IDS)));
+    // Delivery acknowledgements are published off the relay task.
+    let (ack_tx, ack_rx): AckQueue = smol::channel::bounded(256);
+    if let Ok(mut slot) = ACK_QUEUE.lock() {
+        *slot = Some(ack_tx);
+    }
+    let ack_task = ex.spawn(run_ack_sender(ack_rx));
     let ev_sub = event_graph.event_pub.clone().subscribe().await;
     let cb_clone = callback.clone();
     let relayed_ids_clone = Arc::clone(&relayed_ids);
@@ -916,15 +993,7 @@ pub(super) async fn run_darkirc_daemon(
                     let eid = ev.id().to_hex().to_string();
                     relayed_ids_clone.lock().await.insert(eid.clone());
                     if let Some(shown) = present_privmsg(privmsg) {
-                        dispatch_darkirc_message(
-                            cb.as_ref(),
-                            eid,
-                            shown.channel,
-                            shown.nick,
-                            shown.msg,
-                            ev.header.timestamp,
-                            shown.is_outgoing,
-                        );
+                        handle_presented(cb.as_ref(), eid, shown, ev.header.timestamp);
                     }
                 }
             }
@@ -1226,6 +1295,10 @@ pub(super) async fn run_darkirc_daemon(
     }
     abandon_after("mesh.cancel", mesh_task.cancel()).await;
     abandon_after("relay.cancel", relay_task.cancel()).await;
+    if let Ok(mut slot) = ACK_QUEUE.lock() {
+        *slot = None;
+    }
+    abandon_after("acks.cancel", ack_task.cancel()).await;
 
     clear_session_if_owner(generation).await;
 

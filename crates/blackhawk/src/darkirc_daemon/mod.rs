@@ -16,12 +16,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{DarkfiWalletNativeError, DarkircEventCallback};
 
 mod daemon;
+mod delivery;
 mod dm_crypto;
 #[cfg(test)]
 mod tests;
 mod transport;
 
 pub use daemon::*;
+pub use delivery::dm_retry_delay_secs;
 pub use dm_crypto::*;
 use transport::*;
 
@@ -72,6 +74,59 @@ pub(super) fn dispatch_darkirc_message(
     }));
 }
 
+/// Route one decrypted event: acknowledgements become `on_delivered`, texts go
+/// to `on_message` (as `nhmsg:<id>` when enveloped) and incoming enveloped
+/// texts are acknowledged. Every copy is acknowledged, because a resend means
+/// the sender never saw the earlier acknowledgement.
+fn handle_presented(
+    cb: &dyn DarkircEventCallback,
+    event_id: String,
+    shown: PresentedPrivmsg,
+    timestamp: u64,
+) {
+    if let Some(id) = shown.ack_for {
+        if !shown.is_outgoing {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb.on_delivered(shown.channel, id);
+            }));
+        }
+        return;
+    }
+    let event_id = match &shown.message_id {
+        Some(id) => format!("{}{id}", delivery::EVENT_ID_PREFIX),
+        None => event_id,
+    };
+    if let (Some(id), false) = (&shown.message_id, shown.is_outgoing) {
+        queue_ack(&shown.channel, id);
+    }
+    dispatch_darkirc_message(
+        cb,
+        event_id,
+        shown.channel,
+        shown.nick,
+        shown.msg,
+        timestamp,
+        shown.is_outgoing,
+    );
+}
+
+/// Acknowledgements waiting to be published: `(contact, message id)`.
+pub(super) type AckQueue = (
+    smol::channel::Sender<(String, String)>,
+    smol::channel::Receiver<(String, String)>,
+);
+
+/// Installed by the running daemon, which drains it into DMs.
+pub(super) static ACK_QUEUE: Mutex<Option<smol::channel::Sender<(String, String)>>> =
+    Mutex::new(None);
+
+fn queue_ack(contact: &str, id: &str) {
+    let sender = ACK_QUEUE.lock().ok().and_then(|slot| slot.clone());
+    if let Some(sender) = sender {
+        let _ = sender.try_send((contact.to_string(), id.to_string()));
+    }
+}
+
 /// Deliver DAG history to the UI, skipping ids already sent by the live relay or
 /// an earlier replay. Undecryptable foreign DMs are dropped cleanly.
 ///
@@ -95,15 +150,7 @@ pub(super) async fn replay_history(
         }
         if let Ok((privmsg, _)) = deserialize_async_partial::<Privmsg>(ev.content()).await {
             if let Some(shown) = present_privmsg(privmsg) {
-                dispatch_darkirc_message(
-                    cb.as_ref(),
-                    eid,
-                    shown.channel,
-                    shown.nick,
-                    shown.msg,
-                    ev.header.timestamp,
-                    shown.is_outgoing,
-                );
+                handle_presented(cb.as_ref(), eid, shown, ev.header.timestamp);
             }
         }
     }

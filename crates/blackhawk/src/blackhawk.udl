@@ -42,7 +42,10 @@ namespace blackhawk {
     void stop_darkirc();
 
     [Throws=DarkfiWalletNativeError]
-    void send_chat_message(string channel, string nick, string message);
+    string send_chat_message(string channel, string nick, string message);
+    [Throws=DarkfiWalletNativeError]
+    void resend_chat_message(string channel, string nick, string message, string message_id);
+    u64? dm_retry_delay_secs(u32 attempt);
 
     [Throws=DarkfiWalletNativeError]
     void register_dm_contact(string nick, sequence<u8> my_secret, sequence<u8> their_public);
@@ -102,6 +105,7 @@ namespace blackhawk {
 
 callback interface DarkircEventCallback {
     void on_message(string event_id, string channel, string nick, string message, u64 timestamp, boolean is_outgoing);
+    void on_delivered(string channel, string message_id);
 };
 
 dictionary DmKeypair {

@@ -107,6 +107,10 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 uniffi = { version = "0.32.2", features = ["build", "scaffolding-ffi-buffer-fns"] }
 tonic-prost-build = "0.14"
 
+[dev-dependencies]
+# Only to check the DM delivery code's call-frame prefix against the real one.
+blackhawk-rtc = { path = "../blackhawk-rtc" }
+
 [package.metadata.cargo-machete]
 ignored = ["darkirc"]
 

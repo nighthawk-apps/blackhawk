@@ -35,10 +35,11 @@ const MAX_SKIP: usize = 2000;
 const MAX_FAST_FORWARD: usize = MAX_SKIP;
 const _: () = assert!(MAX_FAST_FORWARD <= MAX_SKIP);
 const STATE_FILE_MAGIC: &[u8; 6] = b"NHDRST";
-/// Every padded plaintext is a multiple of this: a 2-byte length plus the
-/// 512-byte DarkIRC message cap. Texts and call frames all fit one block, so
-/// every Nighthawk ratchet message has the same size on the wire.
-const PAD_BLOCK: usize = 2 + 512;
+/// Every padded plaintext is a multiple of this: a 2-byte length, the
+/// 512-byte DarkIRC message cap, and 32 bytes for the delivery envelope
+/// (`NHMSG1:<16 hex>:`, 24 bytes). Texts, acknowledgements and call frames
+/// all fit one block, so every Nighthawk ratchet message has the same size.
+const PAD_BLOCK: usize = 2 + 512 + 32;
 
 /// `len (u16 BE) || plaintext || zeros`, rounded up to whole [`PAD_BLOCK`]s.
 fn pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -864,7 +865,7 @@ mod tests {
         let padded = pad(b"hello").unwrap();
         assert_eq!(padded.len(), PAD_BLOCK);
         assert_eq!(&*unpad(&padded).unwrap(), b"hello");
-        assert_eq!(pad(&[0u8; 513]).unwrap().len(), 2 * PAD_BLOCK);
+        assert_eq!(pad(&[0u8; PAD_BLOCK - 1]).unwrap().len(), 2 * PAD_BLOCK);
 
         let mut dirty = padded.to_vec();
         dirty[PAD_BLOCK - 1] = 1;

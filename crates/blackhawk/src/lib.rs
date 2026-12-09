@@ -68,6 +68,10 @@ pub trait DarkircEventCallback: Send + Sync {
         timestamp: u64,
         is_outgoing: bool,
     );
+
+    /// `channel` acknowledged the message `send_chat_message` returned
+    /// `message_id` for; drop it from the outgoing queue.
+    fn on_delivered(&self, channel: String, message_id: String);
 }
 
 /// P2P transport for the DarkIRC daemon; follows the app's network choice.
@@ -81,8 +85,9 @@ pub enum DarkircTransport {
 #[cfg(feature = "darkirc")]
 pub use darkirc_daemon::{
     clear_dm_contacts, configure_darkirc, darkirc_connection_phase, darkirc_nudge_peers,
-    darkirc_outbound_slots, darkirc_status, register_dm_contact, register_dm_contact_ex,
-    send_chat_message, start_darkirc, stop_darkirc, unregister_dm_contact,
+    darkirc_outbound_slots, darkirc_status, dm_retry_delay_secs, register_dm_contact,
+    register_dm_contact_ex, resend_chat_message, send_chat_message, start_darkirc, stop_darkirc,
+    unregister_dm_contact,
 };
 
 // Fail-closed stubs when the `darkirc` feature is not compiled (default wallet-only build).
@@ -159,10 +164,27 @@ pub fn send_chat_message(
     _channel: String,
     _nick: String,
     _message: String,
+) -> Result<String, DarkfiWalletNativeError> {
+    Err(DarkfiWalletNativeError::FeatureDisabled(
+        "darkirc".to_string(),
+    ))
+}
+
+#[cfg(not(feature = "darkirc"))]
+pub fn resend_chat_message(
+    _channel: String,
+    _nick: String,
+    _message: String,
+    _message_id: String,
 ) -> Result<(), DarkfiWalletNativeError> {
     Err(DarkfiWalletNativeError::FeatureDisabled(
         "darkirc".to_string(),
     ))
+}
+
+#[cfg(not(feature = "darkirc"))]
+pub fn dm_retry_delay_secs(_attempt: u32) -> Option<u64> {
+    None
 }
 
 use std::sync::Arc;
