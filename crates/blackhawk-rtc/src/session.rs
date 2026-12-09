@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Instant;
 
-use opus_pure::{Application, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder};
+use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES};
 use rand::Rng;
 use str0m::crypto::Fingerprint;
 use str0m::format::Codec;
@@ -17,20 +17,23 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig,
 use thiserror::Error;
 
 use crate::media::{
-    AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES_20MS, AUDIO_SAMPLE_RATE_HZ, AudioFramePcm,
-    TurnCredentials, VideoCodec, VideoFrameEncoded,
+    AudioFramePcm, TurnCredentials, VideoCodec, VideoFrameEncoded, AUDIO_CHANNELS,
+    AUDIO_FRAME_SAMPLES_20MS, AUDIO_SAMPLE_RATE_HZ,
 };
 use crate::signaling::{
-    CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError, decode_any,
+    decode_any, CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError,
 };
 use crate::turn::TurnClient;
-use crate::video_rtp::{H264Depacketizer, packetize_h264_annex_b};
+use crate::video_rtp::{packetize_h264_annex_b, H264Depacketizer};
 use crate::{CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError};
 
 const PT_H264_DYNAMIC: u8 = 100;
 const MAX_RX_AUDIO_FRAMES: usize = 25;
 const MAX_RX_VIDEO_FRAMES: usize = 15;
 const OPUS_TARGET_BITRATE_BPS: i32 = 32_000;
+/// Candidates held while no call exists yet. DarkIRC delivers events in DAG
+/// order, not send order, so a trickled candidate can land before its offer.
+const MAX_EARLY_CANDIDATES: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum LiveSessionError {
@@ -89,6 +92,7 @@ pub struct LiveCallSession {
     local_relay_candidate_emitted: bool,
     pending_outgoing_signals: VecDeque<String>,
     pending_remote_candidates: Vec<IceCandidateFrame>,
+    early_candidates: VecDeque<IceCandidateFrame>,
     next_timeout: Option<Instant>,
     opus_encoder: OpusEncoder,
     opus_decoder: OpusDecoder,
@@ -162,10 +166,8 @@ impl LiveCallSession {
             rtc.add_local_candidate(host_cand);
         }
 
-        let turn_client = TurnClient::from_config(
-            &config.preferred_ice_servers(),
-            turn_credentials.as_ref(),
-        );
+        let turn_client =
+            TurnClient::from_config(&config.preferred_ice_servers(), turn_credentials.as_ref());
 
         let mut opus_encoder = OpusEncoder::new(
             AUDIO_SAMPLE_RATE_HZ as i32,
@@ -175,11 +177,8 @@ impl LiveCallSession {
         .map_err(|e| LiveSessionError::Opus(format!("encoder init: {e}")))?;
         opus_encoder.bitrate_bps = OPUS_TARGET_BITRATE_BPS;
 
-        let opus_decoder = OpusDecoder::new(
-            AUDIO_SAMPLE_RATE_HZ as i32,
-            AUDIO_CHANNELS as usize,
-        )
-        .map_err(|e| LiveSessionError::Opus(format!("decoder init: {e}")))?;
+        let opus_decoder = OpusDecoder::new(AUDIO_SAMPLE_RATE_HZ as i32, AUDIO_CHANNELS as usize)
+            .map_err(|e| LiveSessionError::Opus(format!("decoder init: {e}")))?;
 
         let pt_opus = rtc
             .codec_config()
@@ -208,6 +207,7 @@ impl LiveCallSession {
             local_relay_candidate_emitted: false,
             pending_outgoing_signals: VecDeque::new(),
             pending_remote_candidates: Vec::new(),
+            early_candidates: VecDeque::new(),
             next_timeout: None,
             opus_encoder,
             opus_decoder,
@@ -334,6 +334,7 @@ impl LiveCallSession {
                                 self.pending_outgoing_signals.push_back(r_wire);
                             }
                         }
+                        self.replay_early_candidates(&frame.call_id, now_unix_s);
                     }
                     CallTransition::Answered => {
                         // Re-emit local candidates once upon Answer so DarkIRC ordering
@@ -350,9 +351,13 @@ impl LiveCallSession {
                 }
             }
             CallSignal::Candidate(cand) => {
-                if self.handle.add_remote_candidate(cand.clone()).is_ok() {
-                    self.pending_remote_candidates.push(cand);
-                    self.try_configure_transport(Instant::now());
+                if matches!(
+                    self.handle.state(),
+                    RtcCallState::Idle | RtcCallState::Ended
+                ) {
+                    self.hold_early_candidate(cand);
+                } else {
+                    self.add_remote_candidate(cand);
                 }
             }
         }
@@ -401,7 +406,9 @@ impl LiveCallSession {
         let seq = SeqNo::from(self.audio_seq);
         self.audio_seq = self.audio_seq.wrapping_add(1);
         let ts = self.audio_rtp_ts;
-        self.audio_rtp_ts = self.audio_rtp_ts.wrapping_add(AUDIO_FRAME_SAMPLES_20MS as u32);
+        self.audio_rtp_ts = self
+            .audio_rtp_ts
+            .wrapping_add(AUDIO_FRAME_SAMPLES_20MS as u32);
 
         {
             let mut direct = self.rtc.direct_api();
@@ -442,14 +449,8 @@ impl LiveCallSession {
             let mut direct = self.rtc.direct_api();
             if let Some(stream) = direct.stream_tx(&ssrc) {
                 stream.write_rtp(
-                    RtpWrite::new(
-                        self.pt_h264,
-                        seq,
-                        frame.timestamp_90khz,
-                        now,
-                        chunk.payload,
-                    )
-                    .marker(chunk.marker),
+                    RtpWrite::new(self.pt_h264, seq, frame.timestamp_90khz, now, chunk.payload)
+                        .marker(chunk.marker),
                 );
             }
         }
@@ -613,6 +614,37 @@ impl LiveCallSession {
         self.pending_outgoing_signals.drain(..).collect()
     }
 
+    fn add_remote_candidate(&mut self, cand: IceCandidateFrame) {
+        if self.handle.add_remote_candidate(cand.clone()).is_ok() {
+            self.pending_remote_candidates.push(cand);
+            self.try_configure_transport(Instant::now());
+        }
+    }
+
+    /// Keep a candidate for a call that has not been offered yet. Bounded and
+    /// deduplicated; candidates for an ended call ID are dropped.
+    fn hold_early_candidate(&mut self, cand: IceCandidateFrame) {
+        if self.handle.is_call_terminated(&cand.call_id) || self.early_candidates.contains(&cand) {
+            return;
+        }
+        if self.early_candidates.len() >= MAX_EARLY_CANDIDATES {
+            self.early_candidates.pop_front();
+        }
+        self.early_candidates.push_back(cand);
+    }
+
+    /// Apply the still-fresh held candidates for `call_id` once its offer
+    /// arrives, and forget the rest.
+    fn replay_early_candidates(&mut self, call_id: &str, now_unix_s: u64) {
+        let held = std::mem::take(&mut self.early_candidates);
+        for cand in held {
+            let fresh = now_unix_s.saturating_sub(cand.unix_s) <= crate::signaling::CANDIDATE_TTL_S;
+            if cand.call_id == call_id && fresh {
+                self.add_remote_candidate(cand);
+            }
+        }
+    }
+
     fn queue_local_candidates(&mut self, now_unix_s: u64) {
         let Some(call_id) = self.handle.call_id().map(str::to_string) else {
             return;
@@ -642,9 +674,12 @@ impl LiveCallSession {
         }
         if !self.local_relay_candidate_emitted {
             if let Some(turn) = self.turn_client.as_ref() {
-                if let Some(relay_frame) =
-                    turn.build_relay_candidate(&call_id, now_unix_s, &self.local_ufrag, &self.local_pwd)
-                {
+                if let Some(relay_frame) = turn.build_relay_candidate(
+                    &call_id,
+                    now_unix_s,
+                    &self.local_ufrag,
+                    &self.local_pwd,
+                ) {
                     if let Ok(wire) = relay_frame.encode() {
                         self.pending_outgoing_signals.push_back(wire);
                         self.local_relay_candidate_emitted = true;
@@ -679,9 +714,7 @@ impl LiveCallSession {
             }
             let str0m_cand = match cand.candidate_type {
                 IceCandidateType::Host => Candidate::host(addr, "udp"),
-                IceCandidateType::ServerReflexive => {
-                    Candidate::server_reflexive(addr, addr, "udp")
-                }
+                IceCandidateType::ServerReflexive => Candidate::server_reflexive(addr, addr, "udp"),
                 IceCandidateType::Relay => Candidate::relayed(addr, addr, "udp"),
             };
             if let Ok(c) = str0m_cand {
@@ -925,15 +958,22 @@ mod tests {
                 pcm.push(val as i16);
             }
             let mut pkt = vec![0u8; MAX_PACKET_BYTES];
-            let n = enc.encode_s16(&pcm, AUDIO_FRAME_SAMPLES_20MS, &mut pkt).unwrap();
+            let n = enc
+                .encode_s16(&pcm, AUDIO_FRAME_SAMPLES_20MS, &mut pkt)
+                .unwrap();
             assert!(n > 2);
             let mut out = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
-            let decoded_samples = dec.decode_s16(&pkt[..n], AUDIO_FRAME_SAMPLES_20MS, &mut out).unwrap();
+            let decoded_samples = dec
+                .decode_s16(&pkt[..n], AUDIO_FRAME_SAMPLES_20MS, &mut out)
+                .unwrap();
             assert_eq!(decoded_samples, AUDIO_FRAME_SAMPLES_20MS);
             last_energy = out.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
                 / AUDIO_FRAME_SAMPLES_20MS as f64;
         }
-        assert!(last_energy > 1000.0, "expected audible sine energy, got {last_energy}");
+        assert!(
+            last_energy > 1000.0,
+            "expected audible sine energy, got {last_energy}"
+        );
     }
 
     #[test]
@@ -957,7 +997,9 @@ mod tests {
             .as_secs();
 
         // 1. Caller creates Offer + Host ICE candidate
-        let offer_wire = caller.start_outgoing("0011223344556677".into(), now_s, true).unwrap();
+        let offer_wire = caller
+            .start_outgoing("0011223344556677".into(), now_s, true)
+            .unwrap();
         let caller_poll = caller.poll(now_s);
         assert_eq!(caller_poll.outgoing_signals.len(), 1);
         let caller_cand_wire = caller_poll.outgoing_signals[0].clone();
@@ -1024,12 +1066,21 @@ mod tests {
         );
         let last_rx = rx_pcm_frames.last().unwrap();
         assert_eq!(last_rx.len(), AUDIO_FRAME_SAMPLES_20MS);
-        let energy: f64 = last_rx.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+        let energy: f64 = last_rx
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
             / AUDIO_FRAME_SAMPLES_20MS as f64;
-        assert!(energy > 100.0, "expected non-silent decoded audio, energy={energy}");
+        assert!(
+            energy > 100.0,
+            "expected non-silent decoded audio, energy={energy}"
+        );
 
         // 6. Exchange H.264 IDR frame > 2500 bytes (FU-A fragmented)
-        let mut big_idr = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65];
+        let mut big_idr = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1,
+            0x65,
+        ];
         for i in 0..3000u32 {
             big_idr.push(((i * 7 + 3) & 0xFF) as u8);
         }
@@ -1063,6 +1114,41 @@ mod tests {
     }
 
     #[test]
+    fn candidate_that_arrives_before_its_offer_is_applied() {
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ice_servers: Vec::new(),
+            disable_direct_connection: false,
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
+        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let offer = caller
+            .start_outgoing("8899aabbccddeeff".into(), now_s, false)
+            .unwrap();
+        let candidate = caller.poll(now_s).outgoing_signals[0].clone();
+        assert!(candidate.starts_with("NHCALL1:C|"));
+
+        // A stray candidate for another call is held, then discarded.
+        let stray = candidate.replacen("8899aabbccddeeff", "0000000000000001", 1);
+
+        assert!(callee.apply_signal(&stray, now_s).unwrap().is_empty());
+        assert!(callee.apply_signal(&candidate, now_s).unwrap().is_empty());
+        assert_eq!(callee.poll(now_s).remote_candidate_count, 0);
+
+        let replies = callee.apply_signal(&offer, now_s).unwrap();
+        assert!(replies[0].starts_with("NHCALL1:R|"));
+        assert_eq!(callee.poll(now_s).remote_candidate_count, 1);
+        assert!(callee.early_candidates.is_empty());
+    }
+
+    #[test]
     fn regather_ice_reemits_candidates_without_resetting_active_call() {
         let cfg = RtcCallConfig {
             media_kind: RtcMediaKind::AudioOnly,
@@ -1078,13 +1164,25 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let offer_wire = caller.start_outgoing("0011223344556688".into(), now_s, false).unwrap();
-        let caller_cand = caller.poll(now_s).outgoing_signals.into_iter().next().unwrap();
+        let offer_wire = caller
+            .start_outgoing("0011223344556688".into(), now_s, false)
+            .unwrap();
+        let caller_cand = caller
+            .poll(now_s)
+            .outgoing_signals
+            .into_iter()
+            .next()
+            .unwrap();
 
         let _ = callee.apply_signal(&offer_wire, now_s).unwrap();
         let _ = callee.apply_signal(&caller_cand, now_s).unwrap();
         let answer_wire = callee.accept_incoming(now_s, false).unwrap();
-        let callee_cand = callee.poll(now_s).outgoing_signals.into_iter().next().unwrap();
+        let callee_cand = callee
+            .poll(now_s)
+            .outgoing_signals
+            .into_iter()
+            .next()
+            .unwrap();
 
         let _ = caller.apply_signal(&answer_wire, now_s).unwrap();
         let _ = caller.apply_signal(&callee_cand, now_s).unwrap();

@@ -73,11 +73,12 @@ impl AudioFramePcm {
     }
 }
 
-/// Supported OS hardware video codecs (MediaCodec / VideoToolbox).
+/// Video codec of an encoded access unit. Only H.264 (Annex-B) is negotiated;
+/// it is the one codec every MediaCodec and VideoToolbox target encodes in
+/// hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
-    Vp8,
 }
 
 /// Encoded video access unit handed between OS hardware codec and RTP packetizer.

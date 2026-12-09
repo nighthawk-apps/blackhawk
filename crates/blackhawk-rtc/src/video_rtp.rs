@@ -229,8 +229,12 @@ mod tests {
         assert!(chunks[2].marker);
 
         let mut depkt = H264Depacketizer::default();
-        assert!(depkt.push_rtp(90_000, chunks[0].marker, &chunks[0].payload).is_none());
-        assert!(depkt.push_rtp(90_000, chunks[1].marker, &chunks[1].payload).is_none());
+        assert!(depkt
+            .push_rtp(90_000, chunks[0].marker, &chunks[0].payload)
+            .is_none());
+        assert!(depkt
+            .push_rtp(90_000, chunks[1].marker, &chunks[1].payload)
+            .is_none());
         let frame = depkt
             .push_rtp(90_000, chunks[2].marker, &chunks[2].payload)
             .expect("reconstructed access unit");
@@ -248,7 +252,9 @@ mod tests {
         }
         let chunks = packetize_h264_annex_b(&annex_b);
         assert!(chunks.len() >= 3);
-        assert!(chunks.iter().all(|c| c.payload.len() <= MAX_RTP_PAYLOAD_BYTES));
+        assert!(chunks
+            .iter()
+            .all(|c| c.payload.len() <= MAX_RTP_PAYLOAD_BYTES));
         assert!(chunks.last().unwrap().marker);
 
         let mut depkt = H264Depacketizer::default();

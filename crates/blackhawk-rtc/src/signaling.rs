@@ -8,12 +8,13 @@ use std::net::IpAddr;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+/// Prefix for call-signaling payloads carried inside DarkIRC NHDR1 DMs.
 pub const PREFIX: &str = "NHCALL1:";
 
 const OFFER_TTL_S: u64 = 45;
 const ANSWER_TTL_S: u64 = 30;
 const CONTROL_TTL_S: u64 = 120;
-const CANDIDATE_TTL_S: u64 = 120;
+pub(crate) const CANDIDATE_TTL_S: u64 = 120;
 const CLOCK_SKEW_S: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,10 +449,7 @@ mod tests {
         };
         let wire = frame.encode().unwrap();
         assert_eq!(wire, "NHCALL1:H|aabbccddeeff0011|1700000000|0|-|-");
-        assert_eq!(
-            decode(&wire, 1_700_000_050).unwrap().kind,
-            CallKind::Hangup
-        );
+        assert_eq!(decode(&wire, 1_700_000_050).unwrap().kind, CallKind::Hangup);
     }
 
     #[test]

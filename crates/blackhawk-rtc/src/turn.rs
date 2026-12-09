@@ -253,7 +253,11 @@ impl TurnClient {
         let mut attrs = Vec::new();
         let mut txn = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn);
-        push_attr(&mut attrs, ATTR_XOR_PEER_ADDRESS, &encode_xor_addr(peer, &txn));
+        push_attr(
+            &mut attrs,
+            ATTR_XOR_PEER_ADDRESS,
+            &encode_xor_addr(peer, &txn),
+        );
         Some(self.finalize_stun(MSG_CREATE_PERM_REQ, txn, attrs, true))
     }
 
@@ -261,7 +265,11 @@ impl TurnClient {
         let mut attrs = Vec::new();
         let mut txn = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn);
-        push_attr(&mut attrs, ATTR_XOR_PEER_ADDRESS, &encode_xor_addr(peer, &txn));
+        push_attr(
+            &mut attrs,
+            ATTR_XOR_PEER_ADDRESS,
+            &encode_xor_addr(peer, &txn),
+        );
         push_attr(&mut attrs, ATTR_DATA, payload);
         build_stun_packet(MSG_SEND_INDICATION, txn, &attrs, None, false)
     }
@@ -294,7 +302,11 @@ impl TurnClient {
         }
         match msg_type {
             MSG_ALLOCATE_RES => {
-                if let Some(val) = attrs.iter().find(|(t, _)| *t == ATTR_XOR_RELAYED_ADDRESS).map(|(_, v)| v) {
+                if let Some(val) = attrs
+                    .iter()
+                    .find(|(t, _)| *t == ATTR_XOR_RELAYED_ADDRESS)
+                    .map(|(_, v)| v)
+                {
                     if let Some(addr) = decode_xor_addr(val, &txn) {
                         let was_new = self.relayed_addr.is_none();
                         self.relayed_addr = Some(addr);
@@ -550,7 +562,13 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let (chunks, _) = msg.as_chunks::<64>();
     for chunk in chunks {
         let mut w = [0u32; 80];
@@ -600,20 +618,21 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 
 fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -673,8 +692,9 @@ mod tests {
 
     #[test]
     fn parses_turn_uri_with_and_without_credentials() {
-        let parsed = ParsedTurnUri::parse("turns:alice:secret@turn.nighthawkapps.com:443?transport=tcp")
-            .expect("valid turns uri");
+        let parsed =
+            ParsedTurnUri::parse("turns:alice:secret@turn.nighthawkapps.com:443?transport=tcp")
+                .expect("valid turns uri");
         assert!(parsed.is_tls);
         assert!(parsed.wants_tcp);
         assert!(!parsed.is_plain_udp());
@@ -754,12 +774,22 @@ mod tests {
         let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
         let mk = |txn: [u8; 12]| {
             let mut attrs = Vec::new();
-            push_attr(&mut attrs, ATTR_XOR_RELAYED_ADDRESS, &encode_xor_addr(relayed, &txn));
+            push_attr(
+                &mut attrs,
+                ATTR_XOR_RELAYED_ADDRESS,
+                &encode_xor_addr(relayed, &txn),
+            );
             build_stun_packet(MSG_ALLOCATE_RES, txn, &attrs, None, false)
         };
-        assert_eq!(client.handle_packet(server, &mk([9u8; 12])), Some(Err(false)));
+        assert_eq!(
+            client.handle_packet(server, &mk([9u8; 12])),
+            Some(Err(false))
+        );
         assert_eq!(client.relayed_addr(), None);
-        assert_eq!(client.handle_packet(server, &mk([1u8; 12])), Some(Err(true)));
+        assert_eq!(
+            client.handle_packet(server, &mk([1u8; 12])),
+            Some(Err(true))
+        );
         assert_eq!(client.relayed_addr(), Some(relayed));
     }
 

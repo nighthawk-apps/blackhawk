@@ -1,0 +1,1 @@
+- `LiveCallSession` (`CallEngine`) holds up to 32 ICE candidates that arrive before their offer and applies them when it lands. Apps no longer need their own early-candidate buffer.

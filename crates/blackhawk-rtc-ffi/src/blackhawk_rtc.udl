@@ -28,7 +28,6 @@ enum RtcEngineCallState {
 
 enum RtcVideoCodec {
     "H264",
-    "Vp8",
 };
 
 dictionary RtcTurnCredentials {

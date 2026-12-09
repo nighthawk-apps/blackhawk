@@ -1,0 +1,1 @@
+- Extended `blackhawk-rtc` README, an API guide (`docs/blackhawk-rtc-api.md`) for identity, DarkIRC DMs and calls, and a plan for a Communications SDK and daemon that third-party apps and AI agents can use without the Nighthawk app (`docs/comm-sdk-plan.md`).

@@ -1,0 +1,2 @@
+- The `Vp8` video codec variant in `blackhawk-rtc` and `RtcVideoCodec` (FFI). The engine rejected every VP8 frame; H.264 is the only negotiated codec.
+- The duplicate `SIGNALING_PREFIX` constant; it is now a re-export of `signaling::PREFIX`.

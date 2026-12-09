@@ -84,14 +84,12 @@ impl From<RtcCallState> for RtcEngineCallState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcVideoCodec {
     H264,
-    Vp8,
 }
 
 impl From<RtcVideoCodec> for VideoCodec {
     fn from(value: RtcVideoCodec) -> Self {
         match value {
             RtcVideoCodec::H264 => Self::H264,
-            RtcVideoCodec::Vp8 => Self::Vp8,
         }
     }
 }
@@ -100,7 +98,6 @@ impl From<VideoCodec> for RtcVideoCodec {
     fn from(value: VideoCodec) -> Self {
         match value {
             VideoCodec::H264 => Self::H264,
-            VideoCodec::Vp8 => Self::Vp8,
         }
     }
 }
@@ -207,7 +204,9 @@ impl CallEngine {
         now_unix_s: u64,
         video: bool,
     ) -> Result<String, RtcEngineError> {
-        Ok(self.lock_inner().start_outgoing(call_id, now_unix_s, video)?)
+        Ok(self
+            .lock_inner()
+            .start_outgoing(call_id, now_unix_s, video)?)
     }
 
     pub fn accept_incoming(
@@ -222,7 +221,11 @@ impl CallEngine {
         }
     }
 
-    pub fn apply_signal(&self, wire: String, now_unix_s: u64) -> Result<Vec<String>, RtcEngineError> {
+    pub fn apply_signal(
+        &self,
+        wire: String,
+        now_unix_s: u64,
+    ) -> Result<Vec<String>, RtcEngineError> {
         Ok(self.lock_inner().apply_signal(&wire, now_unix_s)?)
     }
 
@@ -234,7 +237,11 @@ impl CallEngine {
         self.lock_inner().set_video_enabled(enabled);
     }
 
-    pub fn push_pcm_20ms(&self, samples: Vec<i16>, timestamp_ms: u64) -> Result<(), RtcEngineError> {
+    pub fn push_pcm_20ms(
+        &self,
+        samples: Vec<i16>,
+        timestamp_ms: u64,
+    ) -> Result<(), RtcEngineError> {
         Ok(self.lock_inner().push_pcm_20ms(&samples, timestamp_ms)?)
     }
 
@@ -252,12 +259,14 @@ impl CallEngine {
     }
 
     pub fn pop_encoded_video(&self) -> Option<RtcVideoFrame> {
-        self.lock_inner().pop_encoded_video().map(|f| RtcVideoFrame {
-            codec: f.codec.into(),
-            keyframe: f.keyframe,
-            timestamp_90khz: f.timestamp_90khz,
-            payload: f.payload,
-        })
+        self.lock_inner()
+            .pop_encoded_video()
+            .map(|f| RtcVideoFrame {
+                codec: f.codec.into(),
+                keyframe: f.keyframe,
+                timestamp_90khz: f.timestamp_90khz,
+                payload: f.payload,
+            })
     }
 
     pub fn poll(&self, now_unix_s: u64) -> RtcPollResult {
@@ -324,7 +333,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let offer = engine.start_outgoing("0123456789abcdef".into(), now_s, false).unwrap();
+        let offer = engine
+            .start_outgoing("0123456789abcdef".into(), now_s, false)
+            .unwrap();
         assert!(offer.starts_with("NHCALL1:O|0123456789abcdef|"));
         let res = engine.poll(now_s);
         assert_eq!(res.outgoing_signals.len(), 1);
@@ -347,20 +358,26 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let offer = caller.start_outgoing("fedcba9876543210".into(), now_s, true).unwrap();
+        let offer = caller
+            .start_outgoing("fedcba9876543210".into(), now_s, true)
+            .unwrap();
         let p_c = caller.poll(now_s);
         assert_eq!(p_c.outgoing_signals.len(), 1);
 
         let ringing = callee.apply_signal(offer, now_s).unwrap();
         assert_eq!(ringing.len(), 1);
-        let _ = callee.apply_signal(p_c.outgoing_signals[0].clone(), now_s).unwrap();
+        let _ = callee
+            .apply_signal(p_c.outgoing_signals[0].clone(), now_s)
+            .unwrap();
         let answer = callee.accept_incoming(now_s, true).unwrap().unwrap();
         let p_b = callee.poll(now_s);
         assert_eq!(p_b.outgoing_signals.len(), 1);
 
         let _ = caller.apply_signal(ringing[0].clone(), now_s).unwrap();
         let _ = caller.apply_signal(answer, now_s).unwrap();
-        let _ = caller.apply_signal(p_b.outgoing_signals[0].clone(), now_s).unwrap();
+        let _ = caller
+            .apply_signal(p_b.outgoing_signals[0].clone(), now_s)
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

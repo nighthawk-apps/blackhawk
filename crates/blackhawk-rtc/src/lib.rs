@@ -19,15 +19,12 @@ pub use signaling::{
     decode as decode_call_signal, decode_any as decode_call_any,
     decode_candidate as decode_ice_candidate, derive_call_sas, is_call_frame, CallFrame, CallKind,
     CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError,
-    PREFIX as SIGNALING_PREFIX_WIRE,
+    PREFIX as SIGNALING_PREFIX,
 };
 
 use std::collections::{HashSet, VecDeque};
 
 use thiserror::Error;
-
-/// Prefix for call-signaling payloads carried inside DarkIRC NHDR1 DMs.
-pub const SIGNALING_PREFIX: &str = "NHCALL1:";
 
 /// Maximum compact binary TLV / wire size (bytes) for an offer/answer before chunking.
 pub const MAX_OFFER_TLV_BYTES: usize = 512;
@@ -750,18 +747,30 @@ mod tests {
 
         // 1. Alice places video call
         let offer = alice
-            .start_outgoing(call_id.clone(), 1_700_000_000, true, "Alic1234".into(), fp_a.clone())
+            .start_outgoing(
+                call_id.clone(),
+                1_700_000_000,
+                true,
+                "Alic1234".into(),
+                fp_a.clone(),
+            )
             .unwrap();
         assert_eq!(alice.state(), RtcCallState::Offering);
 
         // 2. Bob receives offer and emits Ringing
         let offer_wire = offer.encode().unwrap();
         let decoded_offer = decode_call_signal(&offer_wire, 1_700_000_002).unwrap();
-        assert_eq!(bob.apply_remote_frame(&decoded_offer), CallTransition::IncomingOffer);
+        assert_eq!(
+            bob.apply_remote_frame(&decoded_offer),
+            CallTransition::IncomingOffer
+        );
         assert_eq!(bob.state(), RtcCallState::Ringing);
 
         let ringing = bob.build_ringing(1_700_000_003).unwrap();
-        assert_eq!(alice.apply_remote_frame(&ringing), CallTransition::RemoteRinging);
+        assert_eq!(
+            alice.apply_remote_frame(&ringing),
+            CallTransition::RemoteRinging
+        );
         assert!(alice.is_peer_ringing());
 
         // 3. Bob accepts audio-only
@@ -791,7 +800,9 @@ mod tests {
         };
         assert_eq!(
             alice.add_remote_candidate(host_cand),
-            Err(RtcCandidateError::BlockedByIcePolicy(IceCandidateType::Host))
+            Err(RtcCandidateError::BlockedByIcePolicy(
+                IceCandidateType::Host
+            ))
         );
 
         let relay_cand = IceCandidateFrame {
@@ -819,7 +830,10 @@ mod tests {
         assert_eq!(bob.apply_remote_frame(&hangup), CallTransition::EndedByPeer);
         assert_eq!(bob.state(), RtcCallState::Ended);
         assert!(bob.is_call_terminated(&call_id));
-        assert_eq!(bob.apply_remote_frame(&decoded_offer), CallTransition::Ignored);
+        assert_eq!(
+            bob.apply_remote_frame(&decoded_offer),
+            CallTransition::Ignored
+        );
         assert_eq!(bob.state(), RtcCallState::Ended);
     }
 
@@ -834,7 +848,10 @@ mod tests {
             ice_ufrag: "Ab12cd34".into(),
             dtls_fp_hex: "ab".repeat(32),
         };
-        assert_eq!(bob.apply_remote_frame(&offer), CallTransition::IncomingOffer);
+        assert_eq!(
+            bob.apply_remote_frame(&offer),
+            CallTransition::IncomingOffer
+        );
         let rej = bob.end_or_reject(1_700_000_002).unwrap();
         assert_eq!(rej.kind, CallKind::Reject);
         assert_eq!(bob.state(), RtcCallState::Ended);
