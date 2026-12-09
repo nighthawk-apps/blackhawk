@@ -1,0 +1,1 @@
+- Nighthawk Double Ratchet DMs (`NHDR1:`) now use header version 2. Every plaintext is zero-filled to 514 bytes: a 2-byte length plus the 512-byte DarkIRC message cap. Text messages and call frames therefore all have the same size on the wire, and observers can no longer tell message length or spot call setup by size. Version 1 frames are rejected, so peers must upgrade together.

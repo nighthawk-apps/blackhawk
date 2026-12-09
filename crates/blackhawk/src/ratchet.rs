@@ -17,7 +17,8 @@ use rand::RngCore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NHDR_PREFIX: &str = "NHDR1:";
-const HEADER_VERSION: u8 = 1;
+/// Version 2 pads every plaintext ([`pad`]); version 1 sent lengths in the clear.
+const HEADER_VERSION: u8 = 2;
 const FLAG_INIT: u8 = 0x01;
 const HEADER_LEN: usize = 1 + 1 + 32 + 4 + 4; // ver(1) + flags(1) + dh_pub(32) + pn(4) + n(4)
 /// Skipped message keys kept per session, oldest evicted first (libsignal's
@@ -34,6 +35,34 @@ const MAX_SKIP: usize = 2000;
 const MAX_FAST_FORWARD: usize = MAX_SKIP;
 const _: () = assert!(MAX_FAST_FORWARD <= MAX_SKIP);
 const STATE_FILE_MAGIC: &[u8; 6] = b"NHDRST";
+/// Every padded plaintext is a multiple of this: a 2-byte length plus the
+/// 512-byte DarkIRC message cap. Texts and call frames all fit one block, so
+/// every Nighthawk ratchet message has the same size on the wire.
+const PAD_BLOCK: usize = 2 + 512;
+
+/// `len (u16 BE) || plaintext || zeros`, rounded up to whole [`PAD_BLOCK`]s.
+fn pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let len = u16::try_from(plaintext.len()).map_err(|_| "NHDR plaintext too long".to_string())?;
+    let blocks = (plaintext.len() + 2).div_ceil(PAD_BLOCK);
+    let mut out = Zeroizing::new(vec![0u8; blocks * PAD_BLOCK]);
+    out[..2].copy_from_slice(&len.to_be_bytes());
+    out[2..2 + plaintext.len()].copy_from_slice(plaintext);
+    Ok(out)
+}
+
+/// Inverse of [`pad`]. Rejects a wrong block size, a length past the end, or
+/// non-zero padding, so one ciphertext has exactly one valid plaintext.
+fn unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    if padded.is_empty() || !padded.len().is_multiple_of(PAD_BLOCK) {
+        return Err("NHDR padding has the wrong size".into());
+    }
+    let len = usize::from(u16::from_be_bytes([padded[0], padded[1]]));
+    let end = 2 + len;
+    if end > padded.len() || padded[end..].iter().any(|&b| b != 0) {
+        return Err("malformed NHDR padding".into());
+    }
+    Ok(Zeroizing::new(padded[2..end].to_vec()))
+}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct SkippedEntry {
@@ -274,7 +303,7 @@ impl RatchetSession {
         header[34..38].copy_from_slice(&pn.to_be_bytes());
         header[38..42].copy_from_slice(&n.to_be_bytes());
 
-        let sealed = aead_seal(&msg_key, plaintext, &header)?;
+        let sealed = aead_seal(&msg_key, &pad(plaintext)?, &header)?;
         let mut wire = Vec::with_capacity(HEADER_LEN + sealed.len());
         wire.extend_from_slice(&header);
         wire.extend_from_slice(&sealed);
@@ -285,6 +314,10 @@ impl RatchetSession {
     }
 
     pub fn decrypt(&mut self, wire_text: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        unpad(&self.decrypt_padded(wire_text)?)
+    }
+
+    fn decrypt_padded(&mut self, wire_text: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         let b58 = wire_text
             .strip_prefix(NHDR_PREFIX)
             .ok_or_else(|| "not an NHDR1 payload".to_string())?;
@@ -804,6 +837,59 @@ pub fn clear_outgoing_echo_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_message_up_to_the_darkirc_cap_has_the_same_wire_size() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let short = alice.encrypt(b"k").unwrap();
+        let full = alice.encrypt(&[b'x'; 512]).unwrap();
+        let empty = alice.encrypt(b"").unwrap();
+        let raw_len = |w: &str| {
+            bs58::decode(&w[NHDR_PREFIX.len()..])
+                .into_vec()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(raw_len(&short), raw_len(&full));
+        assert_eq!(raw_len(&short), raw_len(&empty));
+        assert_eq!(&*bob.decrypt(&short).unwrap(), b"k");
+        assert_eq!(&*bob.decrypt(&full).unwrap(), &[b'x'; 512][..]);
+        assert!(bob.decrypt(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unpad_accepts_only_canonical_padding() {
+        let padded = pad(b"hello").unwrap();
+        assert_eq!(padded.len(), PAD_BLOCK);
+        assert_eq!(&*unpad(&padded).unwrap(), b"hello");
+        assert_eq!(pad(&[0u8; 513]).unwrap().len(), 2 * PAD_BLOCK);
+
+        let mut dirty = padded.to_vec();
+        dirty[PAD_BLOCK - 1] = 1;
+        assert!(unpad(&dirty).is_err());
+        let mut too_long = padded.to_vec();
+        too_long[..2].copy_from_slice(&(PAD_BLOCK as u16).to_be_bytes());
+        assert!(unpad(&too_long).is_err());
+        assert!(unpad(&padded[..PAD_BLOCK - 1]).is_err());
+        assert!(unpad(&[]).is_err());
+    }
+
+    #[test]
+    fn version_one_frames_are_rejected() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let wire = alice.encrypt(b"hi").unwrap();
+        let mut raw = bs58::decode(&wire[NHDR_PREFIX.len()..]).into_vec().unwrap();
+        raw[0] = 1;
+        let v1 = format!("{NHDR_PREFIX}{}", bs58::encode(&raw).into_string());
+        assert!(bob
+            .decrypt(&v1)
+            .unwrap_err()
+            .contains("unsupported NHDR version"));
+    }
 
     fn mk_pair() -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
         let a_sk = SecretKey::generate(&mut rand::rngs::OsRng);
