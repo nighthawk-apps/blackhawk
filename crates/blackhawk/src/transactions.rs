@@ -14,6 +14,8 @@ use darkfi_sdk::pasta::group::ff::PrimeField;
 use darkfi_serial::{deserialize_async, serialize_async};
 use drk::Drk;
 
+use crate::lightwallet_client::LightwalletClient;
+
 use crate::{
     omr_envelope::{parse_envelope, strip_envelope, wrap_envelope},
     tx_inspect::{contract_summary_for_tx, net_value_atomic, outgoing_recipient},
@@ -133,33 +135,19 @@ fn zkas_lookup_fallback(contract_id: &ContractId) -> darkfi::Result<Vec<(String,
     Ok(entries)
 }
 
-async fn prefetch_money_zkas(
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
-) -> Result<(), String> {
+async fn prefetch_money_zkas(lwd: &LightwalletClient) -> Result<(), String> {
     let money_id = MONEY_CONTRACT_ID.to_string();
-    prefetch_contract_zkas(lightwallet_server_url, lightwallet_tls_pin, &[&money_id]).await
+    prefetch_contract_zkas(lwd, &[&money_id]).await
 }
 
 /// Fetch circuit bincodes before a contract call. `dao_mint` reads this cache
 /// and does not dial `LookupZkas` itself.
 pub async fn prefetch_contract_zkas(
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
     contract_ids: &[&str],
 ) -> Result<(), String> {
     drk::rpc::set_zkas_lookup_fallback(Some(zkas_lookup_fallback));
-    let Some(url) = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        url,
-        lightwallet_tls_pin,
-    );
-    let warmed = crate::zkas_cache::warm_zkas_cache(&client, contract_ids).await?;
+    let warmed = crate::zkas_cache::warm_zkas_cache(lwd, contract_ids).await?;
     if warmed == 0 {
         let missing = contract_ids.iter().any(|id| {
             crate::zkas_cache::global_zkas_cache()
@@ -226,6 +214,95 @@ fn cache_and_persist_payment_meta(
     crate::sync::persist_sent_payment_meta(drk, tx_hash, memo.as_deref(), recipient.as_deref());
 }
 
+/// Parse a recipient address and require it to be on the wallet's network.
+pub(crate) fn parse_recipient(drk: &Drk, address: &str) -> Result<Address, String> {
+    let recipient =
+        Address::from_str(address.trim()).map_err(|e| format!("recipient address: {e}"))?;
+    if recipient.network() != drk.network {
+        return Err(format!(
+            "recipient address network ({:?}) does not match wallet network ({:?})",
+            recipient.network(),
+            drk.network
+        ));
+    }
+    Ok(recipient)
+}
+
+/// Resolve a token id or alias; empty or `None` means DRK.
+pub(crate) async fn resolve_token(
+    drk: &Drk,
+    token_id: Option<&str>,
+) -> Result<darkfi_money_contract::model::TokenId, String> {
+    let input = token_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DRK");
+    drk.get_token(input.to_string())
+        .await
+        .map_err(|e| format!("token: {e}"))
+}
+
+/// Network byte bound into UnifOMR clue attestations.
+pub(crate) fn network_byte(drk: &Drk) -> u8 {
+    match drk.network {
+        darkfi_sdk::crypto::keypair::Network::Mainnet => 0x00,
+        darkfi_sdk::crypto::keypair::Network::Testnet => 0x01,
+    }
+}
+
+/// Shared tail of every lightwalletd broadcast.
+///
+/// Inputs are reserved before `send` runs, so a timeout on SendTransaction or
+/// on the mempool confirm never leaves them spendable. They are released only
+/// when the error proves the server never accepted the transaction. On success
+/// the transaction is confirmed in the lightwalletd mempool.
+pub(crate) async fn send_reserved_and_confirm<F>(
+    drk: &Drk,
+    lwd: &LightwalletClient,
+    tx: &Transaction,
+    send: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let pending = PendingBroadcast::reserve(drk, tx).await?;
+    let tx_hash_bytes = match send.await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if is_merkle_root_not_found_err(&e) {
+                crate::sync::clear_spendable_merkle_flags(drk);
+            }
+            if send_may_have_landed(&e) {
+                let _ = drk
+                    .put_tx_history_record(tx, "PendingBroadcast", None)
+                    .await;
+            } else {
+                pending.release(drk).await;
+            }
+            return Err(format!(
+                "SendTransaction via lightwalletd failed ({e}). No darkfid fallback: \
+                 the UnifOMR clue hint was not stored."
+            ));
+        }
+    };
+    if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
+        return Err(
+            "lightwalletd returned a mismatched transaction hash on SendTransaction".to_string(),
+        );
+    }
+    let _ = drk
+        .put_tx_history_record(tx, "PendingBroadcast", None)
+        .await;
+    lwd.confirm_transaction_in_mempool(&tx_hash_bytes)
+        .await
+        .map_err(|e| {
+            format!(
+                "Transaction was not confirmed in lightwalletd mempool ({e}). \
+                 Inputs stay reserved as PendingBroadcast and are not spendable."
+            )
+        })
+}
+
 fn derive_omr_memo_key(secret_bytes: &[u8; 32], recipient_pk: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut hasher = blake3::Hasher::new_derive_key("DarkFi-OMR-MemoKey-v1");
@@ -243,111 +320,41 @@ pub async fn build_transfer(
     amount: &str,
     token_id: Option<&str>,
     payment_memo: Option<&str>,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
     experimental_unifomr: bool,
 ) -> Result<Vec<u8>, String> {
-    let recipient = Address::from_str(recipient_address.trim())
-        .map_err(|e| format!("recipient address: {e}"))?;
-    if recipient.network() != drk.network {
-        return Err(format!(
-            "recipient address network ({:?}) does not match wallet network ({:?})",
-            recipient.network(),
-            drk.network
-        ));
-    }
-    let token_input = token_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("DRK")
-        .to_string();
-    let token = drk
-        .get_token(token_input)
-        .await
-        .map_err(|e| format!("token: {e}"))?;
-
-    let secret = drk
-        .default_secret()
-        .await
-        .map_err(|e| format!("Failed to get wallet secret for OMR clue: {e}"))?;
-    let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
-    let recipient_pk_bytes: [u8; 32] = recipient.public_key().to_bytes();
-
-    let network_byte = match drk.network {
-        darkfi_sdk::crypto::keypair::Network::Mainnet => 0x00u8,
-        darkfi_sdk::crypto::keypair::Network::Testnet => 0x01u8,
-    };
-
-    if !experimental_unifomr {
-        crate::sync::ensure_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin)
-            .await
-            .map_err(|e| format!("merkle rebuild for spend: {e}"))?;
-        prefetch_money_zkas(lightwallet_server_url, lightwallet_tls_pin).await?;
-        let memo_bytes = crate::memo::parse_payment_memo(payment_memo)?.unwrap_or_default();
-        let tx = drk
-            .transfer(
-                amount,
-                token,
-                *recipient.public_key(),
-                None,
-                None,
-                false,
-                memo_bytes,
-            )
-            .await
-            .map_err(|e| format!("transfer: {e}"))?;
-        return Ok(serialize_async(&tx).await);
-    }
-
-    // Experimental UnifOMR: require a registered clue public key.
-    let (omr_scheme, omr_clue) = resolve_outgoing_omr_clue(
-        &recipient_pk_bytes,
-        network_byte,
-        lightwallet_server_url,
-        lightwallet_tls_pin,
-    )
-    .await?;
-
-    // Per-tx memo key (domain-separated) — never reuse raw spending key bytes.
-    let mut nonce = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-    let memo_key = zeroize::Zeroizing::new(derive_omr_memo_key(
-        &secret_bytes,
-        &recipient_pk_bytes,
-        &nonce,
-    ));
-
-    let omr_memo = crate::memo::build_omr_memo(
-        &memo_key,
-        &recipient_pk_bytes,
-        payment_memo,
-        Some(omr_scheme),
-    )?;
-
-    // Encrypt the OMR metadata for the recipient (LWD cannot read it).
-    // Bind clue hash into AEAD plaintext so clue swap is detectable by recipient.
-    let mut omr_memo_bound = omr_memo;
-    let clue_hash = *blake3::hash(&omr_clue).as_bytes();
-    omr_memo_bound.extend_from_slice(b"|CLUE|");
-    omr_memo_bound.extend_from_slice(&clue_hash);
-    let omr_metadata_enc =
-        crate::memo::encrypt_omr_metadata(&omr_memo_bound, recipient.public_key())?;
-
-    tracing::info!(
-        target: "wallet-tx",
-        "OMR clue: scheme=0x{omr_scheme:02x}, clue_len={}, metadata_enc_len={}, user_memo_present={}",
-        omr_clue.len(),
-        omr_metadata_enc.len(),
-        payment_memo.map(str::trim).filter(|s| !s.is_empty()).is_some()
-    );
+    let recipient = parse_recipient(drk, recipient_address)?;
+    let token = resolve_token(drk, token_id).await?;
 
     let memo_bytes = crate::memo::parse_payment_memo(payment_memo)?.unwrap_or_default();
 
-    crate::sync::ensure_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin)
+    // Experimental UnifOMR: resolve the recipient's clue key before any
+    // proving work, so an unregistered recipient fails fast.
+    let omr = if experimental_unifomr {
+        let secret = drk
+            .default_secret()
+            .await
+            .map_err(|e| format!("Failed to get wallet secret for OMR clue: {e}"))?;
+        let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
+        let recipient_pk_bytes: [u8; 32] = recipient.public_key().to_bytes();
+        let (omr_scheme, omr_clue) =
+            resolve_outgoing_omr_clue(&recipient_pk_bytes, network_byte(drk), lwd).await?;
+        let metadata_enc = encrypt_outgoing_omr_metadata(
+            &secret_bytes,
+            &recipient,
+            payment_memo,
+            omr_scheme,
+            &omr_clue,
+        )?;
+        Some((omr_clue, metadata_enc))
+    } else {
+        None
+    };
+
+    crate::sync::ensure_spendable_money_tree(drk, lwd)
         .await
         .map_err(|e| format!("merkle rebuild for spend: {e}"))?;
-
-    prefetch_money_zkas(lightwallet_server_url, lightwallet_tls_pin).await?;
+    prefetch_money_zkas(lwd).await?;
 
     let tx = drk
         .transfer(
@@ -361,9 +368,49 @@ pub async fn build_transfer(
         )
         .await
         .map_err(|e| format!("transfer: {e}"))?;
-
     let tx_bytes = serialize_async(&tx).await;
-    wrap_envelope(&omr_metadata_enc, &omr_clue, &tx_bytes)
+    match omr {
+        Some((clue, metadata_enc)) => wrap_envelope(&metadata_enc, &clue, &tx_bytes),
+        None => Ok(tx_bytes),
+    }
+}
+
+/// Encrypt the UnifOMR metadata (memo key, user memo, scheme) for the
+/// recipient. lightwalletd cannot read it. The clue hash is bound into the
+/// AEAD plaintext so the recipient detects a swapped clue.
+fn encrypt_outgoing_omr_metadata(
+    secret_bytes: &[u8; 32],
+    recipient: &Address,
+    payment_memo: Option<&str>,
+    omr_scheme: u8,
+    omr_clue: &[u8],
+) -> Result<Vec<u8>, String> {
+    let recipient_pk_bytes: [u8; 32] = recipient.public_key().to_bytes();
+    // Per-tx memo key (domain-separated): never reuse raw spending key bytes.
+    let mut nonce = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let memo_key = zeroize::Zeroizing::new(derive_omr_memo_key(
+        secret_bytes,
+        &recipient_pk_bytes,
+        &nonce,
+    ));
+    let mut metadata = crate::memo::build_omr_memo(
+        &memo_key,
+        &recipient_pk_bytes,
+        payment_memo,
+        Some(omr_scheme),
+    )?;
+    metadata.extend_from_slice(b"|CLUE|");
+    metadata.extend_from_slice(blake3::hash(omr_clue).as_bytes());
+    let enc = crate::memo::encrypt_omr_metadata(&metadata, recipient.public_key())?;
+    tracing::info!(
+        target: "wallet-tx",
+        "OMR clue: scheme=0x{omr_scheme:02x}, clue_len={}, metadata_enc_len={}, user_memo_present={}",
+        omr_clue.len(),
+        enc.len(),
+        payment_memo.map(str::trim).filter(|s| !s.is_empty()).is_some()
+    );
+    Ok(enc)
 }
 
 /// Look up recipient UnifOMR clue PK and build a paper clue.
@@ -371,26 +418,17 @@ pub async fn build_transfer(
 pub(crate) async fn resolve_outgoing_omr_clue(
     recipient_pk: &[u8; 32],
     network_byte: u8,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<(u8, Vec<u8>), String> {
     const SCHEME_UNIFOMR: u8 = crate::memo::SCHEME_UNIFOMR;
 
-    let lw_url = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "UnifOMR clue requires a lightwallet URL (GetCluePublicKey)".to_string())?;
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        lw_url,
-        lightwallet_tls_pin,
-    );
-
+    let client = lwd;
     let info = client
         .get_light_info()
         .await
         .map_err(|e| format!("GetLightInfo failed: {e}"))?;
     crate::lightwallet_client::verify_or_pin_directory_attest_pubkey(
-        lw_url,
+        client.endpoint(),
         &info.directory_attest_pubkey,
         true,
     )?;
@@ -513,8 +551,7 @@ pub async fn broadcast_transfer(
     tx_bytes: &[u8],
     payment_memo: Option<&str>,
     recipient_address: Option<&str>,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
     let raw_tx = strip_omr_envelope(tx_bytes)?;
 
@@ -549,78 +586,26 @@ pub async fn broadcast_transfer(
     let unifomr_clue = extract_envelope_fhe_clue(tx_bytes).unwrap_or_default();
     let omr_metadata_enc = extract_envelope_omr_memo(tx_bytes).unwrap_or_default();
 
-    let lw_url = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "UnifOMR broadcast requires lightwalletd SendTransaction (no darkfid fallback)"
-                .to_string()
-        })?;
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        lw_url,
-        lightwallet_tls_pin,
-    );
-
     let secret = drk
         .default_secret()
         .await
         .map_err(|e| format!("wallet secret for change clues: {e}"))?;
     let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
-    let network_byte = match drk.network {
-        darkfi_sdk::crypto::keypair::Network::Mainnet => 0x00u8,
-        darkfi_sdk::crypto::keypair::Network::Testnet => 0x01u8,
-    };
     let payment_index = payment_output_index(drk, &tx).await?;
-    // Reserve before SendTransaction. A timeout on that RPC, or on the
-    // GetTransaction confirm below, must not leave the inputs spendable.
-    let pending = PendingBroadcast::reserve(drk, &tx).await?;
-    let tx_hash_bytes = match client
-        .send_transaction_with_wallet_clues(
+    send_reserved_and_confirm(
+        drk,
+        lwd,
+        &tx,
+        lwd.send_transaction_with_wallet_clues(
             raw_tx.to_vec(),
-            unifomr_clue.clone(),
+            unifomr_clue,
             omr_metadata_enc,
             &*secret_bytes,
-            network_byte,
+            network_byte(drk),
             payment_index,
-        )
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            if is_merkle_root_not_found_err(&e) {
-                crate::sync::clear_spendable_merkle_flags(drk);
-            }
-            if send_may_have_landed(&e) {
-                let _ = drk
-                    .put_tx_history_record(&tx, "PendingBroadcast", None)
-                    .await;
-            } else {
-                pending.release(drk).await;
-            }
-            return Err(format!(
-                "SendTransaction via lightwalletd failed ({e}). \
-                 UnifOMR clue hint was not stored — refusing darkfid fallback so \
-                 receivers can still detect within the 24h TTL."
-            ));
-        }
-    };
-    if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
-        return Err(
-            "lightwalletd returned a mismatched transaction hash on SendTransaction".to_string(),
-        );
-    }
-    let _ = drk
-        .put_tx_history_record(&tx, "PendingBroadcast", None)
-        .await;
-    client
-        .confirm_transaction_in_mempool(&tx_hash_bytes)
-        .await
-        .map_err(|e| {
-            format!(
-                "Transaction was not confirmed in lightwalletd mempool ({e}). \
-                 Inputs stay reserved as PendingBroadcast and are not spendable."
-            )
-        })?;
+        ),
+    )
+    .await?;
 
     if let Ok(mut map) = CONFIRMED_BROADCASTS.write() {
         map.insert(tx_hash.clone(), ());
@@ -668,22 +653,12 @@ pub async fn estimate_transfer_fee(
     amount: &str,
     token_id: Option<&str>,
     payment_memo: Option<&str>,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
 ) -> Result<i64, String> {
-    let recipient = Address::from_str(recipient_address.trim())
-        .map_err(|e| format!("invalid recipient address: {e}"))?;
-    if recipient.network() != drk.network {
-        return Err(format!(
-            "recipient address network ({:?}) does not match wallet network ({:?})",
-            recipient.network(),
-            drk.network
-        ));
-    }
+    parse_recipient(drk, recipient_address)?;
+    resolve_token(drk, token_id).await?;
     darkfi::util::parse::decode_base10(amount.trim(), 8, false)
         .map_err(|e| format!("invalid amount: {e}"))?;
     crate::memo::parse_payment_memo(payment_memo)?;
-    let _ = (token_id, lightwallet_server_url, lightwallet_tls_pin);
     Ok(SCHEDULE_TRANSFER_FEE_ATOMIC)
 }
 

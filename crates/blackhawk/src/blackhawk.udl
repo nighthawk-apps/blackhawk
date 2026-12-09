@@ -327,9 +327,6 @@ interface DarkfiWalletHandle {
     string primary_deposit_address();
 
     [Throws=DarkfiWalletNativeError]
-    DrkSyncSnapshot refresh_now();
-
-    [Throws=DarkfiWalletNativeError]
     DrkSyncSnapshot sync_snapshot();
 
     DrkLightSyncState light_sync_snapshot();

@@ -8,6 +8,11 @@ use drk::dao::{DaoRecord, ProposalRecord};
 use drk::money::BALANCE_BASE10_DECIMALS;
 use drk::Drk;
 
+use crate::lightwallet_client::LightwalletClient;
+use crate::transactions::{
+    network_byte, parse_recipient, resolve_outgoing_omr_clue, resolve_token,
+    send_reserved_and_confirm,
+};
 use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary};
 
 fn base_to_b58(base: pallas::Base) -> String {
@@ -190,15 +195,7 @@ pub async fn list_proposals(
         .collect())
 }
 
-fn network_byte(drk: &Drk) -> u8 {
-    match drk.network {
-        darkfi_sdk::crypto::keypair::Network::Mainnet => 0x00,
-        darkfi_sdk::crypto::keypair::Network::Testnet => 0x01,
-    }
-}
-
-/// Broadcast a built transaction through lightwalletd when a URL is configured.
-/// Falls back to darkfid only when no lightwalletd URL was given.
+/// Broadcast a built transaction through lightwalletd.
 ///
 /// Every output this wallet can decrypt gets the wallet's own UnifOMR clue, so
 /// strict-OMR sync sees change, fee notes and self-mints. `recipient` names the
@@ -209,111 +206,52 @@ async fn broadcast_wallet_tx(
     drk: &Drk,
     tx: &darkfi::tx::Transaction,
     recipient: Option<(darkfi_sdk::crypto::PublicKey, u32)>,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<(), String> {
     use darkfi_money_contract::client::MoneyNote;
 
-    if let Some(raw_url) = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let bytes = darkfi_serial::serialize_async(tx).await;
+    let secrets = crate::sync::all_money_note_secrets(drk).await?;
+    let own_indexes: Vec<u32> = crate::lightwallet_client::visible_money_outputs(tx)
+        .await?
+        .iter()
+        .filter(|output| {
+            secrets
+                .iter()
+                .any(|s| output.note.decrypt::<MoneyNote>(s).is_ok())
+        })
+        .map(|output| output.index)
+        .collect();
+    let network = network_byte(drk);
+    let mut recipient_clue = None;
+    if let Some((public_key, index)) =
+        recipient.filter(|_| crate::lightwallet_sync::experimental_unifomr())
     {
-        let bytes = darkfi_serial::serialize_async(tx).await;
-        let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-            raw_url,
-            lightwallet_tls_pin,
-        );
-        let secrets = crate::sync::all_money_note_secrets(drk).await?;
-        let own_indexes: Vec<u32> = crate::lightwallet_client::visible_money_outputs(tx)
-            .await?
-            .iter()
-            .filter(|output| {
-                secrets
-                    .iter()
-                    .any(|s| output.note.decrypt::<MoneyNote>(s).is_ok())
-            })
-            .map(|output| output.index)
-            .collect();
-        let network = network_byte(drk);
-        let mut recipient_clue = None;
-        if crate::lightwallet_sync::experimental_unifomr() {
-            if let Some((public_key, index)) = recipient {
-                if !own_indexes.contains(&index) {
-                    match crate::transactions::resolve_outgoing_omr_clue(
-                        &public_key.to_bytes(),
-                        network,
-                        Some(raw_url),
-                        lightwallet_tls_pin,
-                    )
-                    .await
-                    {
-                        Ok((_scheme, clue)) => recipient_clue = Some((index, clue)),
-                        Err(e) => tracing::warn!(
-                            target: "wallet-tx",
-                            "recipient has no UnifOMR clue key; strict-OMR wallets will not see output {index}: {e}"
-                        ),
-                    }
-                }
+        if !own_indexes.contains(&index) {
+            match resolve_outgoing_omr_clue(&public_key.to_bytes(), network, lwd).await {
+                Ok((_scheme, clue)) => recipient_clue = Some((index, clue)),
+                Err(e) => tracing::warn!(
+                    target: "wallet-tx",
+                    "recipient has no UnifOMR clue key; strict-OMR wallets will not see output {index}: {e}"
+                ),
             }
-        }
-        let wallet_secret = drk.default_secret().await.map_err(|e| e.to_string())?;
-        let wallet_secret = zeroize::Zeroizing::new(wallet_secret.inner().to_repr());
-        let pending = crate::transactions::PendingBroadcast::reserve(drk, tx).await?;
-        let tx_hash_bytes = match client
-            .send_transaction_with_output_clues(
-                bytes,
-                &own_indexes,
-                recipient_clue,
-                wallet_secret.as_ref(),
-                network,
-            )
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if crate::transactions::is_merkle_root_not_found_err(&e) {
-                    crate::sync::clear_spendable_merkle_flags(drk);
-                }
-                if crate::transactions::send_may_have_landed(&e) {
-                    let _ = drk
-                        .put_tx_history_record(tx, "PendingBroadcast", None)
-                        .await;
-                } else {
-                    pending.release(drk).await;
-                }
-                return Err(format!("broadcast via lightwalletd: {e}"));
-            }
-        };
-        if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
-            return Err(
-                "lightwalletd returned a mismatched transaction hash on SendTransaction".into(),
-            );
-        }
-        let _ = drk
-            .put_tx_history_record(tx, "PendingBroadcast", None)
-            .await;
-        client
-            .confirm_transaction_in_mempool(&tx_hash_bytes)
-            .await
-            .map_err(|e| format!("DAO tx not confirmed in lightwalletd mempool: {e}"))?;
-    } else {
-        let pending = crate::transactions::PendingBroadcast::reserve(drk, tx).await?;
-        let mut output = Vec::new();
-        if let Err(e) = drk.broadcast_tx(tx, &mut output).await {
-            let err_s = e.to_string();
-            if crate::transactions::is_merkle_root_not_found_err(&err_s) {
-                crate::sync::clear_spendable_merkle_flags(drk);
-            }
-            if crate::transactions::send_may_have_landed(&err_s) {
-                let _ = drk
-                    .put_tx_history_record(tx, "PendingBroadcast", None)
-                    .await;
-            } else {
-                pending.release(drk).await;
-            }
-            return Err(format!("broadcast via darkfid: {err_s}"));
         }
     }
+    let wallet_secret = drk.default_secret().await.map_err(|e| e.to_string())?;
+    let wallet_secret = zeroize::Zeroizing::new(wallet_secret.inner().to_repr());
+    send_reserved_and_confirm(
+        drk,
+        lwd,
+        tx,
+        lwd.send_transaction_with_output_clues(
+            bytes,
+            &own_indexes,
+            recipient_clue,
+            wallet_secret.as_ref(),
+            network,
+        ),
+    )
+    .await?;
     drk.put_tx_history_record(tx, "Broadcasted", None)
         .await
         .map_err(|e| format!("put_tx_history_record: {e}"))?;
@@ -323,29 +261,23 @@ async fn broadcast_wallet_tx(
     Ok(())
 }
 
+/// Give drk the chain tip and block target from lightwalletd, since the
+/// mobile wallet has no darkfid to ask. Returns the info for reuse.
 async fn install_lightwallet_chain_context(
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
-) {
-    let Some(url) = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        drk::rpc::set_chain_context_fallback(None, None);
-        return;
-    };
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        url,
-        lightwallet_tls_pin,
-    );
-    match client.get_light_info().await {
+    lwd: &LightwalletClient,
+) -> Option<crate::lightwallet_client::LightServerInfo> {
+    match lwd.get_light_info().await {
         Ok(info) if info.chain_tip_height > 0 && info.block_target > 0 => {
             drk::rpc::set_chain_context_fallback(
                 Some(info.chain_tip_height.saturating_add(1)),
                 Some(info.block_target),
             );
+            Some(info)
         }
-        _ => drk::rpc::set_chain_context_fallback(None, None),
+        _ => {
+            drk::rpc::set_chain_context_fallback(None, None);
+            None
+        }
     }
 }
 
@@ -359,38 +291,14 @@ pub async fn propose_transfer(
     amount: &str,
     token_id_str: Option<&str>,
     recipient_address: &str,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
-    install_lightwallet_chain_context(lightwallet_server_url, lightwallet_tls_pin).await;
-    use darkfi_sdk::crypto::keypair::Address;
-    use std::str::FromStr;
-
-    // Resolve token
-    let token_input = token_id_str
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("DRK")
-        .to_string();
-    let token = drk
-        .get_token(token_input)
-        .await
-        .map_err(|e| format!("token: {e}"))?;
-
-    // Parse recipient
-    let recipient_addr = Address::from_str(recipient_address.trim())
-        .map_err(|e| format!("recipient address: {e}"))?;
-    if recipient_addr.network() != drk.network {
-        return Err(format!(
-            "recipient address network ({:?}) does not match wallet network ({:?})",
-            recipient_addr.network(),
-            drk.network
-        ));
-    }
-    let recipient = *recipient_addr.public_key();
+    install_lightwallet_chain_context(lwd).await;
+    let token = resolve_token(drk, token_id_str).await?;
+    let recipient = *parse_recipient(drk, recipient_address)?.public_key();
 
     // Step 1: Prefetch MONEY + DAO zkas and ensure spendable Money tree.
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin)
+    prepare_dao_spend(drk, lwd)
         .await
         .map_err(|e| format!("prepare DAO propose: {e}"))?;
 
@@ -415,7 +323,7 @@ pub async fn propose_transfer(
         .await
         .map_err(|e| format!("dao_transfer_proposal_tx: {e}"))?;
 
-    broadcast_wallet_tx(drk, &tx, None, lightwallet_server_url, lightwallet_tls_pin).await?;
+    broadcast_wallet_tx(drk, &tx, None, lwd).await?;
 
     Ok(base_to_b58(proposal_bulla.inner()))
 }
@@ -426,21 +334,14 @@ pub async fn vote_on_proposal(
     drk: &Drk,
     proposal_bulla_b58: &str,
     vote_yes: bool,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
-    install_lightwallet_chain_context(lightwallet_server_url, lightwallet_tls_pin).await;
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin)
+    install_lightwallet_chain_context(lwd).await;
+    prepare_dao_spend(drk, lwd)
         .await
         .map_err(|e| format!("prepare DAO vote: {e}"))?;
 
-    let bytes = bs58::decode(proposal_bulla_b58)
-        .into_vec()
-        .map_err(|e| format!("invalid proposal bulla: {e}"))?;
-    let repr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "proposal bulla must be 32 bytes".to_string())?;
-    let bulla = DaoProposalBulla::from_bytes(repr).map_err(|e| format!("{e}"))?;
+    let bulla = parse_proposal_bulla(proposal_bulla_b58)?;
 
     // Build vote tx (full weight, no fractional voting)
     let tx = drk
@@ -448,7 +349,7 @@ pub async fn vote_on_proposal(
         .await
         .map_err(|e| format!("dao_vote: {e}"))?;
 
-    broadcast_wallet_tx(drk, &tx, None, lightwallet_server_url, lightwallet_tls_pin).await?;
+    broadcast_wallet_tx(drk, &tx, None, lwd).await?;
 
     Ok(tx.hash().to_string())
 }
@@ -457,13 +358,7 @@ pub async fn get_proposal(
     drk: &Drk,
     proposal_bulla_b58: &str,
 ) -> Result<DrkDaoProposalDetail, String> {
-    let bytes = bs58::decode(proposal_bulla_b58)
-        .into_vec()
-        .map_err(|e| format!("invalid proposal bulla: {e}"))?;
-    let repr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "proposal bulla must be 32 bytes".to_string())?;
-    let bulla = DaoProposalBulla::from_bytes(repr).map_err(|e| format!("{e}"))?;
+    let bulla = parse_proposal_bulla(proposal_bulla_b58)?;
 
     let proposal = drk
         .get_dao_proposal_by_bulla(&bulla)
@@ -495,47 +390,23 @@ fn dao_exec_spend_hook() -> darkfi_sdk::crypto::FuncId {
     .to_func_id()
 }
 
-async fn prepare_dao_spend(
-    drk: &Drk,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
-) -> Result<(), String> {
-    crate::sync::ensure_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin)
-        .await?;
+async fn prepare_dao_spend(drk: &Drk, lwd: &LightwalletClient) -> Result<(), String> {
+    crate::sync::ensure_spendable_money_tree(drk, lwd).await?;
     use darkfi_sdk::crypto::contract_id::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
     let money = MONEY_CONTRACT_ID.to_string();
     let dao = DAO_CONTRACT_ID.to_string();
-    crate::transactions::prefetch_contract_zkas(
-        lightwallet_server_url,
-        lightwallet_tls_pin,
-        &[&money, &dao],
-    )
-    .await
+    crate::transactions::prefetch_contract_zkas(lwd, &[&money, &dao]).await
 }
 
 /// True while the proposal's voting window is still open on the chain tip
 /// reported by lightwalletd. Unknown tip or block target counts as closed.
-async fn voting_window_open(
+fn voting_window_open(
     proposal: &ProposalRecord,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    info: Option<&crate::lightwallet_client::LightServerInfo>,
 ) -> bool {
-    let Some(url) = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(info) = info.filter(|i| i.block_target > 0) else {
         return false;
     };
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        url,
-        lightwallet_tls_pin,
-    );
-    let Ok(info) = client.get_light_info().await else {
-        return false;
-    };
-    if info.block_target == 0 {
-        return false;
-    }
     let now = darkfi_dao_contract::blockwindow(
         info.chain_tip_height.saturating_add(1),
         info.block_target,
@@ -554,10 +425,9 @@ async fn voting_window_open(
 pub async fn exec_proposal(
     drk: &Drk,
     proposal_bulla_b58: &str,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
-    install_lightwallet_chain_context(lightwallet_server_url, lightwallet_tls_pin).await;
+    let info = install_lightwallet_chain_context(lwd).await;
     let bulla = parse_proposal_bulla(proposal_bulla_b58)?;
     let proposal = drk
         .get_dao_proposal_by_bulla(&bulla)
@@ -567,27 +437,20 @@ pub async fn exec_proposal(
         .get_dao_by_bulla(&proposal.proposal.dao_bulla)
         .await
         .map_err(|e| e.to_string())?;
-    let early = voting_window_open(&proposal, lightwallet_server_url, lightwallet_tls_pin).await;
+    let early = voting_window_open(&proposal, info.as_ref());
     if early && dao.params.early_exec_secret_key.is_none() {
         return Err(
             "Voting is still open. Paying early needs the early-exec key; wait for the window to close."
                 .into(),
         );
     }
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
+    prepare_dao_spend(drk, lwd).await?;
     let tx = drk
         .dao_exec_transfer(&proposal, early)
         .await
         .map_err(|e| format!("dao_exec_transfer: {e}"))?;
     let recipient = payout_output(&proposal, &tx).await;
-    broadcast_wallet_tx(
-        drk,
-        &tx,
-        recipient,
-        lightwallet_server_url,
-        lightwallet_tls_pin,
-    )
-    .await?;
+    broadcast_wallet_tx(drk, &tx, recipient, lwd).await?;
     Ok(tx.hash().to_string())
 }
 
@@ -692,8 +555,7 @@ pub async fn create_dao(
     early_exec_quorum: &str,
     approval_ratio: f64,
     gov_token_id: &str,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
     use darkfi_sdk::crypto::{keypair::Keypair, BaseBlind};
     use drk::dao::DaoParams;
@@ -758,7 +620,7 @@ pub async fn create_dao(
         bulla_blind,
     );
     // Circuits and the spend tree first: a failure here leaves nothing behind.
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
+    prepare_dao_spend(drk, lwd).await?;
     let mut output = Vec::new();
     drk.import_dao(name, &params, &mut output)
         .await
@@ -768,7 +630,7 @@ pub async fn create_dao(
             .dao_mint(name)
             .await
             .map_err(|e| format!("dao_mint: {e}"))?;
-        broadcast_wallet_tx(drk, &tx, None, lightwallet_server_url, lightwallet_tls_pin).await
+        broadcast_wallet_tx(drk, &tx, None, lwd).await
     }
     .await;
     if let Err(e) = minted {
@@ -788,23 +650,14 @@ pub async fn fund_dao(
     dao_name: &str,
     amount: &str,
     token_id_str: Option<&str>,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
     let dao = drk
         .get_dao_by_name(dao_name)
         .await
         .map_err(|e| e.to_string())?;
-    let token_input = token_id_str
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("DRK")
-        .to_string();
-    let token = drk
-        .get_token(token_input)
-        .await
-        .map_err(|e| format!("token: {e}"))?;
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
+    let token = resolve_token(drk, token_id_str).await?;
+    prepare_dao_spend(drk, lwd).await?;
     let tx = drk
         .transfer(
             amount,
@@ -817,7 +670,7 @@ pub async fn fund_dao(
         )
         .await
         .map_err(|e| format!("fund dao: {e}"))?;
-    broadcast_wallet_tx(drk, &tx, None, lightwallet_server_url, lightwallet_tls_pin).await?;
+    broadcast_wallet_tx(drk, &tx, None, lwd).await?;
     Ok(tx.hash().to_string())
 }
 
@@ -958,12 +811,9 @@ pub async fn mint_token(
     token_id_str: &str,
     amount: &str,
     recipient_address: &str,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
     use darkfi_money_contract::MoneyFunction;
-    use darkfi_sdk::crypto::keypair::Address;
-    use std::str::FromStr;
 
     let token = drk
         .get_token(token_id_str.trim().to_string())
@@ -973,16 +823,8 @@ pub async fn mint_token(
         return Err("recipient is empty".into());
     }
     parse_positive_amount("amount", amount)?;
-    let recipient =
-        Address::from_str(recipient_address.trim()).map_err(|e| format!("recipient: {e}"))?;
-    if recipient.network() != drk.network {
-        return Err(format!(
-            "recipient address network ({:?}) does not match wallet network ({:?})",
-            recipient.network(),
-            drk.network
-        ));
-    }
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
+    let recipient = parse_recipient(drk, recipient_address)?;
+    prepare_dao_spend(drk, lwd).await?;
     let tx = drk
         .mint_token(amount, *recipient.public_key(), token, None, None)
         .await
@@ -992,33 +834,25 @@ pub async fn mint_token(
         .into_iter()
         .find(|o| o.func_code == MoneyFunction::TokenMintV1 as u8)
         .map(|o| (*recipient.public_key(), o.index));
-    broadcast_wallet_tx(
-        drk,
-        &tx,
-        minted,
-        lightwallet_server_url,
-        lightwallet_tls_pin,
-    )
-    .await?;
+    broadcast_wallet_tx(drk, &tx, minted, lwd).await?;
     Ok(tx.hash().to_string())
 }
 
 pub async fn freeze_token(
     drk: &Drk,
     token_id_str: &str,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    lwd: &LightwalletClient,
 ) -> Result<String, String> {
     let token = drk
         .get_token(token_id_str.trim().to_string())
         .await
         .map_err(|e| format!("token: {e}"))?;
-    prepare_dao_spend(drk, lightwallet_server_url, lightwallet_tls_pin).await?;
+    prepare_dao_spend(drk, lwd).await?;
     let tx = drk
         .freeze_token(token)
         .await
         .map_err(|e| format!("freeze token: {e}"))?;
-    broadcast_wallet_tx(drk, &tx, None, lightwallet_server_url, lightwallet_tls_pin).await?;
+    broadcast_wallet_tx(drk, &tx, None, lwd).await?;
     Ok(tx.hash().to_string())
 }
 

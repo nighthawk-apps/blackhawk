@@ -1,0 +1,3 @@
+- `DarkfiWalletHandle::refresh_now` (FFI). Use `sync_snapshot`, which it only forwarded to.
+- The unreachable darkfid broadcast fallback for DAO and token transactions. Broadcasts always go through lightwalletd.
+- The unused lightwalletd URL and pin parameters of `estimate_transfer_fee`. It now checks that the token resolves.

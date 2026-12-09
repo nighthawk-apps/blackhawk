@@ -1,0 +1,4 @@
+- Wallet, DAO and token operations take one pooled, pinned `LightwalletClient` from the sync engine instead of a lightwalletd URL plus a single TLS pin, so pin rotation now covers transaction and DAO traffic.
+- Transfers and DAO or token transactions share one broadcast path: reserve inputs, send, check the hash, and confirm in the mempool.
+- `DarkfiWalletHandle` FFI methods share read and write lock helpers instead of repeating their own `block_on` wrappers.
+- `LightwalletClient` constructors share one builder, and the client exposes its normalized `endpoint()`. Directory attestation pins are keyed by that endpoint on both the sync and send paths.

@@ -27,7 +27,7 @@ pub async fn bootstrap_drk(
 pub struct LwdSeedPlan {
     birthday_height: i64,
     lightwallet_server_url: String,
-    tls_pin: Option<[u8; 32]>,
+    tls_pins: Vec<[u8; 32]>,
     has_darkfid: bool,
 }
 
@@ -88,7 +88,8 @@ pub async fn open_local_drk(
     let plan = LwdSeedPlan {
         birthday_height: config.birthday_height,
         lightwallet_server_url: config.lightwallet_server_url.clone(),
-        tls_pin: pin_from_config(config),
+        tls_pins: crate::parse_tls_pins(config.lightwallet_tls_pin_sha256.as_deref())
+            .unwrap_or_default(),
         has_darkfid,
     };
     Ok((drk, plan))
@@ -107,7 +108,8 @@ pub async fn seed_from_lightwalletd(drk: &Drk, plan: &LwdSeedPlan) {
         }
     };
     let has_darkfid = plan.has_darkfid;
-    let pin = plan.tls_pin;
+    let client =
+        LightwalletClient::from_endpoint_and_pins(&plan.lightwallet_server_url, &plan.tls_pins);
 
     if plan.birthday_height > 0 {
         let Ok(birthday) = u32::try_from(plan.birthday_height) else {
@@ -120,9 +122,7 @@ pub async fn seed_from_lightwalletd(drk: &Drk, plan: &LwdSeedPlan) {
         // recorded a genesis-complete tree (every app open used to wipe
         // post-birthday leaves).
         if last_scanned == 0 {
-            match backfill_money_tree_to_birthday(drk, birthday, &plan.lightwallet_server_url, pin)
-                .await
-            {
+            match backfill_money_tree_to_birthday(drk, birthday, &client).await {
                 Ok(()) => {
                     // Prefer a real block hash when darkfid is configured. Seeding
                     // with placeholder "-" makes scan_blocks treat the cursor as a
@@ -167,8 +167,6 @@ pub async fn seed_from_lightwalletd(drk: &Drk, plan: &LwdSeedPlan) {
                 target: "wallet-bootstrap",
                 "Existing wallet at height {last_scanned} is missing genesis Merkle leaves; rebuilding"
             );
-            let client =
-                LightwalletClient::from_endpoint_and_pin(&plan.lightwallet_server_url, pin);
             if let Err(e) =
                 crate::sync::rebuild_money_tree_to_height(drk, &client, last_scanned).await
             {
@@ -184,7 +182,7 @@ pub async fn seed_from_lightwalletd(drk: &Drk, plan: &LwdSeedPlan) {
         // connection-lost noise.
         // Non-fatal: devices often default to 127.0.0.1:9067 which is unreachable
         // until a remote LWD is configured. Sync can seed the tip later.
-        if let Err(e) = seed_fresh_wallet_at_tip(drk, &plan.lightwallet_server_url, pin).await {
+        if let Err(e) = seed_fresh_wallet_at_tip(drk, &client).await {
             tracing::warn!(
                 target: "wallet-bootstrap",
                 "Fresh-wallet tip probe skipped (wallet still opens): {e}"
@@ -194,26 +192,15 @@ pub async fn seed_from_lightwalletd(drk: &Drk, plan: &LwdSeedPlan) {
     // birthday_height < 0 (e.g. -1): unknown restore birthday — full history scan.
 }
 
-fn pin_from_config(config: &DrkBootstrapConfig) -> Option<[u8; 32]> {
-    crate::parse_tls_pin(config.lightwallet_tls_pin_sha256.as_deref())
-        .ok()
-        .flatten()
-}
-
 /// Seed an empty wallet at the current lightwalletd tip (create-at-tip).
 ///
 /// Jumping the scan cursor without filling 0..=tip leaves a dummy-leaf tree.
 /// Spend proofs then use a root the Money contract never stored (`Custom(5)`).
-async fn seed_fresh_wallet_at_tip(
-    drk: &Drk,
-    lwd_url: &str,
-    tls_pin: Option<[u8; 32]>,
-) -> Result<(), String> {
+async fn seed_fresh_wallet_at_tip(drk: &Drk, client: &LightwalletClient) -> Result<(), String> {
     let (last, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
-    let client = LightwalletClient::from_endpoint_and_pin(lwd_url, tls_pin);
     if last > 0 {
         if !crate::sync::merkle_from_genesis(drk) {
-            crate::sync::rebuild_money_tree_to_height(drk, &client, last).await?;
+            crate::sync::rebuild_money_tree_to_height(drk, client, last).await?;
         }
         return Ok(());
     }
@@ -227,11 +214,11 @@ async fn seed_fresh_wallet_at_tip(
     }
     let tip = info.chain_tip_height;
     // Tip checkpoint is allowed for birthday 0; otherwise replay commitments.
-    if crate::checkpoint::download_and_apply_checkpoint(drk, &client, 0)
+    if crate::checkpoint::download_and_apply_checkpoint(drk, client, 0)
         .await
         .is_err()
     {
-        crate::sync::rebuild_money_tree_to_height(drk, &client, tip).await?;
+        crate::sync::rebuild_money_tree_to_height(drk, client, tip).await?;
     }
     seed_scan_cursor(drk, tip, None)?;
     tracing::info!(
@@ -457,23 +444,20 @@ fn parse_network(network: &str) -> Network {
 async fn backfill_money_tree_to_birthday(
     drk: &Drk,
     birthday: u32,
-    lwd_url: &str,
-    tls_pin: Option<[u8; 32]>,
+    client: &LightwalletClient,
 ) -> Result<(), String> {
     let Some((_, end)) = crate::birthday::pre_birthday_commitment_range(birthday) else {
         return Ok(());
     };
 
-    let client = LightwalletClient::from_endpoint_and_pin(lwd_url, tls_pin);
-
     // Instant restore: try checkpoint snapshot first (avoids replaying [0, birthday-1]).
     if let Ok(cp_height) =
-        crate::checkpoint::download_and_apply_checkpoint(drk, &client, birthday).await
+        crate::checkpoint::download_and_apply_checkpoint(drk, client, birthday).await
     {
         let gap_end = birthday.saturating_sub(1);
         if cp_height < gap_end {
             if let Err(e) =
-                crate::sync::append_commitments_through(drk, &client, cp_height, gap_end).await
+                crate::sync::append_commitments_through(drk, client, cp_height, gap_end).await
             {
                 tracing::warn!(
                     target: "wallet-bootstrap",
@@ -489,7 +473,7 @@ async fn backfill_money_tree_to_birthday(
         return Ok(());
     }
 
-    crate::sync::rebuild_money_tree_to_height(drk, &client, end).await?;
+    crate::sync::rebuild_money_tree_to_height(drk, client, end).await?;
     tracing::info!(
         target: "wallet-bootstrap",
         "Birthday backfill complete: Money tree now includes 0..={end}"

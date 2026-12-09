@@ -688,7 +688,7 @@ pub(super) async fn try_lightwallet_sync(
     ensure_chain_matches_wallet(&server_info.chain_name, network)?;
     sync_engine.ensure_server_chain_identity(&server_info.chain_name)?;
     crate::lightwallet_client::verify_or_pin_directory_attest_pubkey(
-        &sync_engine.server_url(),
+        sync_engine.lightwallet_client().endpoint(),
         &server_info.directory_attest_pubkey,
         false,
     )?;

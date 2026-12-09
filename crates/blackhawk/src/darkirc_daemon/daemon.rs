@@ -985,7 +985,7 @@ pub(super) async fn run_darkirc_daemon(
             }
             // Mobile radios and Doze can stall outbound dials; re-notify seed
             // sync periodically so we do not sit at 0 peers until a full restart.
-            if peer_wait_ticks == 1 || peer_wait_ticks % 15 == 0 {
+            if peer_wait_ticks == 1 || peer_wait_ticks.is_multiple_of(15) {
                 tracing::info!(
                     "darkirc: nudging seed discovery ({}s without peers)",
                     peer_wait_ticks

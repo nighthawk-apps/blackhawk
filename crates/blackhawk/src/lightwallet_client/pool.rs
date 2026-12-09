@@ -121,7 +121,6 @@ pub(super) fn default_socks5_proxy_for(grpc_url: &str) -> Option<(String, u16)> 
 ///   lightwalletd server, the client can pin the server's TLS certificate
 ///   to prevent MITM attacks.
 #[derive(Debug)]
-
 pub struct LightwalletClient {
     pub(super) endpoint: String,
     /// Connection timeout for gRPC channel establishment.
@@ -161,6 +160,23 @@ pub(super) struct SharedDial {
     pub(super) metrics: Arc<RpcMetrics>,
     pub(super) omr_limiter: Arc<SlidingWindowLimiter>,
     pub(super) chain_tip_limiter: Arc<SlidingWindowLimiter>,
+}
+
+impl SharedDial {
+    pub(super) fn new() -> Self {
+        Self {
+            channel: Arc::new(tokio::sync::Mutex::new(None)),
+            metrics: Arc::new(RpcMetrics::default()),
+            omr_limiter: Arc::new(SlidingWindowLimiter::new(
+                LightwalletClient::OMR_RATE_LIMIT_PER_MIN,
+                Duration::from_secs(60),
+            )),
+            chain_tip_limiter: Arc::new(SlidingWindowLimiter::new(
+                LightwalletClient::CHAIN_TIP_RATE_LIMIT_PER_MIN,
+                Duration::from_secs(60),
+            )),
+        }
+    }
 }
 
 pub(super) fn client_pool() -> &'static Mutex<HashMap<ClientPoolKey, SharedDial>> {

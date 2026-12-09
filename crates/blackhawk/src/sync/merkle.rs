@@ -827,8 +827,7 @@ pub(crate) fn is_money_tree_spendable(
 /// commitment from genesis and rewrite this wallet's leaf positions.
 pub(crate) async fn ensure_spendable_money_tree(
     drk: &drk::Drk,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    client: &crate::lightwallet_client::LightwalletClient,
 ) -> Result<(), String> {
     // A tree not built from genesis has a root darkfid has never seen.
     // Tests set E2E_REBUILD_MERKLE=1 to rebuild before each spend.
@@ -848,7 +847,7 @@ pub(crate) async fn ensure_spendable_money_tree(
     ) {
         return Ok(());
     }
-    rebuild_spendable_money_tree(drk, lightwallet_server_url, lightwallet_tls_pin).await
+    rebuild_spendable_money_tree(drk, client).await
 }
 
 fn hex_encode_root(bytes: &[u8]) -> String {
@@ -1143,17 +1142,8 @@ pub(crate) async fn verify_money_tree_root_with_lwd(
 
 pub(crate) async fn rebuild_spendable_money_tree(
     drk: &drk::Drk,
-    lightwallet_server_url: Option<&str>,
-    lightwallet_tls_pin: Option<[u8; 32]>,
+    client: &crate::lightwallet_client::LightwalletClient,
 ) -> Result<(), String> {
-    let lw_url = lightwallet_server_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Merkle rebuild requires a lightwallet URL".to_string())?;
-    let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
-        lw_url,
-        lightwallet_tls_pin,
-    );
     let info = client.get_light_info().await?;
     if info.chain_tip_height == 0 {
         return Err("LWD tip is 0".into());
@@ -1166,9 +1156,9 @@ pub(crate) async fn rebuild_spendable_money_tree(
         target: "wallet-tx",
         "Rebuilding Money Merkle tree 0..={height} for spend proofs"
     );
-    let updates = fetch_commitment_chunks(&client, height).await?;
+    let updates = fetch_commitment_chunks(client, height).await?;
     install_prefetched_commitments(drk, updates.clone(), height).await?;
-    verify_money_tree_root_with_lwd(drk, &client, height, info.chain_tip_height, Some(&updates))
+    verify_money_tree_root_with_lwd(drk, client, height, info.chain_tip_height, Some(&updates))
         .await?;
     tracing::info!(target: "wallet-tx", "Money Merkle tree rebuild complete");
     Ok(())

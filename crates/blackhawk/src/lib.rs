@@ -496,7 +496,7 @@ impl From<crate::lightwallet_sync::LightSyncState> for DrkLightSyncState {
     }
 }
 
-/// Block scan progress returned from [`DarkfiWalletHandle::refresh_now`].
+/// Block scan progress returned from [`DarkfiWalletHandle::sync_snapshot`].
 #[derive(Debug, Clone)]
 pub struct DrkSyncSnapshot {
     pub scanned_blocks: i64,
@@ -865,11 +865,6 @@ pub(crate) fn parse_tls_pins(bytes: Option<&[u8]>) -> Result<Vec<[u8; 32]>, Stri
     }
 }
 
-/// Primary pin only (first 32 bytes). Prefer [`parse_tls_pins`] for rotation.
-pub(crate) fn parse_tls_pin(bytes: Option<&[u8]>) -> Result<Option<[u8; 32]>, String> {
-    Ok(parse_tls_pins(bytes)?.into_iter().next())
-}
-
 /// Prefer SyncEngine heights (lightwalletd) over darkfid RPC tip.
 fn sync_snapshot_from_engine(
     scanned_wallet: u32,
@@ -886,6 +881,14 @@ fn sync_snapshot_from_engine(
         scanned_blocks: i64::from(scanned),
         chain_tip: i64::from(tip),
     }
+}
+
+fn encode_address(
+    network: darkfi_sdk::crypto::keypair::Network,
+    pubkey: darkfi_sdk::crypto::PublicKey,
+) -> String {
+    let address: Address = StandardAddress::from_public(network, pubkey).into();
+    address.to_string()
 }
 
 /// Opaque handle for an on-device `Drk` session (upstream `bin/drk/src/lib.rs`).
@@ -1147,46 +1150,52 @@ impl DarkfiWalletHandle {
         self.sync_engine.strict_omr_only()
     }
 
-    pub fn confirmed_balance_atomic(&self) -> ResultWallet<i64> {
-        let drk = self.drk.clone();
-        let balances = block_on(async move {
-            let drk = drk.read().await;
-            drk.money_balance().await.map_err(|e| e.to_string())
+    /// Run `f` under the wallet's shared read lock.
+    fn with_drk<T>(&self, f: impl AsyncFnOnce(&Drk) -> Result<T, String>) -> ResultWallet<T> {
+        block_on(async {
+            let drk = self.drk.read().await;
+            f(&drk).await
         })
-        .map_err(DarkfiWalletNativeError::native)?;
+        .map_err(DarkfiWalletNativeError::native)
+    }
 
+    /// Run `f` under the wallet's exclusive lock. Coin selection, spend
+    /// marking and key generation must not race background sync inserts.
+    fn with_drk_mut<T>(&self, f: impl AsyncFnOnce(&Drk) -> Result<T, String>) -> ResultWallet<T> {
+        block_on(async {
+            let drk = self.drk.write().await;
+            f(&drk).await
+        })
+        .map_err(DarkfiWalletNativeError::native)
+    }
+
+    /// Pooled lightwalletd client on the wallet's route and TLS pins.
+    fn lwd(&self) -> crate::lightwallet_client::LightwalletClient {
+        self.sync_engine.lightwallet_client()
+    }
+
+    pub fn confirmed_balance_atomic(&self) -> ResultWallet<i64> {
+        let balances =
+            self.with_drk(async |drk| drk.money_balance().await.map_err(|e| e.to_string()))?;
         let dark_id = darkfi_money_contract::model::DARK_TOKEN_ID.to_string();
         let total = balances.get(&dark_id).copied().unwrap_or(0);
         Ok(i64::try_from(total).unwrap_or(i64::MAX))
     }
 
     pub fn primary_deposit_address(&self) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let address = block_on(async move {
-            let drk = drk.read().await;
+        self.with_drk(async |drk| {
             let pubkey = drk.default_address().await.map_err(|e| e.to_string())?;
-            let network = drk.network;
-            let address: Address = StandardAddress::from_public(network, pubkey).into();
-            Ok::<String, String>(address.to_string())
+            Ok(encode_address(drk.network, pubkey))
         })
-        .map_err(DarkfiWalletNativeError::native)?;
-
-        Ok(address)
     }
 
-    pub fn refresh_now(&self) -> ResultWallet<DrkSyncSnapshot> {
-        // SECURITY (S9): never call darkfid `scan_blocks` from the production
-        // mobile path — that reveals block interest to the full node.
-        // Background lightwalletd sync owns scanning; this returns a snapshot.
-        self.sync_snapshot()
-    }
-
+    /// Block scan progress from the sync engine.
+    ///
+    /// Never touches Drk/Fjall: the sync thread already runs inside a
+    /// long-lived `block_on`, and a UI poller reading Fjall concurrently
+    /// crashed (SIGSEGV, null deref at 0x18). Never calls darkfid
+    /// `scan_blocks` either (S9: that reveals block interest to the node).
     pub fn sync_snapshot(&self) -> ResultWallet<DrkSyncSnapshot> {
-        // Do not touch Drk/Fjall here (no smol::block_on, no get_last_scanned_block).
-        // The background sync thread already runs inside a long-lived block_on;
-        // the Android progress poller calling sync_snapshot raced into SIGSEGV
-        // (null deref at fault addr 0x18) inside that Fjall read. SyncEngine
-        // heights are updated by the sync thread and are authoritative for UI.
         Ok(sync_snapshot_from_engine(0, &self.sync_engine))
     }
 
@@ -1197,26 +1206,20 @@ impl DarkfiWalletHandle {
         token_id: Option<String>,
         payment_memo: Option<String>,
     ) -> ResultWallet<Vec<u8>> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
+        let lwd = self.lwd();
         let experimental_unifomr = self.sync_engine.strict_omr_only();
-        block_on(async move {
-            // Exclusive lock while building (coin selection / note construction).
-            let drk = drk.write().await;
+        self.with_drk_mut(async |drk| {
             transactions::build_transfer(
-                &drk,
+                drk,
                 &recipient_address,
                 &amount,
                 token_id.as_deref(),
                 payment_memo.as_deref(),
-                Some(&lw_url),
-                tls_pin,
+                &lwd,
                 experimental_unifomr,
             )
             .await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn estimate_transfer_fee(
@@ -1226,23 +1229,16 @@ impl DarkfiWalletHandle {
         token_id: Option<String>,
         payment_memo: Option<String>,
     ) -> ResultWallet<i64> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
+        self.with_drk(async |drk| {
             transactions::estimate_transfer_fee(
-                &drk,
+                drk,
                 &recipient_address,
                 &amount,
                 token_id.as_deref(),
                 payment_memo.as_deref(),
-                Some(&lw_url),
-                tls_pin,
             )
             .await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn broadcast_transfer(
@@ -1251,114 +1247,62 @@ impl DarkfiWalletHandle {
         payment_memo: Option<String>,
         recipient_address: Option<String>,
     ) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            // Exclusive lock: spend marking must not race sync coin inserts.
-            let drk = drk.write().await;
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
             transactions::broadcast_transfer(
-                &drk,
+                drk,
                 &tx_bytes,
                 payment_memo.as_deref(),
                 recipient_address.as_deref(),
-                Some(&lw_url),
-                tls_pin,
+                &lwd,
             )
             .await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn transaction_payment_memo(&self, tx_hash: String) -> ResultWallet<Option<String>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            transactions::get_transaction_memo(&drk, &tx_hash).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| transactions::get_transaction_memo(drk, &tx_hash).await)
     }
 
     pub fn list_transactions(&self) -> ResultWallet<Vec<DrkTransactionRecord>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            transactions::list_transaction_history(&drk).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| transactions::list_transaction_history(drk).await)
     }
 
     pub fn list_token_balances(&self) -> ResultWallet<Vec<DrkTokenBalance>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            tokens::list_token_balances(&drk).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| tokens::list_token_balances(drk).await)
     }
 
     pub fn transaction_recipient(&self, tx_hash: String) -> ResultWallet<Option<String>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            transactions::get_transaction_recipient(&drk, &tx_hash).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| transactions::get_transaction_recipient(drk, &tx_hash).await)
     }
 
     pub fn generate_new_address(&self) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.write().await;
-            crate::bootstrap::generate_hd_address(&drk).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk_mut(async |drk| crate::bootstrap::generate_hd_address(drk).await)
     }
 
     pub fn list_addresses(&self) -> ResultWallet<Vec<String>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
+        self.with_drk(async |drk| {
             let addrs = drk.addresses().await.map_err(|e| e.to_string())?;
-            let network = drk.network;
-            let mut res = Vec::new();
-            for (_, pubkey, _, _) in addrs {
-                let address: Address = StandardAddress::from_public(network, pubkey).into();
-                res.push(address.to_string());
-            }
-            Ok::<Vec<String>, String>(res)
+            Ok(addrs
+                .into_iter()
+                .map(|(_, pubkey, _, _)| encode_address(drk.network, pubkey))
+                .collect())
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn list_daos(&self) -> ResultWallet<Vec<DrkDaoSummary>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::list_daos(&drk).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::list_daos(drk).await)
     }
 
     pub fn list_proposals(
         &self,
         dao_name: Option<String>,
     ) -> ResultWallet<Vec<DrkDaoProposalSummary>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::list_proposals(&drk, dao_name).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::list_proposals(drk, dao_name).await)
     }
 
     pub fn get_proposal(&self, proposal_bulla_b58: String) -> ResultWallet<DrkDaoProposalDetail> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::get_proposal(&drk, &proposal_bulla_b58).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::get_proposal(drk, &proposal_bulla_b58).await)
     }
 
     pub fn dao_propose_transfer(
@@ -1369,55 +1313,35 @@ impl DarkfiWalletHandle {
         token_id: Option<String>,
         recipient_address: String,
     ) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
             dao::propose_transfer(
-                &drk,
+                drk,
                 &dao_name,
                 duration_blockwindows,
                 &amount,
                 token_id.as_deref(),
                 &recipient_address,
-                Some(&lw_url),
-                tls_pin,
+                &lwd,
             )
             .await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn dao_vote(&self, proposal_bulla_b58: String, vote_yes: bool) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::vote_on_proposal(&drk, &proposal_bulla_b58, vote_yes, Some(&lw_url), tls_pin).await
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
+            dao::vote_on_proposal(drk, &proposal_bulla_b58, vote_yes, &lwd).await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn dao_exec(&self, proposal_bulla_b58: String) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::exec_proposal(&drk, &proposal_bulla_b58, Some(&lw_url), tls_pin).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| dao::exec_proposal(drk, &proposal_bulla_b58, &lwd).await)
     }
 
     pub fn dao_treasury(&self, dao_name: String) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::treasury_lines(&drk, &dao_name).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::treasury_lines(drk, &dao_name).await)
     }
 
     pub fn dao_create(
@@ -1429,25 +1353,20 @@ impl DarkfiWalletHandle {
         approval_ratio: f64,
         gov_token_id: String,
     ) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
             dao::create_dao(
-                &drk,
+                drk,
                 &name,
                 &proposer_limit,
                 &quorum,
                 &early_exec_quorum,
                 approval_ratio,
                 &gov_token_id,
-                Some(&lw_url),
-                tls_pin,
+                &lwd,
             )
             .await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn dao_fund(
@@ -1456,49 +1375,22 @@ impl DarkfiWalletHandle {
         amount: String,
         token_id: Option<String>,
     ) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::fund_dao(
-                &drk,
-                &dao_name,
-                &amount,
-                token_id.as_deref(),
-                Some(&lw_url),
-                tls_pin,
-            )
-            .await
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
+            dao::fund_dao(drk, &dao_name, &amount, token_id.as_deref(), &lwd).await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn dao_export_role(&self, dao_name: String, role: String) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::export_role(&drk, &dao_name, &role).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::export_role(drk, &dao_name, &role).await)
     }
 
     pub fn dao_import(&self, name: String, toml: String) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::import_dao_toml(&drk, &name, &toml).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk_mut(async |drk| dao::import_dao_toml(drk, &name, &toml).await)
     }
 
     pub fn token_generate(&self, alias: Option<String>) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::generate_token(&drk, alias.as_deref()).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk_mut(async |drk| dao::generate_token(drk, alias.as_deref()).await)
     }
 
     pub fn token_mint(
@@ -1507,42 +1399,19 @@ impl DarkfiWalletHandle {
         amount: String,
         recipient_address: String,
     ) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::mint_token(
-                &drk,
-                &token_id,
-                &amount,
-                &recipient_address,
-                Some(&lw_url),
-                tls_pin,
-            )
-            .await
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| {
+            dao::mint_token(drk, &token_id, &amount, &recipient_address, &lwd).await
         })
-        .map_err(DarkfiWalletNativeError::native)
     }
 
     pub fn token_freeze(&self, token_id: String) -> ResultWallet<String> {
-        let drk = self.drk.clone();
-        let lw_url = self.sync_engine.server_url();
-        let tls_pin = self.sync_engine.tls_pin();
-        block_on(async move {
-            let drk = drk.write().await;
-            dao::freeze_token(&drk, &token_id, Some(&lw_url), tls_pin).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        let lwd = self.lwd();
+        self.with_drk_mut(async |drk| dao::freeze_token(drk, &token_id, &lwd).await)
     }
 
     pub fn list_mint_authorities(&self) -> ResultWallet<Vec<DrkMintAuthority>> {
-        let drk = self.drk.clone();
-        block_on(async move {
-            let drk = drk.read().await;
-            dao::list_mint_authorities(&drk).await
-        })
-        .map_err(DarkfiWalletNativeError::native)
+        self.with_drk(async |drk| dao::list_mint_authorities(drk).await)
     }
 
     /// Register a callback for chain reorganization events.
@@ -1992,7 +1861,6 @@ mod tests {
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0], [0xAA; 32]);
         assert_eq!(pins[1], [0xBB; 32]);
-        assert_eq!(parse_tls_pin(Some(&bytes)).unwrap(), Some([0xAA; 32]));
     }
 
     #[test]

@@ -11,61 +11,67 @@ impl LightwalletClient {
     /// Chain tip requests allowed per minute before client-side throttling.
     pub const CHAIN_TIP_RATE_LIMIT_PER_MIN: u32 = 12;
 
-    /// Create a new client targeting the given gRPC endpoint.
+    /// Create an unpinned client targeting the given gRPC endpoint.
     ///
     /// The endpoint should be a URL like `http://127.0.0.1:9067`,
     /// `https://lightwallet.example.com:9067`, or Android Tor form
-    /// `socks5://proxy_host:proxy_port/dest_host:dest_port`.
+    /// `socks5://proxy_host:proxy_port/dest_host:dest_port`. Remote HTTPS
+    /// needs a pin at connect time, so production callers use
+    /// [`Self::from_endpoint_and_pins`].
     pub fn new(endpoint: &str) -> Self {
-        let parsed = parse_lightwallet_endpoint(endpoint);
-        let socks5_proxy = parsed
-            .socks5_proxy
-            .or_else(|| default_socks5_proxy_for(&parsed.grpc_url));
-        Self {
-            endpoint: parsed.grpc_url,
-            connect_timeout: if socks5_proxy.is_some() {
-                Duration::from_secs(60)
-            } else {
-                Duration::from_secs(10)
-            },
-            // Generous ceiling for UnifOMR v2 detection-key upload (~30 MiB) and
-            // streaming Batch PIR over Tor/Nym mixnet circuits.
-            request_timeout: Duration::from_secs(1800),
-            tls_pins: Vec::new(),
-            socks5_proxy,
-            require_https_over_socks: true,
-            channel: Arc::new(tokio::sync::Mutex::new(None)),
-            metrics: Arc::new(RpcMetrics::default()),
-            omr_limiter: Arc::new(SlidingWindowLimiter::new(
-                Self::OMR_RATE_LIMIT_PER_MIN,
-                Duration::from_secs(60),
-            )),
-            chain_tip_limiter: Arc::new(SlidingWindowLimiter::new(
-                Self::CHAIN_TIP_RATE_LIMIT_PER_MIN,
-                Duration::from_secs(60),
-            )),
-        }
+        Self::build(endpoint, Vec::new(), None)
     }
 
-    /// Create a new client with TLS certificate pinning.
+    /// Create a client that accepts any of `pins`: SHA-256 hashes of the
+    /// server's **leaf certificate DER** (not SPKI). Passing the current and
+    /// previous pin keeps clients working across a certificate rotation.
     ///
-    /// PRIVACY: Certificate pinning prevents MITM attacks where an attacker
-    /// could intercept the lightwalletd connection and observe block range
-    /// requests, detection keys, or transaction submissions.
-    ///
-    /// The `pin_sha256` is the SHA-256 of the server's **leaf certificate DER**
-    /// (not SPKI). Production hosts must use `new_with_tls_pin`.
+    /// PRIVACY: pinning stops a MITM from observing block range requests,
+    /// detection keys, or transaction submissions.
+    pub fn new_with_tls_pins(endpoint: &str, pins: Vec<[u8; 32]>) -> Self {
+        Self::build(endpoint, pins, None)
+    }
+
+    /// Single-pin convenience for [`Self::new_with_tls_pins`].
     pub fn new_with_tls_pin(endpoint: &str, pin_sha256: [u8; 32]) -> Self {
         Self::new_with_tls_pins(endpoint, vec![pin_sha256])
     }
 
-    /// Pin current and previous leaf-cert hashes so a lightwalletd cert
-    /// rotation does not brick clients during the overlap window.
-    pub fn new_with_tls_pins(endpoint: &str, pins: Vec<[u8; 32]>) -> Self {
+    /// Construct from endpoint + optional single pin (S8).
+    pub fn from_endpoint_and_pin(endpoint: &str, pin: Option<[u8; 32]>) -> Self {
+        Self::from_endpoint_and_pins(endpoint, pin.as_slice())
+    }
+
+    /// Production constructor. When the endpoint's full pin list was
+    /// registered with [`remember_tls_pins`], `pins` are merged into it and the
+    /// client shares one pooled gRPC channel, metrics and rate limiters with
+    /// every other client for the same endpoint, pins and SOCKS route.
+    /// Otherwise (unit tests) it returns a fresh, unpooled client.
+    pub fn from_endpoint_and_pins(endpoint: &str, pins: &[[u8; 32]]) -> Self {
+        let Some(remembered) = remembered_pins(endpoint) else {
+            return Self::new_with_tls_pins(endpoint, pins.to_vec());
+        };
+        let pins = merge_pins(&remembered, pins);
         let parsed = parse_lightwallet_endpoint(endpoint);
         let socks5_proxy = parsed
             .socks5_proxy
             .or_else(|| default_socks5_proxy_for(&parsed.grpc_url));
+        let key = pool_key(&parsed.grpc_url, &pins, &socks5_proxy);
+        let shared = client_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(SharedDial::new)
+            .clone();
+        Self::build(endpoint, pins, Some(shared))
+    }
+
+    fn build(endpoint: &str, tls_pins: Vec<[u8; 32]>, shared: Option<SharedDial>) -> Self {
+        let parsed = parse_lightwallet_endpoint(endpoint);
+        let socks5_proxy = parsed
+            .socks5_proxy
+            .or_else(|| default_socks5_proxy_for(&parsed.grpc_url));
+        let shared = shared.unwrap_or_else(SharedDial::new);
         Self {
             endpoint: parsed.grpc_url,
             connect_timeout: if socks5_proxy.is_some() {
@@ -76,19 +82,13 @@ impl LightwalletClient {
             // Generous ceiling for UnifOMR v2 detection-key upload (~30 MiB) and
             // streaming Batch PIR over Tor/Nym mixnet circuits.
             request_timeout: Duration::from_secs(1800),
-            tls_pins: pins,
+            tls_pins,
             socks5_proxy,
             require_https_over_socks: true,
-            channel: Arc::new(tokio::sync::Mutex::new(None)),
-            metrics: Arc::new(RpcMetrics::default()),
-            omr_limiter: Arc::new(SlidingWindowLimiter::new(
-                Self::OMR_RATE_LIMIT_PER_MIN,
-                Duration::from_secs(60),
-            )),
-            chain_tip_limiter: Arc::new(SlidingWindowLimiter::new(
-                Self::CHAIN_TIP_RATE_LIMIT_PER_MIN,
-                Duration::from_secs(60),
-            )),
+            channel: shared.channel,
+            metrics: shared.metrics,
+            omr_limiter: shared.omr_limiter,
+            chain_tip_limiter: shared.chain_tip_limiter,
         }
     }
 
@@ -105,67 +105,9 @@ impl LightwalletClient {
         self
     }
 
-    /// Construct from endpoint + optional pin (S8). Remote HTTPS requires a pin
-    /// at connect time via `enforce_transport_policy`.
-    pub fn from_endpoint_and_pin(endpoint: &str, pin: Option<[u8; 32]>) -> Self {
-        match pin {
-            Some(p) => Self::from_endpoint_and_pins(endpoint, &[p]),
-            None => Self::from_endpoint_and_pins(endpoint, &[]),
-        }
-    }
-
-    pub fn from_endpoint_and_pins(endpoint: &str, pins: &[[u8; 32]]) -> Self {
-        let pins = match remembered_pins(endpoint) {
-            Some(full) => merge_pins(&full, pins),
-            None => {
-                return if pins.is_empty() {
-                    Self::new(endpoint)
-                } else {
-                    Self::new_with_tls_pins(endpoint, pins.to_vec())
-                };
-            }
-        };
-        let parsed = parse_lightwallet_endpoint(endpoint);
-        let socks5_proxy = parsed
-            .socks5_proxy
-            .or_else(|| default_socks5_proxy_for(&parsed.grpc_url));
-        let key = pool_key(&parsed.grpc_url, &pins, &socks5_proxy);
-        let shared = {
-            let mut pool = match client_pool().lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            pool.entry(key)
-                .or_insert_with(|| SharedDial {
-                    channel: Arc::new(tokio::sync::Mutex::new(None)),
-                    metrics: Arc::new(RpcMetrics::default()),
-                    omr_limiter: Arc::new(SlidingWindowLimiter::new(
-                        Self::OMR_RATE_LIMIT_PER_MIN,
-                        Duration::from_secs(60),
-                    )),
-                    chain_tip_limiter: Arc::new(SlidingWindowLimiter::new(
-                        Self::CHAIN_TIP_RATE_LIMIT_PER_MIN,
-                        Duration::from_secs(60),
-                    )),
-                })
-                .clone()
-        };
-        Self {
-            endpoint: parsed.grpc_url,
-            connect_timeout: if socks5_proxy.is_some() {
-                Duration::from_secs(60)
-            } else {
-                Duration::from_secs(10)
-            },
-            request_timeout: Duration::from_secs(1800),
-            tls_pins: pins,
-            socks5_proxy,
-            require_https_over_socks: true,
-            channel: shared.channel,
-            metrics: shared.metrics,
-            omr_limiter: shared.omr_limiter,
-            chain_tip_limiter: shared.chain_tip_limiter,
-        }
+    /// Normalized gRPC endpoint this client dials (SOCKS form already unwrapped).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     /// Check if TLS certificate pinning is configured.
