@@ -64,7 +64,10 @@ pub(super) struct DmContactBoxes {
     their_public: [u8; 32],
     saltbox: crypto_box::ChaChaBox,
     self_saltbox: crypto_box::ChaChaBox,
-    ratchet_capable: AtomicBool,
+    /// ML-KEM-768 key from the contact's signed card. Present: a Nighthawk
+    /// contact, and every DM goes through the post-quantum Double Ratchet.
+    /// Absent: a stock DarkIRC contact, plain saltbox DMs.
+    their_pq: Option<Vec<u8>>,
     ratchet: Mutex<Option<crate::ratchet::RatchetSession>>,
 }
 
@@ -75,11 +78,11 @@ impl Drop for DmContactBoxes {
 }
 
 /// Validate and register a DM contact in memory.
-pub(super) fn register_dm_contact_with_ratchet(
+fn register_dm_contact_inner(
     nick: &str,
     my_secret: &[u8],
     their_public: &[u8],
-    ratchet_capable: bool,
+    their_pq: Option<&[u8]>,
 ) -> Result<(), String> {
     let clean_nick = nick.trim();
     if clean_nick.is_empty() {
@@ -94,13 +97,13 @@ pub(super) fn register_dm_contact_with_ratchet(
     let their_arr: [u8; 32] = their_public
         .try_into()
         .map_err(|_| format!("invalid DM public key length: {}", their_public.len()))?;
+    if their_pq.is_some_and(|key| !blackhawk_pq::dm::is_valid_public_key(key)) {
+        return Err("invalid ML-KEM-768 contact key".into());
+    }
     let mut secret_zero = Zeroizing::new(secret_arr);
     let my_sk = crypto_box::SecretKey::from(*secret_zero);
     let their_pk = crypto_box::PublicKey::from_slice(their_public).map_err(|e| e.to_string())?;
     let my_pk = my_sk.public_key();
-    let ratchet_persisted = current_datastore_path().is_some_and(|dir| {
-        crate::ratchet::ratchet_state_path(&dir, &secret_zero, &their_arr).exists()
-    });
     let mut contacts = DM_CONTACTS.write().map_err(|e| e.to_string())?;
     let existing_key = if contacts.contains_key(clean_nick) {
         Some(clean_nick.to_string())
@@ -110,13 +113,13 @@ pub(super) fn register_dm_contact_with_ratchet(
             .find(|k| k.eq_ignore_ascii_case(clean_nick))
             .cloned()
     };
-    // Preserve active RatchetSession and auto-upgrade flag when re-registering the same contact keys.
+    // Re-registering the same keys keeps the live ratchet session.
     if let Some(ref key) = existing_key {
         if let Some(existing) = contacts.get(key) {
-            if *existing.my_secret == *secret_zero && existing.their_public == their_arr {
-                if ratchet_capable || ratchet_persisted {
-                    existing.ratchet_capable.store(true, Ordering::Release);
-                }
+            if *existing.my_secret == *secret_zero
+                && existing.their_public == their_arr
+                && existing.their_pq.as_deref() == their_pq
+            {
                 if key != clean_nick {
                     if let Some(moved) = contacts.remove(key) {
                         contacts.insert(clean_nick.to_string(), moved);
@@ -141,7 +144,7 @@ pub(super) fn register_dm_contact_with_ratchet(
         their_public: their_arr,
         saltbox: crypto_box::ChaChaBox::new(&their_pk, &my_sk),
         self_saltbox: crypto_box::ChaChaBox::new(&my_pk, &my_sk),
-        ratchet_capable: AtomicBool::new(ratchet_capable || ratchet_persisted),
+        their_pq: their_pq.map(<[u8]>::to_vec),
         ratchet: Mutex::new(None),
     };
     secret_zero.zeroize();
@@ -149,34 +152,21 @@ pub(super) fn register_dm_contact_with_ratchet(
     Ok(())
 }
 
-/// Register a DM contact in memory for UniFFI callers (never touches disk).
-/// The error names the failure (empty nick, bad key length) and does not include key bytes.
+/// Register a DM contact in memory (never touches disk). Pass the ML-KEM-768
+/// key from a Nighthawk contact's signed card to use the post-quantum Double
+/// Ratchet; pass `None` for a stock DarkIRC contact (plain saltbox DMs).
+/// The error names the failure and never includes key bytes.
 pub fn register_dm_contact(
     nick: String,
     mut my_secret: Vec<u8>,
     their_public: Vec<u8>,
+    their_pq_public: Option<Vec<u8>>,
 ) -> Result<(), crate::DarkfiWalletNativeError> {
-    let result = register_dm_contact_with_ratchet(&nick, &my_secret, &their_public, false);
+    let result =
+        register_dm_contact_inner(&nick, &my_secret, &their_public, their_pq_public.as_deref());
     my_secret.zeroize();
     result.map_err(|e| {
         tracing::warn!(target: "darkirc", "register_dm_contact skipped: {e}");
-        crate::DarkfiWalletNativeError::CryptoError(e)
-    })
-}
-
-/// Register a DM contact with explicit Nighthawk Double Ratchet opt-in (`&dr=1`).
-/// Stock upstream `darkirc` contacts keep `ratchet_capable = false` until upgraded by an incoming `NHDR1:` message.
-pub fn register_dm_contact_ex(
-    nick: String,
-    mut my_secret: Vec<u8>,
-    their_public: Vec<u8>,
-    ratchet_capable: bool,
-) -> Result<(), crate::DarkfiWalletNativeError> {
-    let result =
-        register_dm_contact_with_ratchet(&nick, &my_secret, &their_public, ratchet_capable);
-    my_secret.zeroize();
-    result.map_err(|e| {
-        tracing::warn!(target: "darkirc", "register_dm_contact_ex skipped: {e}");
         crate::DarkfiWalletNativeError::CryptoError(e)
     })
 }
@@ -253,7 +243,10 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
         // cannot fake a delivery acknowledgement.
         let via_ratchet = outer_text.starts_with(crate::ratchet::NHDR_PREFIX);
         let final_msg = if via_ratchet {
-            contact.ratchet_capable.store(true, Ordering::Release);
+            // Only a contact whose card gave us an ML-KEM key has a ratchet.
+            let Some(their_pq) = contact.their_pq.as_deref() else {
+                continue;
+            };
             let dir = current_datastore_path();
             if outgoing {
                 match crate::ratchet::lookup_outgoing_echo(
@@ -275,6 +268,7 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
                         dir.as_deref(),
                         &contact.my_secret,
                         &contact.their_public,
+                        their_pq,
                     ) {
                         Ok(s) => *guard = Some(s),
                         Err(_) => continue,
@@ -299,13 +293,9 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
                 }
                 String::from_utf8_lossy(&pt).into_owned()
             }
-        } else if contact.ratchet_capable.load(Ordering::Acquire)
-            || current_datastore_path().is_some_and(|d| {
-                crate::ratchet::ratchet_state_path(&d, &contact.my_secret, &contact.their_public)
-                    .exists()
-            })
-        {
-            // Prevent downgrade to static saltbox once Double Ratchet is active for this contact.
+        } else if contact.their_pq.is_some() {
+            // A Nighthawk contact only speaks through the ratchet: refuse a
+            // downgrade to static saltbox.
             continue;
         } else {
             outer_text
@@ -375,11 +365,7 @@ pub(super) fn dm_contact_uses_ratchet(channel: &str) -> bool {
     }) else {
         return false;
     };
-    contact.ratchet_capable.load(Ordering::Acquire)
-        || current_datastore_path().is_some_and(|d| {
-            crate::ratchet::ratchet_state_path(&d, &contact.my_secret, &contact.their_public)
-                .exists()
-        })
+    contact.their_pq.is_some()
 }
 
 /// Encrypt channel, nick, and message for DMs exactly as upstream `try_encrypt`.
@@ -409,17 +395,7 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
     };
     let canonical_channel = canonical_name.clone();
     let dir = current_datastore_path();
-    let ratchet_enabled = contact.ratchet_capable.load(Ordering::Acquire)
-        || dir.as_deref().is_some_and(|d| {
-            let exists =
-                crate::ratchet::ratchet_state_path(d, &contact.my_secret, &contact.their_public)
-                    .exists();
-            if exists {
-                contact.ratchet_capable.store(true, Ordering::Release);
-            }
-            exists
-        });
-    let payload_for_saltbox = if ratchet_enabled {
+    let payload_for_saltbox = if let Some(their_pq) = contact.their_pq.as_deref() {
         let mut guard = contact
             .ratchet
             .lock()
@@ -429,6 +405,7 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
                 dir.as_deref(),
                 &contact.my_secret,
                 &contact.their_public,
+                their_pq,
             )?;
             *guard = Some(sess);
         }

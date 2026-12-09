@@ -17,9 +17,17 @@ use rand::RngCore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NHDR_PREFIX: &str = "NHDR1:";
-/// Version 2 pads every plaintext ([`pad`]); version 1 sent lengths in the clear.
-const HEADER_VERSION: u8 = 2;
+/// Version 3: every session is post-quantum (ML-KEM-768 + X25519) and every
+/// plaintext is padded ([`pad`]). Versions 1 and 2 are rejected.
+const HEADER_VERSION: u8 = 3;
 const FLAG_INIT: u8 = 0x01;
+/// The sender's ML-KEM-768 ciphertext follows the header (and is authenticated
+/// with it): on every init message, and on the initiator's messages until it
+/// hears from the responder after the first DH step.
+const FLAG_PQ_CT: u8 = 0x02;
+const PQ_CT_LEN: usize = blackhawk_pq::dm::CIPHERTEXT_LEN;
+const PQ_INIT_LABEL: &[u8] = b"NH-DR-PQ-Init-v1";
+const PQ_ROOT_LABEL: &[u8] = b"NH-DR-PQ-Root-v1";
 const HEADER_LEN: usize = 1 + 1 + 32 + 4 + 4; // ver(1) + flags(1) + dh_pub(32) + pn(4) + n(4)
 /// Skipped message keys kept per session, oldest evicted first (libsignal's
 /// `MAX_MESSAGE_KEYS`). It must hold a whole [`MAX_FAST_FORWARD`] gap: live relay
@@ -73,6 +81,27 @@ struct SkippedEntry {
     key: [u8; 32],
 }
 
+/// Mix a post-quantum shared secret into a chain or root key.
+fn pq_mix(key: &[u8; 32], shared: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(label);
+    h.update(shared);
+    *h.finalize().as_bytes()
+}
+
+/// The post-quantum half of a session. Each side encapsulates to the other's
+/// ML-KEM-768 card key at init: its secret keys this side's init send chain,
+/// and the initiator's also keys the root, so every later key depends on it.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct PqState {
+    /// Our X25519 DM secret: the ML-KEM decapsulation key is derived from it.
+    my_dm_secret: [u8; 32],
+    /// The ciphertext we attach until the contact has it.
+    my_ct: [u8; PQ_CT_LEN],
+    /// We have decapsulated the contact's ciphertext.
+    peer_seen: bool,
+}
+
 /// Persistent per-contact Double Ratchet session state.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct RatchetSession {
@@ -90,6 +119,7 @@ pub struct RatchetSession {
     ns: u32,
     nr: u32,
     pn: u32,
+    pq: PqState,
     #[zeroize(skip)]
     skipped: VecDeque<SkippedEntry>,
     #[zeroize(skip)]
@@ -188,8 +218,13 @@ fn aead_open(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8
 }
 
 impl RatchetSession {
-    /// Initialize a fresh Double Ratchet session from a contact's static X25519 keys.
-    pub fn init(my_secret: &[u8; 32], their_public: &[u8; 32]) -> Result<Self, String> {
+    /// Initialize a fresh session from a contact's static X25519 key and the
+    /// ML-KEM-768 key from their signed card.
+    pub fn init(
+        my_secret: &[u8; 32],
+        their_public: &[u8; 32],
+        their_pq_public: &[u8],
+    ) -> Result<Self, String> {
         let my_sk = SecretKey::from(*my_secret);
         let my_pub = my_sk.public_key().to_bytes();
         let base = dh_shared(my_secret, their_public)?;
@@ -217,12 +252,24 @@ impl RatchetSession {
         h_recv.update(&my_pub);
         let init_recv_ck = *h_recv.finalize().as_bytes();
 
+        // Post-quantum: our encapsulation keys our send chain, and as initiator
+        // the root too. The contact mixes the same secret in when our ciphertext
+        // arrives.
+        let is_initiator = my_pub <= *their_public;
+        let (my_ct, pq_shared) = blackhawk_pq::dm::encapsulate(their_pq_public)?;
+        let init_send_ck = pq_mix(&init_send_ck, &pq_shared, PQ_INIT_LABEL);
+        let root_key = if is_initiator {
+            pq_mix(&root_key, &pq_shared, PQ_ROOT_LABEL)
+        } else {
+            root_key
+        };
+
         let eph = SecretKey::generate(&mut rand::rngs::OsRng);
         let dhs_public = eph.public_key().to_bytes();
         let dhs_secret = eph.to_bytes();
 
         Ok(Self {
-            is_initiator: my_pub <= *their_public,
+            is_initiator,
             root_key,
             dhs_secret,
             dhs_public,
@@ -236,6 +283,11 @@ impl RatchetSession {
             ns: 0,
             nr: 0,
             pn: 0,
+            pq: PqState {
+                my_dm_secret: *my_secret,
+                my_ct,
+                peer_seen: false,
+            },
             skipped: VecDeque::new(),
             skipped_index: HashMap::new(),
         })
@@ -297,16 +349,20 @@ impl RatchetSession {
             (FLAG_INIT, self.dhs_public, 0u32, cur_n, Zeroizing::new(mk))
         };
 
-        let mut header = [0u8; HEADER_LEN];
-        header[0] = HEADER_VERSION;
-        header[1] = flags;
-        header[2..34].copy_from_slice(&dh_pub);
-        header[34..38].copy_from_slice(&pn.to_be_bytes());
-        header[38..42].copy_from_slice(&n.to_be_bytes());
+        let attach_ct = flags == FLAG_INIT || (self.is_initiator && self.ckr.is_none());
+        let flags = if attach_ct { flags | FLAG_PQ_CT } else { flags };
+        let mut aad = Vec::with_capacity(HEADER_LEN + PQ_CT_LEN);
+        aad.push(HEADER_VERSION);
+        aad.push(flags);
+        aad.extend_from_slice(&dh_pub);
+        aad.extend_from_slice(&pn.to_be_bytes());
+        aad.extend_from_slice(&n.to_be_bytes());
+        if attach_ct {
+            aad.extend_from_slice(&self.pq.my_ct);
+        }
 
-        let sealed = aead_seal(&msg_key, &pad(plaintext)?, &header)?;
-        let mut wire = Vec::with_capacity(HEADER_LEN + sealed.len());
-        wire.extend_from_slice(&header);
+        let sealed = aead_seal(&msg_key, &pad(plaintext)?, &aad)?;
+        let mut wire = aad;
         wire.extend_from_slice(&sealed);
         Ok(format!(
             "{NHDR_PREFIX}{}",
@@ -333,19 +389,67 @@ impl RatchetSession {
             return Err(format!("unsupported NHDR version {}", header[0]));
         }
         let flags = header[1];
-        if (flags & !FLAG_INIT) != 0 {
+        if (flags & !(FLAG_INIT | FLAG_PQ_CT)) != 0 {
             return Err(format!("unsupported NHDR flags {flags:#04x}"));
         }
         let mut dh_pub = [0u8; 32];
         dh_pub.copy_from_slice(&header[2..34]);
         let pn = u32::from_be_bytes([header[34], header[35], header[36], header[37]]);
         let n = u32::from_be_bytes([header[38], header[39], header[40], header[41]]);
-        let body = &raw[HEADER_LEN..];
+        let has_ct = (flags & FLAG_PQ_CT) != 0;
+        let body_start = HEADER_LEN + if has_ct { PQ_CT_LEN } else { 0 };
+        if raw.len() < body_start + 24 + 16 {
+            return Err("NHDR1 payload too short".into());
+        }
+        let aad = &raw[..body_start];
+        let body = &raw[body_start..];
         let is_init = (flags & FLAG_INIT) != 0;
 
+        if !self.pq.peer_seen {
+            if has_ct {
+                // Absorb the contact's ciphertext on a copy, kept only if the
+                // message authenticates.
+                let mut next = self.clone();
+                next.absorb_peer_ct(&raw[HEADER_LEN..body_start])?;
+                let pt = next.open_message(is_init, dh_pub, pn, n, body, aad)?;
+                *self = next;
+                return Ok(pt);
+            }
+            // Init chains, and the responder's root, need the contact's secret.
+            if is_init || !self.is_initiator {
+                return Err("missing post-quantum ciphertext".into());
+            }
+        }
+        self.open_message(is_init, dh_pub, pn, n, body, aad)
+    }
+
+    /// Decapsulate the contact's ML-KEM ciphertext and mix it into the receive
+    /// init chain and, for the responder, the root.
+    fn absorb_peer_ct(&mut self, ct: &[u8]) -> Result<(), String> {
+        let shared =
+            blackhawk_pq::dm::DmKem::from_dm_secret(&self.pq.my_dm_secret).decapsulate(ct)?;
+        if let Some(ck) = self.init_recv_ck.as_mut() {
+            *ck = pq_mix(ck, &shared, PQ_INIT_LABEL);
+        }
+        if !self.is_initiator {
+            self.root_key = pq_mix(&self.root_key, &shared, PQ_ROOT_LABEL);
+        }
+        self.pq.peer_seen = true;
+        Ok(())
+    }
+
+    fn open_message(
+        &mut self,
+        is_init: bool,
+        dh_pub: [u8; 32],
+        pn: u32,
+        n: u32,
+        body: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
         // 1. Check bounded skipped-key cache first; consume key only after AEAD succeeds.
         if let Some(mk) = self.peek_skipped(&dh_pub, n, is_init) {
-            let pt = aead_open(&mk, body, header)?;
+            let pt = aead_open(&mk, body, aad)?;
             let _ = self.take_skipped(&dh_pub, n, is_init);
             return Ok(pt);
         }
@@ -369,7 +473,7 @@ impl RatchetSession {
                 cur_n += 1;
             }
             let (next_ck, mk) = kdf_ck(&ck);
-            let pt = aead_open(&mk, body, header)?;
+            let pt = aead_open(&mk, body, aad)?;
             // Commit state only after AEAD authentication succeeds.
             self.push_skipped_batch(
                 skipped_buf
@@ -421,7 +525,7 @@ impl RatchetSession {
                 cur_n += 1;
             }
             let (final_ckr, mk) = kdf_ck(&new_ckr);
-            let pt = aead_open(&mk, body, header)?;
+            let pt = aead_open(&mk, body, aad)?;
 
             // AEAD verified: commit DH ratchet state.
             let next_nr = cur_n
@@ -453,7 +557,7 @@ impl RatchetSession {
                 cur_n += 1;
             }
             let (next_ck, mk) = kdf_ck(&ck);
-            let pt = aead_open(&mk, body, header)?;
+            let pt = aead_open(&mk, body, aad)?;
             let next_nr = cur_n
                 .checked_add(1)
                 .ok_or_else(|| "ratchet recv overflow".to_string())?;
@@ -541,6 +645,9 @@ impl RatchetSession {
         buf.extend_from_slice(&self.ns.to_be_bytes());
         buf.extend_from_slice(&self.nr.to_be_bytes());
         buf.extend_from_slice(&self.pn.to_be_bytes());
+        buf.extend_from_slice(&self.pq.my_dm_secret);
+        buf.extend_from_slice(&self.pq.my_ct);
+        buf.push(u8::from(self.pq.peer_seen));
         let sk_len = (self.skipped.len().min(MAX_SKIP)) as u16;
         buf.extend_from_slice(&sk_len.to_be_bytes());
         for entry in self.skipped.iter().take(sk_len as usize) {
@@ -572,6 +679,13 @@ impl RatchetSession {
         let ns = read_u32(bytes, &mut off)?;
         let nr = read_u32(bytes, &mut off)?;
         let pn = read_u32(bytes, &mut off)?;
+        let my_dm_secret = read_32(bytes, &mut off)?;
+        let my_ct: [u8; PQ_CT_LEN] = bytes
+            .get(off..off + PQ_CT_LEN)
+            .and_then(|b| b.try_into().ok())
+            .ok_or("ratchet state truncated")?;
+        off += PQ_CT_LEN;
+        let peer_seen = read_u8(bytes, &mut off)? != 0;
         let sk_len = read_u16(bytes, &mut off)? as usize;
         if sk_len > MAX_SKIP {
             return Err("ratchet skipped count exceeds bound".into());
@@ -604,6 +718,11 @@ impl RatchetSession {
             ns,
             nr,
             pn,
+            pq: PqState {
+                my_dm_secret,
+                my_ct,
+                peer_seen,
+            },
             skipped,
             skipped_index: HashMap::new(),
         };
@@ -687,6 +806,7 @@ pub fn load_or_init_ratchet_session(
     dir: Option<&Path>,
     my_secret: &[u8; 32],
     their_public: &[u8; 32],
+    their_pq_public: &[u8],
 ) -> Result<RatchetSession, String> {
     if let Some(dir) = dir {
         let path = ratchet_state_path(dir, my_secret, their_public);
@@ -708,7 +828,7 @@ pub fn load_or_init_ratchet_session(
             }
         }
     }
-    RatchetSession::init(my_secret, their_public)
+    RatchetSession::init(my_secret, their_public, their_pq_public)
 }
 
 pub fn save_ratchet_session(
@@ -842,8 +962,8 @@ mod tests {
     #[test]
     fn every_message_up_to_the_darkirc_cap_has_the_same_wire_size() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         let short = alice.encrypt(b"k").unwrap();
         let full = alice.encrypt(&[b'x'; 512]).unwrap();
         let empty = alice.encrypt(b"").unwrap();
@@ -880,8 +1000,8 @@ mod tests {
     #[test]
     fn version_one_frames_are_rejected() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         let wire = alice.encrypt(b"hi").unwrap();
         let mut raw = bs58::decode(&wire[NHDR_PREFIX.len()..]).into_vec().unwrap();
         raw[0] = 1;
@@ -890,6 +1010,69 @@ mod tests {
             .decrypt(&v1)
             .unwrap_err()
             .contains("unsupported NHDR version"));
+    }
+
+    /// The contact's ML-KEM-768 card key, derived like `derive_nh_identity` does.
+    fn pq(dm_secret: &[u8; 32]) -> [u8; blackhawk_pq::dm::PUBLIC_KEY_LEN] {
+        blackhawk_pq::dm::DmKem::from_dm_secret(dm_secret).public_key()
+    }
+
+    fn raw(wire: &str) -> Vec<u8> {
+        bs58::decode(&wire[NHDR_PREFIX.len()..]).into_vec().unwrap()
+    }
+
+    fn wire(raw: &[u8]) -> String {
+        format!("{NHDR_PREFIX}{}", bs58::encode(raw).into_string())
+    }
+
+    #[test]
+    fn early_messages_carry_the_kem_ciphertext_and_need_it() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
+        let first = alice.encrypt(b"hi").unwrap();
+        let first_raw = raw(&first);
+        assert_ne!(
+            first_raw[1] & FLAG_PQ_CT,
+            0,
+            "init messages carry the ciphertext"
+        );
+
+        // Stripping the ciphertext (and its flag) leaves an init message Bob must refuse.
+        let mut stripped = first_raw[..HEADER_LEN].to_vec();
+        stripped[1] &= !FLAG_PQ_CT;
+        stripped.extend_from_slice(&first_raw[HEADER_LEN + PQ_CT_LEN..]);
+        assert!(bob.clone().decrypt(&wire(&stripped)).is_err());
+
+        // A tampered ciphertext fails authentication and leaves Bob's state untouched.
+        let mut tampered = first_raw.clone();
+        tampered[HEADER_LEN + 5] ^= 1;
+        assert!(bob.decrypt(&wire(&tampered)).is_err());
+        assert_eq!(&*bob.decrypt(&first).unwrap(), b"hi");
+
+        // After a full round trip neither side attaches its ciphertext any more.
+        let reply = bob.encrypt(b"yo").unwrap();
+        assert_eq!(&*alice.decrypt(&reply).unwrap(), b"yo");
+        for _ in 0..3 {
+            let a = alice.encrypt(b"a").unwrap();
+            bob.decrypt(&a).unwrap();
+            let b = bob.encrypt(b"b").unwrap();
+            alice.decrypt(&b).unwrap();
+        }
+        assert_eq!(raw(&alice.encrypt(b"late").unwrap())[1] & FLAG_PQ_CT, 0);
+        assert_eq!(raw(&bob.encrypt(b"late").unwrap())[1] & FLAG_PQ_CT, 0);
+    }
+
+    #[test]
+    fn a_wrong_card_key_cannot_read_the_session() {
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let (c_sk, _c_pk, _d_sk, _d_pk) = mk_pair();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        // Bob was handed a different ML-KEM key for Alice: his encapsulation is
+        // to the wrong key, so Alice cannot open what he sends.
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&c_sk)).unwrap();
+        let from_bob = bob.encrypt(b"x").unwrap();
+        assert!(alice.decrypt(&from_bob).is_err());
     }
 
     fn mk_pair() -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
@@ -906,8 +1089,8 @@ mod tests {
     #[test]
     fn multi_turn_ping_pong_and_forward_secrecy() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
         let w0 = alice.encrypt(b"hello bob 0").unwrap();
         assert!(w0.starts_with(NHDR_PREFIX));
@@ -930,17 +1113,17 @@ mod tests {
         assert!(alice.decrypt(&r0).is_err());
 
         // Forward secrecy: re-initializing from static keys cannot decrypt post-DH messages.
-        let mut alice_stale = RatchetSession::init(&a_sk, &b_pk).unwrap();
+        let mut alice_stale = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
         assert!(alice_stale.decrypt(&r1).is_err());
-        let mut bob_stale = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut bob_stale = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         assert!(bob_stale.decrypt(&w2).is_err());
     }
 
     #[test]
     fn simultaneous_initial_sends_and_out_of_order_delivery() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
         // Both send before receiving the other's first message.
         let a0 = alice.encrypt(b"a0").unwrap();
@@ -970,8 +1153,8 @@ mod tests {
             } else {
                 (sk1, pk1, sk2, pk2)
             };
-            let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-            let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+            let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+            let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
             // Exchange initial messages so both learn peer's initial `dhr_public`.
             let a_init = alice.encrypt(b"a-init").unwrap();
@@ -1001,8 +1184,8 @@ mod tests {
     #[test]
     fn forged_skipped_ciphertext_preserves_skipped_key() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
         let w0 = alice.encrypt(b"skipped-msg").unwrap();
         let w1 = alice.encrypt(b"later-msg").unwrap();
@@ -1027,8 +1210,8 @@ mod tests {
     #[test]
     fn lost_messages_beyond_skip_cache_do_not_wedge_the_contact() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
         // Alice sends while Bob is offline; none of these reach him.
         for i in 0..MAX_FAST_FORWARD {
@@ -1051,8 +1234,8 @@ mod tests {
     #[test]
     fn older_messages_arriving_after_a_large_gap_still_decrypt() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         // Establish the DH chain so the gap below is on a standard (non-init) chain too.
         let hello = alice.encrypt(b"hello").unwrap();
         assert_eq!(bob.decrypt(&hello).unwrap().as_slice(), b"hello");
@@ -1081,8 +1264,8 @@ mod tests {
     #[test]
     fn gap_beyond_fast_forward_bound_is_rejected() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         for _ in 0..=MAX_FAST_FORWARD {
             let _ = alice.encrypt(b"x").unwrap();
         }
@@ -1095,10 +1278,10 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("nh_ratchet_corrupt_{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (a_sk, _a_pk, _b_sk, b_pk) = mk_pair();
+        let (a_sk, _a_pk, b_sk, b_pk) = mk_pair();
         let path = ratchet_state_path(&dir, &a_sk, &b_pk);
         std::fs::write(&path, b"corrupted-ratchet-state-blob-minimum-len-padding").unwrap();
-        let res = load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk);
+        let res = load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk, &pq(&b_sk));
         assert!(res.is_err());
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -1110,8 +1293,8 @@ mod tests {
     #[test]
     fn tampered_header_aad_rejected() {
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
         let wire = alice.encrypt(b"secret").unwrap();
         let mut raw = bs58::decode(wire.strip_prefix(NHDR_PREFIX).unwrap())
             .into_vec()
@@ -1125,8 +1308,8 @@ mod tests {
     fn encrypted_state_persistence_roundtrip() {
         let dir = std::env::temp_dir().join(format!("nh_ratchet_test_{}", rand::random::<u64>()));
         let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
-        let mut alice = RatchetSession::init(&a_sk, &b_pk).unwrap();
-        let mut bob = RatchetSession::init(&b_sk, &a_pk).unwrap();
+        let mut alice = RatchetSession::init(&a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
 
         let w0 = alice.encrypt(b"m0").unwrap();
         assert_eq!(bob.decrypt(&w0).unwrap().as_slice(), b"m0");
@@ -1137,8 +1320,9 @@ mod tests {
         let on_disk = std::fs::read(ratchet_state_path(&dir, &a_sk, &b_pk)).unwrap();
         assert!(!on_disk.windows(6).any(|w| w == STATE_FILE_MAGIC));
 
-        let mut alice2 = load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk).unwrap();
-        let mut bob2 = load_or_init_ratchet_session(Some(&dir), &b_sk, &a_pk).unwrap();
+        let mut alice2 =
+            load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob2 = load_or_init_ratchet_session(Some(&dir), &b_sk, &a_pk, &pq(&a_sk)).unwrap();
         let r0 = bob2.encrypt(b"reply").unwrap();
         assert_eq!(alice2.decrypt(&r0).unwrap().as_slice(), b"reply");
         let _ = std::fs::remove_dir_all(&dir);

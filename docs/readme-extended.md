@@ -102,10 +102,49 @@ cargo run -p blackhawk --bin uniffi-bindgen --features darkirc,nym -- generate \
   crates/blackhawk/src/blackhawk.udl --language kotlin --crate blackhawk --metadata-no-deps --out-dir /tmp/out --no-format
 ```
 
+## Post-quantum DMs
+
+DarkIRC broadcasts every DM to every peer, so anyone can store the ciphertext
+today and try to decrypt it once quantum computers break X25519. Nighthawk DMs
+therefore start from a hybrid ML-KEM-768 + X25519 secret.
+
+**The card.** `derive_nh_identity` derives an ML-KEM-768 key pair from the DM
+secret (`blake3` key derivation `nighthawk-dm-mlkem768-v1`), so nothing new is
+stored. The signed contact card (`nighthawk://card?…`, signature domain
+`nighthawk-card-v2`) carries its 1,184-byte public key as `q` (base64url) and
+the capability `pq`. A card without a valid `q`, or with a swapped one, fails
+verification.
+
+**The session.** Register a Nighthawk contact with the `q` key from their card:
+`register_dm_contact(nick, my_secret, their_public, their_pq_public)`. Each side
+encapsulates a fresh secret to the other's ML-KEM key when the session starts.
+
+- Your secret keys your first ("init") send chain, mixed with the X25519 one.
+- The initiator's secret also keys the root, so every later Double Ratchet key
+  depends on it as well as on X25519.
+- The 1,088-byte ML-KEM ciphertext rides after the `NHDR1` header (flag
+  `0x02`, authenticated with the header) on every init message, and on the
+  initiator's messages until the responder has answered after the first DH
+  step. A contact that receives an early message without it refuses it.
+
+Breaking the session needs both X25519 and ML-KEM-768 broken. The first few
+messages of a session are about 1.1 KB larger; all later messages are the same
+size (546-byte padded plaintext).
+
+**Stock DarkIRC contacts.** Register them with `their_pq_public = None`: DMs
+stay plain DarkIRC saltbox both ways, so chatting with the DarkFi app works
+as before. A Nighthawk contact's plain saltbox DM is refused as a downgrade.
+
+**Caveats.** The ML-KEM implementation is RustCrypto's `ml-kem` (pure Rust, so
+F-Droid builds stay reproducible); it has not had an independent audit. Later
+DH ratchet steps are X25519 only; their keys still depend on the post-quantum
+root. Identity signatures (Ed25519) are not post-quantum.
+
 ## Security highlights
 
 - **Zero production `.unwrap()` calls** in `blackhawk`, `blackhawk-unifomr` and `blackhawk-scan`; `[lints.rust] warnings = "deny"` is enforced on all three crates.
 - **Nym + Arti Tor + Direct lock:** `transport_manager` supports atomic route switching and a fail-closed `set_direct_disabled(true)` lock.
 - **Fail-closed optional features:** Calling chat or Nym entrypoints when built without `darkirc`/`nym` returns `DarkfiWalletNativeError::FeatureDisabled` without mutating active transport state.
-- **DarkIRC Double Ratchet (`NHDR1:`):** Optional wallet-level per-message forward secrecy layered inside the standard upstream `irc2::crypto::saltbox` wire envelope.
+- **Post-quantum Double Ratchet (`NHDR1:` v3):** every DM between Nighthawk contacts, inside the standard upstream `irc2::crypto::saltbox` envelope. See [post-quantum DMs](#post-quantum-dms).
+- **Post-quantum TLS:** lightwalletd and `turns:` connections offer `X25519MLKEM768` first (pure Rust, `blackhawk-pq`), falling back to X25519.
 - **BLE Mesh static-key pinning:** Optional peer pubkey pinning for authenticated wallet control frames.

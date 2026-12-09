@@ -221,7 +221,7 @@ fn dm_encrypts_channel_nick_and_message() {
     let kp = crate::generate_dm_keypair();
     let sk = bs58::decode(&kp.secret_b58).into_vec().unwrap();
     let pk = bs58::decode(&kp.public_b58).into_vec().unwrap();
-    register_dm_contact("bob".into(), sk, pk).unwrap();
+    register_dm_contact("bob".into(), sk, pk, None).unwrap();
     let mut msg = new_privmsg("bob".into(), "alice".into(), "hello".into());
     try_encrypt_privmsg(&mut msg).unwrap();
     assert_ne!(msg.channel, "bob");
@@ -245,7 +245,7 @@ fn dm_register_encrypt_decrypt_unregister_clear_in_memory_only() {
     let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
 
     // Alice registers Bob, encrypts a DM in memory.
-    register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
+    register_dm_contact("bob".into(), alice_sk, bob_pk, None).unwrap();
     let mut wire = new_privmsg("bob".into(), "alice".into(), "secret hello".into());
     try_encrypt_privmsg(&mut wire).unwrap();
 
@@ -256,7 +256,7 @@ fn dm_register_encrypt_decrypt_unregister_clear_in_memory_only() {
     assert!(present_privmsg(wire.clone()).is_none());
 
     // Bob registers Alice in memory -> decrypts Alice's wire message cleanly.
-    register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
+    register_dm_contact("alice".into(), bob_sk, alice_pk, None).unwrap();
     let decrypted = present_privmsg(wire.clone()).expect("bob decrypts alice DM");
     assert_eq!(decrypted.channel, "alice");
     assert_eq!(decrypted.nick, "alice");
@@ -282,24 +282,24 @@ fn undecryptable_foreign_dm_is_dropped_not_forwarded_raw() {
     let carol_pk = bs58::decode(&carol.public_b58).into_vec().unwrap();
 
     // Alice encrypts to Bob.
-    register_dm_contact("bob".into(), alice_sk, bob_pk).unwrap();
+    register_dm_contact("bob".into(), alice_sk, bob_pk, None).unwrap();
     let mut wire = new_privmsg("bob".into(), "alice".into(), "for bob only".into());
     try_encrypt_privmsg(&mut wire).unwrap();
     clear_dm_contacts();
 
     // Carol only has a contact with herself; foreign DM for Bob MUST drop cleanly.
-    register_dm_contact("dave".into(), carol_sk, carol_pk).unwrap();
+    register_dm_contact("dave".into(), carol_sk, carol_pk, None).unwrap();
     assert!(present_privmsg(wire).is_none());
     clear_dm_contacts();
 }
 
 #[test]
 fn dm_register_rejects_empty_nick_and_short_key() {
-    let empty = register_dm_contact(String::new(), vec![0; 32], vec![0; 32]);
+    let empty = register_dm_contact(String::new(), vec![0; 32], vec![0; 32], None);
     assert!(empty.is_err());
-    let hash_prefix = register_dm_contact("#bob".into(), vec![1; 32], vec![2; 32]);
+    let hash_prefix = register_dm_contact("#bob".into(), vec![1; 32], vec![2; 32], None);
     assert!(hash_prefix.is_err());
-    let short = register_dm_contact("bob".into(), vec![1; 16], vec![0; 32]);
+    let short = register_dm_contact("bob".into(), vec![1; 16], vec![0; 32], None);
     assert!(short.is_err());
 }
 
@@ -360,7 +360,7 @@ fn dm_decrypt_rejects_non_zero_channel_sentinel() {
         msg: irc2::crypto::saltbox::encrypt(&saltbox, b"hello"),
     };
 
-    register_dm_contact("alice".into(), bob_sk, alice_pk).unwrap();
+    register_dm_contact("alice".into(), bob_sk, alice_pk, None).unwrap();
     assert!(present_privmsg(bad_channel).is_none());
     clear_dm_contacts();
 }
@@ -388,8 +388,22 @@ fn needs_dag_refresh_detects_wall_clock_suspend_skew() {
     ));
 }
 
+/// The ML-KEM-768 card key a contact with this DM secret publishes.
+fn card_pq(card: &crate::nhid::ParsedContactCard) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(card.pq_public_b64.as_deref().unwrap())
+        .unwrap()
+}
+
+fn pq_of(dm_secret: &[u8]) -> Vec<u8> {
+    blackhawk_pq::dm::DmKem::from_dm_secret(dm_secret.try_into().unwrap())
+        .public_key()
+        .to_vec()
+}
+
 #[test]
-fn dm_ratchet_auto_upgrade_forward_secrecy_and_stock_interop() {
+fn dm_ratchet_is_post_quantum_and_stock_contacts_stay_plain() {
     let _guard = DM_TEST_MUTEX.lock().unwrap();
     clear_dm_contacts();
     crate::ratchet::clear_outgoing_echo_cache();
@@ -400,71 +414,78 @@ fn dm_ratchet_auto_upgrade_forward_secrecy_and_stock_interop() {
     let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
     let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
     let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
-
-    // 1. Alice has ratchet_capable = true (&dr=1 QR), Bob starts as stock default (false)
-    //    and auto-upgrades upon receiving Alice's first NHDR1: DM.
-    register_dm_contact_ex("bob".into(), alice_sk, bob_pk, true).unwrap();
-    let mut outgoing = new_privmsg("bob".into(), "alice_nick".into(), "secret #1".into());
-    try_encrypt_privmsg(&mut outgoing).unwrap();
-
-    // Outgoing echo from Alice recovers her plaintext even though ratchet encrypted it.
-    if let Ok(mut slot) = LAST_SELF_NICK.lock() {
-        *slot = "alice_nick".into();
-    }
-    // Bob registers Alice WITHOUT ratchet_capable first (simulating legacy contact book)
-    // Wait: DM_CONTACTS is shared per process, so simulate sequential endpoints:
-    // First check Alice's outgoing echo path:
-    {
-        let a_sk =
-            crypto_box::SecretKey::from_slice(&bs58::decode(&alice.secret_b58).into_vec().unwrap())
-                .unwrap();
-        let b_pk =
-            crypto_box::PublicKey::from_slice(&bs58::decode(&bob.public_b58).into_vec().unwrap())
-                .unwrap();
-        let inner = irc2::crypto::saltbox::try_decrypt(
-            &crypto_box::ChaChaBox::new(&b_pk, &a_sk),
-            &bs58::decode(&outgoing.msg).into_vec().unwrap(),
+    let a_sk = crypto_box::SecretKey::from_slice(&alice_sk).unwrap();
+    let b_sk = crypto_box::SecretKey::from_slice(&bob_sk).unwrap();
+    let a_pk = crypto_box::PublicKey::from_slice(&alice_pk).unwrap();
+    let b_pk = crypto_box::PublicKey::from_slice(&bob_pk).unwrap();
+    let inner = |from_sk: &crypto_box::SecretKey, to_pk: &crypto_box::PublicKey, msg: &Privmsg| {
+        let raw = irc2::crypto::saltbox::try_decrypt(
+            &crypto_box::ChaChaBox::new(to_pk, from_sk),
+            &bs58::decode(&msg.msg).into_vec().unwrap(),
         )
         .unwrap();
-        assert!(String::from_utf8_lossy(&inner).starts_with(crate::ratchet::NHDR_PREFIX));
-    }
+        String::from_utf8_lossy(&raw).into_owned()
+    };
 
-    // Now register Bob's side as `ratchet_capable = false` (plain contact) and receive Alice's NHDR1:
+    // 1. Nighthawk to Nighthawk: Alice has Bob's card key, so she ratchets.
+    register_dm_contact(
+        "bob".into(),
+        alice_sk.clone(),
+        bob_pk.clone(),
+        Some(pq_of(&bob_sk)),
+    )
+    .unwrap();
+    let mut outgoing = new_privmsg("bob".into(), "alice_nick".into(), "secret #1".into());
+    try_encrypt_privmsg(&mut outgoing).unwrap();
+    assert!(inner(&a_sk, &b_pk, &outgoing).starts_with(crate::ratchet::NHDR_PREFIX));
+
+    // A contact registered without a card key cannot read ratchet DMs.
     clear_dm_contacts();
-    register_dm_contact("alice".into(), bob_sk.clone(), alice_pk.clone()).unwrap();
-    let shown = present_privmsg(outgoing).expect("bob decrypts NHDR1 and auto-upgrades");
+    register_dm_contact("alice".into(), bob_sk.clone(), alice_pk.clone(), None).unwrap();
+    assert!(present_privmsg(outgoing.clone()).is_none());
+
+    // Bob with Alice's card key reads it and ratchets his reply.
+    clear_dm_contacts();
+    register_dm_contact(
+        "alice".into(),
+        bob_sk.clone(),
+        alice_pk.clone(),
+        Some(pq_of(&alice_sk)),
+    )
+    .unwrap();
+    let shown = present_privmsg(outgoing).expect("bob decrypts the post-quantum ratchet DM");
     assert_eq!(shown.channel, "alice");
     assert_eq!(shown.msg, "secret #1");
     assert!(!shown.is_outgoing);
-
-    // Because Bob auto-upgraded, Bob's reply is also NHDR1: (ratcheted).
     let mut bob_reply = new_privmsg("alice".into(), "bob_nick".into(), "bob reply 1".into());
     try_encrypt_privmsg(&mut bob_reply).unwrap();
-    let b_sk = crypto_box::SecretKey::from_slice(&bob_sk).unwrap();
-    let a_pk = crypto_box::PublicKey::from_slice(&alice_pk).unwrap();
-    let inner_reply = irc2::crypto::saltbox::try_decrypt(
-        &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
-        &bs58::decode(&bob_reply.msg).into_vec().unwrap(),
-    )
-    .unwrap();
-    assert!(String::from_utf8_lossy(&inner_reply).starts_with(crate::ratchet::NHDR_PREFIX));
+    assert!(inner(&b_sk, &a_pk, &bob_reply).starts_with(crate::ratchet::NHDR_PREFIX));
 
-    // 2. Plain stock contact (`ratchet_capable = false`) still sends plain saltbox for upstream darkirc.
+    // A plain saltbox DM claiming to be from the Nighthawk contact is a downgrade: refused.
+    let mut forged = new_privmsg("bob".into(), "alice_nick".into(), "plain from alice".into());
+    clear_dm_contacts();
+    register_dm_contact("bob".into(), alice_sk.clone(), bob_pk.clone(), None).unwrap();
+    try_encrypt_privmsg(&mut forged).unwrap();
     clear_dm_contacts();
     register_dm_contact(
-        "stock_bob".into(),
-        bs58::decode(&alice.secret_b58).into_vec().unwrap(),
-        bs58::decode(&bob.public_b58).into_vec().unwrap(),
+        "alice".into(),
+        bob_sk.clone(),
+        alice_pk.clone(),
+        Some(pq_of(&alice_sk)),
     )
     .unwrap();
+    assert!(present_privmsg(forged).is_none());
+
+    // 2. Stock DarkIRC contact (no card key): plain saltbox both ways.
+    clear_dm_contacts();
+    register_dm_contact("stock_bob".into(), alice_sk.clone(), bob_pk.clone(), None).unwrap();
     let mut stock_msg = new_privmsg("stock_bob".into(), "alice".into(), "plain hello".into());
     try_encrypt_privmsg(&mut stock_msg).unwrap();
-    let inner_stock = irc2::crypto::saltbox::try_decrypt(
-        &crypto_box::ChaChaBox::new(&a_pk, &b_sk),
-        &bs58::decode(&stock_msg.msg).into_vec().unwrap(),
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8_lossy(&inner_stock), "plain hello");
+    assert_eq!(inner(&a_sk, &b_pk, &stock_msg), "plain hello");
+    clear_dm_contacts();
+    register_dm_contact("stock_alice".into(), bob_sk, alice_pk, None).unwrap();
+    let plain = present_privmsg(stock_msg).expect("stock DM reads as plain saltbox");
+    assert_eq!(plain.msg, "plain hello");
     clear_dm_contacts();
     crate::ratchet::clear_outgoing_echo_cache();
 }
@@ -541,13 +562,13 @@ fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
     assert!(parsed_b.signature_verified);
 
     // Phone A pairs Phone B under "phoneB" using Phone A's NHID-derived DM secret.
-    register_dm_contact_ex(
+    register_dm_contact(
         "phoneB".into(),
         bs58::decode(&id_a.dm_secret_b58).into_vec().unwrap(),
-        bs58::decode(parsed_b.dm_public_b58.unwrap())
+        bs58::decode(parsed_b.dm_public_b58.clone().unwrap())
             .into_vec()
             .unwrap(),
-        true,
+        Some(card_pq(&parsed_b)),
     )
     .unwrap();
     // Case-insensitive / padded channel target resolves to canonical "phoneB".
@@ -563,21 +584,21 @@ fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
 
     // Switch to Phone B's process view: Phone B pairs Phone A under "phoneA".
     clear_dm_contacts();
-    register_dm_contact_ex(
+    register_dm_contact(
         "phoneA".into(),
         bs58::decode(&id_b.dm_secret_b58).into_vec().unwrap(),
-        bs58::decode(parsed_a.dm_public_b58.unwrap())
+        bs58::decode(parsed_a.dm_public_b58.clone().unwrap())
             .into_vec()
             .unwrap(),
-        true,
+        Some(card_pq(&parsed_a)),
     )
     .unwrap();
     // Re-registering without clearing preserves the session cleanly.
-    register_dm_contact_ex(
+    register_dm_contact(
         "phoneA".into(),
         bs58::decode(&id_b.dm_secret_b58).into_vec().unwrap(),
         bs58::decode(&id_a.dm_public_b58).into_vec().unwrap(),
-        true,
+        Some(card_pq(&parsed_a)),
     )
     .unwrap();
 
@@ -607,19 +628,19 @@ fn dm_register_refuses_case_only_name_collision_with_other_keys() {
     let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
     let other_pk = bs58::decode(&other.public_b58).into_vec().unwrap();
 
-    register_dm_contact("Bob".into(), my_sk.clone(), bob_pk.clone()).unwrap();
+    register_dm_contact("Bob".into(), my_sk.clone(), bob_pk.clone(), None).unwrap();
     // A different person named "bob" must not evict "Bob".
-    assert!(register_dm_contact("bob".into(), my_sk.clone(), other_pk.clone()).is_err());
+    assert!(register_dm_contact("bob".into(), my_sk.clone(), other_pk.clone(), None).is_err());
     let mut still_bob = new_privmsg("Bob".into(), "me".into(), "hi".into());
     assert_eq!(try_encrypt_privmsg(&mut still_bob).unwrap(), "Bob");
 
     // Same keys under another case is a rename.
-    register_dm_contact("bob".into(), my_sk.clone(), bob_pk).unwrap();
+    register_dm_contact("bob".into(), my_sk.clone(), bob_pk, None).unwrap();
     let mut renamed = new_privmsg("BOB".into(), "me".into(), "hi".into());
     assert_eq!(try_encrypt_privmsg(&mut renamed).unwrap(), "bob");
 
     // The exact name with new keys is a re-key of the same contact.
-    register_dm_contact("bob".into(), my_sk, other_pk).unwrap();
+    register_dm_contact("bob".into(), my_sk, other_pk, None).unwrap();
     clear_dm_contacts();
 }
 

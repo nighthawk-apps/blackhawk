@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 blackhawk = { path = "../crates/blackhawk" }
+blackhawk-pq = { path = "../crates/blackhawk-pq" }
 blackhawk-rtc = { path = "../crates/blackhawk-rtc" }
 blackhawk-unifomr = { path = "../crates/blackhawk-unifomr" }
 bs58 = "0.5.1"

@@ -27,7 +27,8 @@ pub const DOMAIN_NHID_ED25519: &str = "nighthawk-nhid-ed25519-v1";
 pub const DOMAIN_NHID_DM_X25519: &str = "nighthawk-nhid-dm-x25519-v1";
 
 /// Domain separator prefix for signed contact cards.
-pub const DOMAIN_CARD_SIG: &[u8] = b"nighthawk-card\0";
+/// v2 signs the ML-KEM-768 key (`q`) too.
+pub const DOMAIN_CARD_SIG: &[u8] = b"nighthawk-card-v2\0";
 
 /// Domain separator prefix for signed call-signaling payloads (`NHCALL1:`).
 pub const DOMAIN_CALL_SIG: &[u8] = b"nighthawk-call-v1\0";
@@ -42,7 +43,7 @@ pub const NHID_HRP: &str = "nhid";
 pub const NHID_PAYLOAD_VERSION: u8 = 0x01;
 
 /// Default capability tokens advertised on exported Nighthawk contact cards.
-pub const DEFAULT_CAPABILITIES: &[&str] = &["dm", "dr", "rtc-audio", "rtc-video"];
+pub const DEFAULT_CAPABILITIES: &[&str] = &["dm", "dr", "pq", "rtc-audio", "rtc-video"];
 
 const EXPECTED_MNEMONIC_WORDS: usize = 22;
 const NHID_ROOT_LEN: usize = 32;
@@ -57,6 +58,8 @@ pub struct NhIdentity {
     pub ed25519_public: Vec<u8>,
     pub dm_secret_b58: String,
     pub dm_public_b58: String,
+    /// ML-KEM-768 public key (base64url), derived from the DM secret.
+    pub pq_public_b64: String,
     pub persona_index: u32,
     pub dm_epoch: u64,
 }
@@ -68,6 +71,7 @@ impl fmt::Debug for NhIdentity {
             .field("ed25519_public", &self.ed25519_public)
             .field("dm_secret_b58", &"[REDACTED]")
             .field("dm_public_b58", &self.dm_public_b58)
+            .field("pq_public_b64", &self.pq_public_b64)
             .field("persona_index", &self.persona_index)
             .field("dm_epoch", &self.dm_epoch)
             .finish()
@@ -81,6 +85,8 @@ pub struct ContactCardExport {
     pub json: String,
     pub nhid: String,
     pub dm_public_b58: String,
+    /// ML-KEM-768 public key (base64url) the card signs.
+    pub pq_public_b64: String,
     pub dm_epoch: u64,
     pub capabilities: Vec<String>,
     pub timestamp_unix: u64,
@@ -93,6 +99,8 @@ pub struct ParsedContactCard {
     pub source_kind: String,
     pub nhid: Option<String>,
     pub dm_public_b58: Option<String>,
+    /// ML-KEM-768 public key (base64url): set for signed cards, which always carry it.
+    pub pq_public_b64: Option<String>,
     pub dm_epoch: Option<u64>,
     pub nick: Option<String>,
     pub capabilities: Vec<String>,
@@ -105,6 +113,7 @@ pub struct ParsedContactCard {
 struct ContactCardJson<'a> {
     id: &'a str,
     k: &'a str,
+    q: &'a str,
     e: u64,
     cap: Vec<String>,
     ts: u64,
@@ -124,6 +133,7 @@ enum JsonCapabilities {
 struct ContactCardJsonOwned {
     id: String,
     k: String,
+    q: String,
     e: u64,
     cap: JsonCapabilities,
     ts: u64,
@@ -255,12 +265,14 @@ pub fn derive_nh_identity(
     let dm_secret = crypto_box::SecretKey::from_bytes(*dm_seed);
     let dm_public = dm_secret.public_key();
     let dm_secret_bytes = Zeroizing::new(dm_secret.to_bytes());
+    let pq_public = blackhawk_pq::dm::DmKem::from_dm_secret(&dm_secret_bytes).public_key();
 
     Ok(NhIdentity {
         nhid,
         ed25519_public: verifying_key.to_bytes().to_vec(),
         dm_secret_b58: bs58::encode(&*dm_secret_bytes).into_string(),
         dm_public_b58: bs58::encode(dm_public.to_bytes()).into_string(),
+        pq_public_b64: URL_SAFE_NO_PAD.encode(pq_public),
         persona_index,
         dm_epoch,
     })
@@ -315,6 +327,7 @@ fn clean_nick_opt(nick: Option<&str>) -> Result<Option<String>, DarkfiWalletNati
 fn canonical_card_bytes(
     nhid: &str,
     dm_public_b58: &str,
+    pq_public_b64: &str,
     dm_epoch: u64,
     cap_csv: &str,
     timestamp_unix: u64,
@@ -327,16 +340,19 @@ fn canonical_card_bytes(
         DOMAIN_CARD_SIG.len()
             + nhid.len()
             + dm_public_b58.len()
+            + pq_public_b64.len()
             + epoch_str.len()
             + cap_csv.len()
             + ts_str.len()
             + nick_str.len()
-            + 6,
+            + 7,
     );
     out.extend_from_slice(DOMAIN_CARD_SIG);
     out.extend_from_slice(nhid.as_bytes());
     out.push(0);
     out.extend_from_slice(dm_public_b58.as_bytes());
+    out.push(0);
+    out.extend_from_slice(pq_public_b64.as_bytes());
     out.push(0);
     out.extend_from_slice(epoch_str.as_bytes());
     out.push(0);
@@ -398,6 +414,7 @@ pub fn format_contact_card(
     let msg = canonical_card_bytes(
         &identity.nhid,
         &identity.dm_public_b58,
+        &identity.pq_public_b64,
         dm_epoch,
         &cap_csv,
         timestamp_unix,
@@ -412,9 +429,10 @@ pub fn format_contact_card(
         .collect::<Vec<_>>()
         .join(",");
     let mut uri = format!(
-        "nighthawk://card?id={}&k={}&e={}&cap={}&ts={}&sig={}",
+        "nighthawk://card?id={}&k={}&q={}&e={}&cap={}&ts={}&sig={}",
         identity.nhid,
         identity.dm_public_b58,
+        identity.pq_public_b64,
         dm_epoch,
         encoded_caps,
         timestamp_unix,
@@ -428,6 +446,7 @@ pub fn format_contact_card(
     let json_payload = ContactCardJson {
         id: &identity.nhid,
         k: &identity.dm_public_b58,
+        q: &identity.pq_public_b64,
         e: dm_epoch,
         cap: caps.clone(),
         ts: timestamp_unix,
@@ -443,6 +462,7 @@ pub fn format_contact_card(
         json,
         nhid: identity.nhid,
         dm_public_b58: identity.dm_public_b58,
+        pq_public_b64: identity.pq_public_b64,
         dm_epoch,
         capabilities: caps,
         timestamp_unix,
@@ -455,6 +475,7 @@ fn verify_and_build_signed_card(
     source_kind: &str,
     nhid: String,
     dm_public_b58: String,
+    pq_public_b64: String,
     dm_epoch: u64,
     caps: Vec<String>,
     timestamp_unix: u64,
@@ -467,6 +488,14 @@ fn verify_and_build_signed_card(
     if decode_bs58_32(&dm_public_b58).is_none() {
         return Err(DarkfiWalletNativeError::CryptoError(
             "invalid bs58 DM public key".into(),
+        ));
+    }
+    let pq_valid = URL_SAFE_NO_PAD
+        .decode(pq_public_b64.trim())
+        .is_ok_and(|key| blackhawk_pq::dm::is_valid_public_key(&key));
+    if !pq_valid {
+        return Err(DarkfiWalletNativeError::CryptoError(
+            "invalid ML-KEM-768 key in card".into(),
         ));
     }
     let clean_nick = clean_nick_opt(nick.as_deref())?;
@@ -483,6 +512,7 @@ fn verify_and_build_signed_card(
     let msg = canonical_card_bytes(
         &nhid,
         &dm_public_b58,
+        &pq_public_b64,
         dm_epoch,
         &cap_csv,
         timestamp_unix,
@@ -496,6 +526,7 @@ fn verify_and_build_signed_card(
         source_kind: source_kind.to_string(),
         nhid: Some(nhid),
         dm_public_b58: Some(dm_public_b58),
+        pq_public_b64: Some(pq_public_b64),
         dm_epoch: Some(dm_epoch),
         nick: clean_nick,
         capabilities: caps,
@@ -520,6 +551,7 @@ fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalle
     })?;
     let mut id: Option<String> = None;
     let mut k: Option<String> = None;
+    let mut q: Option<String> = None;
     let mut e: Option<u64> = None;
     let mut cap_raw: Option<String> = None;
     let mut ts: Option<u64> = None;
@@ -530,6 +562,7 @@ fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalle
         match key.as_ref() {
             "id" => id = Some(val.trim().to_string()),
             "k" => k = Some(val.trim().to_string()),
+            "q" => q = Some(val.trim().to_string()),
             "e" => {
                 e = Some(val.trim().parse::<u64>().map_err(|_| {
                     DarkfiWalletNativeError::CryptoError("invalid dm_epoch in card URI".into())
@@ -553,6 +586,9 @@ fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalle
     let dm_public_b58 = k
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing k in card URI".into()))?;
+    let pq_public_b64 = q
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing q in card URI".into()))?;
     let dm_epoch =
         e.ok_or_else(|| DarkfiWalletNativeError::CryptoError("missing e in card URI".into()))?;
     let cap_csv = cap_raw
@@ -569,6 +605,7 @@ fn parse_signed_card_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWalle
         "card_uri",
         nhid,
         dm_public_b58,
+        pq_public_b64,
         dm_epoch,
         caps,
         timestamp_unix,
@@ -594,6 +631,7 @@ fn parse_signed_card_json(raw_json: &str) -> Result<ParsedContactCard, DarkfiWal
         "card_json",
         card.id.trim().to_string(),
         card.k.trim().to_string(),
+        card.q.trim().to_string(),
         card.e,
         caps,
         card.ts,
@@ -654,6 +692,7 @@ fn parse_legacy_contact_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWa
         source_kind: "legacy_contact_uri".to_string(),
         nhid: None,
         dm_public_b58,
+        pq_public_b64: None,
         dm_epoch: None,
         nick,
         capabilities,
@@ -681,6 +720,7 @@ fn parse_legacy_share_line(
         source_kind: "legacy_share_line".to_string(),
         nhid: None,
         dm_public_b58: Some(token),
+        pq_public_b64: None,
         dm_epoch: None,
         nick: None,
         capabilities: vec!["dm".to_string()],
@@ -709,6 +749,7 @@ fn parse_wallet_only(trimmed: &str) -> Option<Result<ParsedContactCard, DarkfiWa
         source_kind: "wallet_only".to_string(),
         nhid: None,
         dm_public_b58: None,
+        pq_public_b64: None,
         dm_epoch: None,
         nick: None,
         capabilities: Vec::new(),
@@ -726,6 +767,7 @@ fn parse_raw_dm_key(trimmed: &str) -> Option<ParsedContactCard> {
                 source_kind: "raw_dm_key".to_string(),
                 nhid: None,
                 dm_public_b58: Some(candidate.to_string()),
+                pq_public_b64: None,
                 dm_epoch: None,
                 nick: None,
                 capabilities: vec!["dm".to_string()],
@@ -896,7 +938,7 @@ mod tests {
         .expect("card");
         assert_eq!(
             card.signature_b64url,
-            "5IMyKUNp3vwaXfVr-6-kMuP4L_6Nbp7d8a2CS8KQTNipbKk9ex-9cOH1lFuHN-Podv6C1Dw9T9kNSr7O2MW9DA"
+            "W8JPTU9ccQZFB9w_zXvoXtkGVgNqSiWP3CApocpyuu5GiVPeIHQJz374nIawLrSBY9rgEhLkmX2VLlu5nV22Ag"
         );
 
         // NFKD / case / surrounding whitespace equivalence: full-width ASCII + uppercase + spaces.
@@ -992,10 +1034,15 @@ mod tests {
 
         assert_eq!(
             card.capabilities,
-            vec!["dm", "dr", "rtc-audio", "rtc-video"]
+            vec!["dm", "dr", "pq", "rtc-audio", "rtc-video"]
         );
         assert!(card.uri.starts_with("nighthawk://card?id=nhid1"));
-        assert!(card.uri.contains("cap=dm,dr,rtc-audio,rtc-video"));
+        assert!(card.uri.contains("cap=dm,dr,pq,rtc-audio,rtc-video"));
+        assert!(card.uri.contains(&format!("&q={}&", card.pq_public_b64)));
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(&card.pq_public_b64).unwrap().len(),
+            blackhawk_pq::dm::PUBLIC_KEY_LEN
+        );
         assert!(card.uri.contains("&n=Alice%20Smith"));
         assert!(!card.uri.contains("drk:"));
         assert!(!card.json.contains("drk:"));
@@ -1012,6 +1059,10 @@ mod tests {
         assert_eq!(parsed_uri.capabilities, card.capabilities);
         assert_eq!(parsed_uri.wallet_address, None);
         assert_eq!(parsed_uri.timestamp_unix, Some(1_710_000_123));
+        assert_eq!(
+            parsed_uri.pq_public_b64.as_deref(),
+            Some(card.pq_public_b64.as_str())
+        );
         assert!(parsed_uri.signature_verified);
 
         let embedded = format!("Hey! Add me here -> ({}) thanks", card.uri);
@@ -1023,6 +1074,7 @@ mod tests {
         assert_eq!(parsed_json.nhid, parsed_uri.nhid);
         assert_eq!(parsed_json.dm_public_b58, parsed_uri.dm_public_b58);
         assert_eq!(parsed_json.dm_epoch, parsed_uri.dm_epoch);
+        assert_eq!(parsed_json.pq_public_b64, parsed_uri.pq_public_b64);
         assert_eq!(parsed_json.nick, parsed_uri.nick);
         assert_eq!(parsed_json.capabilities, parsed_uri.capabilities);
         assert_eq!(parsed_json.wallet_address, None);
@@ -1032,6 +1084,20 @@ mod tests {
         let tampered_epoch = card.uri.replace("&e=7&", "&e=8&");
         assert!(matches!(
             parse_contact_card(tampered_epoch),
+            Err(DarkfiWalletNativeError::CryptoError(_))
+        ));
+
+        // A swapped ML-KEM key (another valid key) breaks the signature; a
+        // missing one is rejected outright.
+        let other = derive_nh_identity(root.to_vec(), 0, 8).expect("other identity");
+        let swapped_pq = card.uri.replace(&card.pq_public_b64, &other.pq_public_b64);
+        assert!(matches!(
+            parse_contact_card(swapped_pq),
+            Err(DarkfiWalletNativeError::CryptoError(_))
+        ));
+        let missing_pq = card.uri.replace(&format!("&q={}", card.pq_public_b64), "");
+        assert!(matches!(
+            parse_contact_card(missing_pq),
             Err(DarkfiWalletNativeError::CryptoError(_))
         ));
 

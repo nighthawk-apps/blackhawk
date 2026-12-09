@@ -86,8 +86,7 @@ pub enum DarkircTransport {
 pub use darkirc_daemon::{
     clear_dm_contacts, configure_darkirc, darkirc_connection_phase, darkirc_nudge_peers,
     darkirc_outbound_slots, darkirc_status, dm_retry_delay_secs, register_dm_contact,
-    register_dm_contact_ex, resend_chat_message, send_chat_message, start_darkirc, stop_darkirc,
-    unregister_dm_contact,
+    resend_chat_message, send_chat_message, start_darkirc, stop_darkirc, unregister_dm_contact,
 };
 
 // Fail-closed stubs when the `darkirc` feature is not compiled (default wallet-only build).
@@ -98,18 +97,7 @@ pub fn register_dm_contact(
     _nick: String,
     _my_secret: Vec<u8>,
     _their_public: Vec<u8>,
-) -> Result<(), DarkfiWalletNativeError> {
-    Err(DarkfiWalletNativeError::FeatureDisabled(
-        "darkirc".to_string(),
-    ))
-}
-
-#[cfg(not(feature = "darkirc"))]
-pub fn register_dm_contact_ex(
-    _nick: String,
-    _my_secret: Vec<u8>,
-    _their_public: Vec<u8>,
-    _ratchet_capable: bool,
+    _their_pq_public: Option<Vec<u8>>,
 ) -> Result<(), DarkfiWalletNativeError> {
     Err(DarkfiWalletNativeError::FeatureDisabled(
         "darkirc".to_string(),
@@ -2128,7 +2116,7 @@ mod tests {
             Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "darkirc"
         ));
         assert!(matches!(
-            register_dm_contact("alice".into(), vec![], vec![]),
+            register_dm_contact("alice".into(), vec![], vec![], None),
             Err(DarkfiWalletNativeError::FeatureDisabled(ref f)) if f == "darkirc"
         ));
         assert!(matches!(

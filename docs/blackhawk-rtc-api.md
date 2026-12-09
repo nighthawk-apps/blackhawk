@@ -29,7 +29,7 @@ DarkIRC yourself. [`comm-sdk-plan.md`](comm-sdk-plan.md) describes the planned
 | Need | Library | Calls |
 |---|---|---|
 | Identity and contact cards | `libblackhawk` (`crates/blackhawk`) | `nhid_root_from_wallet_mnemonic`, `derive_nh_identity`, `format_contact_card`, `parse_contact_card`, `safety_number_for_nhids` |
-| Encrypted P2P messaging | `libblackhawk`, feature `darkirc` | `start_darkirc`, `register_dm_contact_ex`, `send_chat_message`, `DarkircEventCallback` |
+| Encrypted P2P messaging | `libblackhawk`, feature `darkirc` | `start_darkirc`, `register_dm_contact`, `send_chat_message`, `DarkircEventCallback` |
 | Calls | `libblackhawk_rtc` (`crates/blackhawk-rtc-ffi`) | `CallEngine`, `derive_call_sas` |
 
 The two libraries are separate on purpose. `libblackhawk_rtc` has no network
@@ -75,14 +75,15 @@ whoever holds it can impersonate the identity and read its DMs. A dedicated
 ## 3. Exchange contact cards
 
 A contact card is a signed bundle: `nhid1…`, the current DM public key and
-epoch, an optional nickname, capabilities and a timestamp. Share it as a URI
-(QR code, link, paste) or as JSON.
+epoch, an ML-KEM-768 public key (`q`, for post-quantum DMs), an optional
+nickname, capabilities and a timestamp. Share it as a URI (QR code, link,
+paste) or as JSON. With `q` the URI is about 1.8 KB, which still fits a QR code.
 
 ```kotlin
 val card = formatContactCard(
     root, personaIndex = 0u, dmEpoch = 0uL,
     nick = "alice",
-    capabilities = listOf("dm", "dr", "rtc-audio", "rtc-video"),
+    capabilities = listOf("dm", "dr", "pq", "rtc-audio", "rtc-video"),
     timestampUnix = nowUnixS(),
 )
 shareAsQr(card.uri)
@@ -114,14 +115,18 @@ startDarkirc(
             eventId: String, channel: String, nick: String,
             message: String, timestamp: ULong, isOutgoing: Boolean,
         ) = router.onDm(channel, message, isOutgoing)
+
+        // The contact has the DM `sendChatMessage` returned this id for.
+        override fun onDelivered(channel: String, messageId: String) =
+            outbox.remove(messageId)
     },
 )
 
-registerDmContactEx(
+registerDmContact(
     nick = peerLabel,                       // your local name for this contact
     mySecret = bs58Decode(me.dmSecretB58),
     theirPublic = bs58Decode(peer.dmPublicB58!!),
-    ratchetCapable = "dr" in peer.capabilities,
+    theirPqPublic = peer.pqPublicB64?.let(::base64UrlDecode),  // null: stock DarkIRC contact
 )
 ```
 
@@ -129,8 +134,13 @@ registerDmContactEx(
   `send_chat_message(channel = peerLabel, nick = myNick, message)` encrypts to
   that contact. Sending to an unregistered name fails instead of leaking
   plaintext.
-- With `ratchet_capable`, DMs use the `NHDR1` Double Ratchet (forward secrecy).
-  A plain contact upgrades by itself on its first `NHDR1` message.
+- With the card's ML-KEM key, DMs use the post-quantum `NHDR1` Double Ratchet
+  (ML-KEM-768 + X25519, forward secrecy, padded to one size, delivery
+  acknowledgements). Without it (a stock DarkIRC contact) DMs are plain
+  DarkIRC saltbox, so chatting with the DarkFi app works.
+- `send_chat_message` returns a delivery id for ratchet DMs. Keep the message
+  until `onDelivered` reports that id; resend with `resend_chat_message` on the
+  `dm_retry_delay_secs` schedule.
 - `send_chat_message` fails until the DAG has synced. Watch
   `darkirc_connection_phase()` for `connected`.
 - DarkIRC privmsgs are capped at 512 bytes per field. Every `NHCALL1` frame
@@ -313,6 +323,7 @@ are neither sent nor accepted.
 |---|---|
 | `dm` | Accepts encrypted DarkIRC DMs |
 | `dr` | Supports `NHDR1` Double Ratchet DMs |
+| `pq` | The card carries an ML-KEM-768 key (`q`) for post-quantum DMs |
 | `rtc-audio` | Accepts voice calls |
 | `rtc-video` | Accepts video calls |
 

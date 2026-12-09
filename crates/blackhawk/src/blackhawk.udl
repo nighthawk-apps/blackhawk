@@ -46,11 +46,8 @@ namespace blackhawk {
     [Throws=DarkfiWalletNativeError]
     void resend_chat_message(string channel, string nick, string message, string message_id);
     u64? dm_retry_delay_secs(u32 attempt);
-
     [Throws=DarkfiWalletNativeError]
-    void register_dm_contact(string nick, sequence<u8> my_secret, sequence<u8> their_public);
-    [Throws=DarkfiWalletNativeError]
-    void register_dm_contact_ex(string nick, sequence<u8> my_secret, sequence<u8> their_public, boolean ratchet_capable);
+    void register_dm_contact(string nick, sequence<u8> my_secret, sequence<u8> their_public, sequence<u8>? their_pq_public);
     void unregister_dm_contact(string nick);
     void clear_dm_contacts();
     void configure_darkirc(u32 dags_count, boolean fast_mode);
@@ -118,6 +115,7 @@ dictionary NhIdentity {
     sequence<u8> ed25519_public;
     string dm_secret_b58;
     string dm_public_b58;
+    string pq_public_b64;
     u32 persona_index;
     u64 dm_epoch;
 };
@@ -127,6 +125,7 @@ dictionary ContactCardExport {
     string json;
     string nhid;
     string dm_public_b58;
+    string pq_public_b64;
     u64 dm_epoch;
     sequence<string> capabilities;
     u64 timestamp_unix;
@@ -137,6 +136,7 @@ dictionary ParsedContactCard {
     string source_kind;
     string? nhid;
     string? dm_public_b58;
+    string? pq_public_b64;
     u64? dm_epoch;
     string? nick;
     sequence<string> capabilities;
