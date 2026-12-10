@@ -887,27 +887,42 @@ pub(super) async fn run_darkirc_daemon(
             return Err(format!("EventGraph init: {e}"));
         }
     };
+    let prune_task = event_graph.prune_task.get();
+
     if this_daemon_should_exit(generation) {
         abandon_after("p2p.stop", p2p.stop()).await;
+        // The prune task's future holds the EventGraph.
+        if let Some(prune) = prune_task {
+            abandon_after("prune.stop", prune.stop()).await;
+        }
         clear_session_if_owner(generation).await;
         let _ = kvdb.flush_default_mode_async().await;
         return Ok(());
     }
 
-    let prune_task = event_graph.prune_task.get();
-
-    let event_graph_ = Arc::clone(&event_graph);
+    // The registry lives inside P2P and the EventGraph holds P2P, so a strong
+    // capture here is a reference cycle: neither is ever dropped, the DAG
+    // store keeps its lock after an in-process stop, and every later start
+    // fails to open it. Hold the graph weakly. A channel that attaches after
+    // the graph is gone is refused.
+    let event_graph_weak = Arc::downgrade(&event_graph);
     let registry = p2p.protocol_registry();
     registry
         .register(SESSION_DEFAULT, move |channel, _| {
-            let eg = event_graph_.clone();
+            let eg = event_graph_weak.upgrade();
             async move {
-                match ProtocolEventGraph::init(eg, channel.clone()).await {
-                    Ok(proto) => proto,
-                    Err(e) => {
-                        tracing::error!("ProtocolEventGraph::init failed: {e}");
+                match eg {
+                    Some(eg) => match ProtocolEventGraph::init(eg, channel.clone()).await {
+                        Ok(proto) => proto,
+                        Err(e) => {
+                            tracing::error!("ProtocolEventGraph::init failed: {e}");
+                            channel.stop().await;
+                            Arc::new(FailedProtocol(format!("ProtocolEventGraph::init: {e}")))
+                        }
+                    },
+                    None => {
                         channel.stop().await;
-                        Arc::new(FailedProtocol(format!("ProtocolEventGraph::init: {e}")))
+                        Arc::new(FailedProtocol("EventGraph stopped".into()))
                     }
                 }
             }

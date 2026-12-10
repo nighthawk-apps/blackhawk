@@ -1,6 +1,101 @@
 use super::*;
 use darkfi_serial::serialize_async;
 
+/// Held by every test that starts the process-wide daemon or touches its
+/// status, stop channel or shared session, so one cannot steal another's.
+static DAEMON_LIFECYCLE_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+fn lock_daemon_lifecycle() -> std::sync::MutexGuard<'static, ()> {
+    DAEMON_LIFECYCLE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Waits until the daemon status is one of `statuses` and returns it, or
+/// returns the last status seen once `within` has passed.
+fn wait_for_daemon_status(statuses: &[u8], within: std::time::Duration) -> u8 {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let status = DAEMON_STATUS.load(Ordering::SeqCst);
+        if statuses.contains(&status) || std::time::Instant::now() >= deadline {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// An in-process stop must release the DAG store so the next start can open
+/// it. The P2P protocol registry used to hold the EventGraph strongly while
+/// the EventGraph held P2P; neither was ever dropped, the store kept its
+/// lock, and every later start failed with `open kvdb` until the process was
+/// killed.
+#[test]
+fn stop_releases_the_datastore_for_an_in_process_restart() {
+    let _lifecycle = lock_daemon_lifecycle();
+    // A start records the process-wide datastore path, which the DM tests
+    // expect to be unset.
+    let _dm = DM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    struct ForgetDatastore(PathBuf);
+    impl Drop for ForgetDatastore {
+        fn drop(&mut self) {
+            if let Ok(mut path) = DATASTORE_PATH.write() {
+                *path = None;
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "darkirc-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _cleanup = ForgetDatastore(dir.clone());
+    // Tor through a closed loopback port: every dial is refused locally, so
+    // nothing leaves the host and the daemon idles in `waiting_for_peers`.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("pick a loopback port")
+        .port();
+
+    for round in 1..=2 {
+        start_darkirc_inner(
+            dir.to_string_lossy().into_owned(),
+            crate::DarkircTransport::Tor,
+            closed_port,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("start {round}: {e}"));
+        let status = wait_for_daemon_status(
+            &[STATUS_RUNNING, STATUS_FAILED],
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            status,
+            STATUS_RUNNING,
+            "start {round} did not come up (status {}, phase {})",
+            darkirc_status(),
+            darkirc_connection_phase()
+        );
+        stop_darkirc().unwrap();
+        let status =
+            wait_for_daemon_status(&[STATUS_NOT_RUNNING], std::time::Duration::from_secs(15));
+        assert_eq!(status, STATUS_NOT_RUNNING, "stop {round} did not finish");
+    }
+
+    // Nothing else may hold the store once the daemon reports stopped.
+    let reopened = kvdb_overlay::Database::open_default(&dir);
+    assert!(
+        reopened.is_ok(),
+        "the stopped daemon still holds the datastore lock"
+    );
+    drop(reopened);
+}
+
 #[test]
 fn datastore_reopens_after_the_previous_handle_is_dropped() {
     let dir = std::env::temp_dir().join(format!(
@@ -199,6 +294,7 @@ fn outbound_hud_json_never_includes_peer_urls() {
 
 #[test]
 fn outbound_slots_api_when_daemon_stopped_is_sleeping_hud() {
+    let _lifecycle = lock_daemon_lifecycle();
     let json = darkirc_outbound_slots();
     assert!(json.contains("sleeping"));
     assert!(json.contains("\"slot\":2"));
@@ -492,6 +588,7 @@ fn dm_ratchet_is_post_quantum_and_stock_contacts_stay_plain() {
 
 #[test]
 fn start_darkirc_refuses_direct_when_disabled() {
+    let _lifecycle = lock_daemon_lifecycle();
     let prev = crate::transport_manager::direct_disabled();
     crate::transport_manager::set_direct_disabled(true);
     let res = start_darkirc_inner(
@@ -509,6 +606,7 @@ fn start_darkirc_refuses_direct_when_disabled() {
 
 #[test]
 fn stale_generation_cannot_clear_lifecycle_slots() {
+    let _lifecycle = lock_daemon_lifecycle();
     let current = DAEMON_GENERATION.load(Ordering::SeqCst);
     let stale = current.wrapping_sub(1);
     let (tx, rx) = smol::channel::bounded(1);
