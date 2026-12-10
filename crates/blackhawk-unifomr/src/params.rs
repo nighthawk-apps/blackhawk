@@ -20,8 +20,13 @@ pub const UNIFOMR_CLUE_DOMAIN: &[u8] = b"DarkFi-UnifOMR-ClueKey-v1";
 /// Domain separation for detection-key BFV seed.
 pub const UNIFOMR_DET_DOMAIN: &[u8] = b"DarkFi-UnifOMR-DetKey-v1";
 
-/// Domain separation for directory decoy PKs (hides registration bit).
-pub const UNIFOMR_CLUE_DIR_DECOY: &[u8] = b"DarkFi-UnifOMR-DirDecoy-v1";
+/// Domain separation for clue-key directory buckets.
+pub const UNIFOMR_CLUE_BUCKET_DOMAIN: &[u8] = b"DarkFi-UnifOMR-ClueBucket-v1";
+
+/// Clue-key directory bucket width. A sender fetches the whole bucket its
+/// recipient hashes to, so the server learns one of `2^CLUE_BUCKET_BITS`
+/// buckets, not the recipient.
+pub const CLUE_BUCKET_BITS: u32 = 8;
 
 /// RLWE clue dimension — paper Param2 `n=1024`.
 pub const CLUE_N: usize = 1024;
@@ -56,8 +61,12 @@ pub const UNIFOMR_MAX_CLUE_SIZE: usize = 4_096;
 /// Digest wire-format version (`0x02` = compact mod-switched to q = 1_032_193).
 pub const DIGEST_FORMAT_VERSION: u8 = 0x02;
 
-/// DoS bound on the total messages (clues) packed into one digest (`64 x D`).
-pub const MAX_OMR_MESSAGES: usize = 262_144;
+/// Max SealPIR stripes (`BFV_DEGREE` messages each) in one Round-2 request.
+pub const MAX_PIR_STRIPES: usize = 8;
+
+/// Max messages (clues) in one digest window. Round-2 PIR runs over the same
+/// messages, so the window must fit in [`MAX_PIR_STRIPES`] stripes.
+pub const MAX_OMR_MESSAGES: usize = MAX_PIR_STRIPES * BFV_DEGREE;
 
 /// UnifOMR Param2 BFV packing degree `D=4096`.
 pub const BFV_DEGREE: usize = 4096;

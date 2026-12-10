@@ -307,46 +307,48 @@ impl UnifOmrClient {
         Ok(flags)
     }
 
-    pub fn range_check_matches(slots: &[u64], slot_heights: &[u32]) -> Result<Vec<u32>, OmrError> {
+    /// Digest slots (message indices) whose partial decryption is in range.
+    /// These index the window's messages for Round-2 PIR.
+    pub fn range_check_slots(slots: &[u64], message_count: usize) -> Result<Vec<usize>, OmrError> {
         let params = bfv_params()?;
         let t = params.plaintext();
         let degree = params.degree();
-        if !slot_heights.is_empty()
-            && slots.len() != slot_heights.len().div_ceil(degree).saturating_mul(degree)
-        {
+        if message_count > 0 && slots.len() != message_count.div_ceil(degree) * degree {
             return Err(format!(
-                "digest has {} slots; slot_heights ({}) needs {} chunks",
+                "digest has {} slots; {message_count} messages need {} chunks",
                 slots.len(),
-                slot_heights.len(),
-                slot_heights.len().div_ceil(degree)
+                message_count.div_ceil(degree)
             )
             .into());
         }
-        let pairs: Vec<(u64, u32)> = slot_heights
+        Ok(slots
             .iter()
+            .take(message_count)
             .enumerate()
-            .filter_map(|(i, &height)| slots.get(i).map(|&raw| (raw, height)))
+            .filter(|&(_, &raw)| center_u64_to_i64(raw, t).unsigned_abs() <= R_PRIME)
+            .map(|(i, _)| i)
+            .collect())
+    }
+
+    /// Heights of the matching slots (sorted, de-duplicated).
+    pub fn range_check_matches(slots: &[u64], slot_heights: &[u32]) -> Result<Vec<u32>, OmrError> {
+        let mut out: Vec<u32> = Self::range_check_slots(slots, slot_heights.len())?
+            .into_iter()
+            .map(|i| slot_heights[i])
             .collect();
-        let parts: Vec<Vec<u32>> = pairs
-            .par_chunks(256)
-            .map(|chunk| {
-                let mut local = Vec::new();
-                for &(raw, height) in chunk {
-                    let centered = center_u64_to_i64(raw, t);
-                    if centered.unsigned_abs() <= R_PRIME {
-                        local.push(height);
-                    }
-                }
-                local
-            })
-            .collect();
-        let mut out = Vec::new();
-        for part in parts {
-            out.extend(part);
-        }
         out.sort_unstable();
         out.dedup();
         Ok(out)
+    }
+
+    /// Decrypt a digest and return its matching message slots.
+    pub fn decrypt_matching_slots(
+        &self,
+        digest: &[u8],
+        message_count: usize,
+    ) -> Result<Vec<usize>, OmrError> {
+        let slots = self.decrypt_digest_slots(digest)?;
+        Self::range_check_slots(&slots, message_count)
     }
 
     pub fn decrypt_matching_heights(
@@ -685,6 +687,29 @@ pub fn encode_messages_padded(
     Ok(out)
 }
 
+/// [`flatten_messages`] that also keeps each kept message's companion value
+/// (e.g. its Round-2 PIR entry), in the same slot order.
+pub fn flatten_messages_with<P: Clone>(
+    block_notes: &[(u32, Vec<(ClueNote, P)>)],
+) -> (Vec<RlweCiphertext>, Vec<u32>, Vec<P>) {
+    let mut messages = Vec::new();
+    let mut slot_heights = Vec::new();
+    let mut extras = Vec::new();
+    for (h, notes) in block_notes {
+        for (note, extra) in notes {
+            if note.omr_clue.is_empty() {
+                continue;
+            }
+            if let Ok(ct) = crate::clue::parse_and_validate_clue(&note.omr_clue) {
+                messages.push(ct);
+                slot_heights.push(*h);
+                extras.push(extra.clone());
+            }
+        }
+    }
+    (messages, slot_heights, extras)
+}
+
 pub fn flatten_messages(block_notes: &[(u32, Vec<ClueNote>)]) -> (Vec<RlweCiphertext>, Vec<u32>) {
     let mut messages = Vec::new();
     let mut slot_heights = Vec::new();
@@ -792,7 +817,6 @@ mod tests {
         clue_keypair_for_address, sample_gaussian_sigma_half, serialize_clue, serialize_public_key,
         RlwePublicKey,
     };
-    use crate::decoy::{decoy_clue_public_key, decoy_key_version};
     use crate::params::{CLUE_H, CLUE_VERSION};
     use fhe::bfv::PublicKey;
 
@@ -995,11 +1019,8 @@ mod tests {
     }
 
     #[test]
-    fn test_decoy_helpers_and_validate_slot_heights() {
-        let d = decoy_clue_public_key(&[0x11u8; 32], &[0x22u8; 32]);
-        assert_eq!(d.len(), crate::decoy::clue_public_key_wire_len());
-        assert_eq!(d.len(), 2_596);
-        assert_eq!(decoy_key_version(), 1);
+    fn test_clue_pk_len_and_validate_slot_heights() {
+        assert_eq!(crate::directory::clue_public_key_wire_len(), 2_596);
         assert!(validate_slot_heights(&[10, 10, 15, 20], 10, 20).is_ok());
         assert!(validate_slot_heights(&[12, 11], 10, 20).is_err());
         assert!(validate_slot_heights(&[9, 12], 10, 20).is_err());

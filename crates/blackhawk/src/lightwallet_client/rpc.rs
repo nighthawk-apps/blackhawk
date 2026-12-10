@@ -636,7 +636,6 @@ impl LightwalletClient {
                 omr_supported: info.omr_supported,
                 best_block_hash: info.best_block_hash,
                 backend_version: info.backend_version,
-                directory_attest_pubkey: info.directory_attest_pubkey,
                 proto_version,
                 proto_version_mismatch,
                 tip_fetched_unix: info.tip_fetched_unix,
@@ -1307,88 +1306,6 @@ impl LightwalletClient {
         .await
     }
 
-    /// Fetch an OMR digest for `detection_keys` over `[start_height, end_height]`.
-    ///
-    /// Returns `(encrypted_digest, slot_heights, complete)`:
-    /// - `encrypted_digest`: FHE digest (per-message packed; multi-key = framed).
-    /// - `slot_heights`: packed LE-u32 slot → height map (see `OmrDigestResponse`).
-    /// - `complete`: false ⇒ server truncated at a whole-height boundary; the
-    ///   caller must clamp its persisted scan height to `max(slot_heights)`.
-    pub async fn get_unif_omr_digest(
-        &self,
-        detection_keys: Vec<Vec<u8>>,
-        start_height: u32,
-        end_height: u32,
-    ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
-        validate_block_range(start_height, end_height)?;
-        if detection_keys.is_empty() {
-            return Err("detection_keys required".into());
-        }
-        if detection_keys.iter().any(|k| k.is_empty()) {
-            return Err("empty detection key not allowed".into());
-        }
-        self.omr_limiter.acquire().await?;
-        let result = self
-            .retry_unavailable("GetUnifOmrDigest", || {
-                let keys = detection_keys.clone();
-                async move {
-                    async_compat::Compat::new(async {
-                        let channel =
-                            self.connect_channel()
-                                .await
-                                .map_err(|message| RpcAttemptErr {
-                                    message,
-                                    retryable: false,
-                                })?;
-                        let mut client = lwd_client(channel);
-                        let chunk_size = 1024 * 1024; // 1 MiB
-                        let num_keys = keys.len() as u32;
-                        let stream = async_stream::stream! {
-                            yield lightwallet_proto::DetectionKeyChunk {
-                                start_height,
-                                end_height,
-                                num_keys,
-                                data: vec![],
-                                key_done: false,
-                            };
-                            for key in keys {
-                                let mut offset = 0;
-                                while offset < key.len() {
-                                    let end_offset = (offset + chunk_size).min(key.len());
-                                    let chunk_data = key[offset..end_offset].to_vec();
-                                    offset = end_offset;
-                                    yield lightwallet_proto::DetectionKeyChunk {
-                                        start_height: 0,
-                                        end_height: 0,
-                                        num_keys: 0,
-                                        data: chunk_data,
-                                        key_done: offset == key.len(),
-                                    };
-                                }
-                            }
-                        };
-                        let resp = match client
-                            .get_unif_omr_digest(self.timed_request(stream, self.request_timeout))
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(status) => {
-                                return Err(self
-                                    .handle_rpc_attempt_status("GetUnifOmrDigest RPC", status)
-                                    .await);
-                            }
-                        };
-                        let inner = resp.into_inner();
-                        Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
-                    })
-                    .await
-                }
-            })
-            .await;
-        self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
     /// Upload one detection key. The returned handle is not logged.
     pub async fn register_detection_key(
         &self,
@@ -1414,8 +1331,6 @@ impl LightwalletClient {
                         let chunk_size = 1024 * 1024;
                         let stream = async_stream::stream! {
                             yield lightwallet_proto::DetectionKeyChunk {
-                                start_height: 0,
-                                end_height: 0,
                                 num_keys: 1,
                                 data: vec![],
                                 key_done: false,
@@ -1426,8 +1341,6 @@ impl LightwalletClient {
                                 let chunk_data = key[offset..end_offset].to_vec();
                                 offset = end_offset;
                                 yield lightwallet_proto::DetectionKeyChunk {
-                                    start_height: 0,
-                                    end_height: 0,
                                     num_keys: 0,
                                     data: chunk_data,
                                     key_done: offset == key.len(),
@@ -1831,37 +1744,41 @@ impl LightwalletClient {
         result
     }
 
-    pub async fn get_clue_public_key(
+    /// Every clue-key registration in one directory bucket.
+    pub async fn get_clue_key_bucket(
         &self,
-        payment_pubkey: Vec<u8>,
-    ) -> Result<(bool, Vec<u8>, Vec<u8>, u64), String> {
+        bucket: u32,
+    ) -> Result<Vec<lightwallet_proto::ClueKeyEntry>, String> {
         let timeout = self.fast_rpc_timeout();
-        let result = async_compat::Compat::new(async {
+        async_compat::Compat::new(async {
             let channel = self.connect_channel().await?;
             let mut client = lwd_client(channel);
-            let resp =
-                match client
-                    .get_clue_public_key(self.timed_request(
-                        lightwallet_proto::PaymentPubkey { payment_pubkey },
-                        timeout,
-                    ))
-                    .await
-                {
-                    Ok(resp) => resp,
-                    Err(status) => {
-                        return Err(self.handle_rpc_status("GetCluePublicKey RPC", status).await);
-                    }
-                };
-            let inner = resp.into_inner();
-            Ok((
-                inner.found,
-                inner.clue_public_key,
-                inner.ownership_proof,
-                inner.key_version,
-            ))
+            match client
+                .get_clue_key_bucket(
+                    self.timed_request(lightwallet_proto::ClueKeyBucketRequest { bucket }, timeout),
+                )
+                .await
+            {
+                Ok(resp) => Ok(resp.into_inner().entries),
+                Err(status) => Err(self.handle_rpc_status("GetClueKeyBucket RPC", status).await),
+            }
         })
-        .await;
-        result
+        .await
+    }
+
+    /// A recipient's clue-key registration, fetched privately by directory
+    /// bucket: the server learns only the bucket. `None` when unregistered.
+    /// The caller verifies the entry's ownership proof against the payment key.
+    pub async fn lookup_clue_key(
+        &self,
+        payment_pubkey: &[u8; 32],
+    ) -> Result<Option<lightwallet_proto::ClueKeyEntry>, String> {
+        let bucket = blackhawk_unifomr::clue_key_bucket(payment_pubkey);
+        Ok(self
+            .get_clue_key_bucket(bucket)
+            .await?
+            .into_iter()
+            .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
     }
 
     /// Allowlisted BLE `NH_LWD_CTRL` relay. The gateway uses this process's
@@ -1884,7 +1801,6 @@ impl LightwalletClient {
                     omr_supported: info.omr_supported,
                     best_block_hash: info.best_block_hash,
                     backend_version: info.backend_version,
-                    directory_attest_pubkey: info.directory_attest_pubkey,
                     proto_version: info.proto_version,
                     tip_fetched_unix: info.tip_fetched_unix,
                 }
@@ -1931,183 +1847,93 @@ impl LightwalletClient {
                 .await?;
                 Ok(Vec::new())
             }
-            "GetCluePublicKey" => {
-                let pk = lightwallet_proto::PaymentPubkey::decode(body)
-                    .map_err(|e| format!("GetCluePublicKey decode: {e}"))?;
-                let (found, clue, proof, ver) = self.get_clue_public_key(pk.payment_pubkey).await?;
-                Ok(lightwallet_proto::CluePublicKey {
-                    clue_public_key: clue,
-                    found,
-                    ownership_proof: proof,
-                    key_version: ver,
-                }
-                .encode_to_vec())
+            "GetClueKeyBucket" => {
+                let req = lightwallet_proto::ClueKeyBucketRequest::decode(body)
+                    .map_err(|e| format!("GetClueKeyBucket decode: {e}"))?;
+                let entries = self.get_clue_key_bucket(req.bucket).await?;
+                Ok(lightwallet_proto::ClueKeyBucket { entries }.encode_to_vec())
             }
             _ => Err("not allowlisted".into()),
         }
     }
 
-    pub async fn fetch_pir_batch(
+    /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
+    /// Returns every limb's stripe responses (`[limb][stripe]`), always
+    /// `PIR_MESSAGE_LIMBS` of them, in order.
+    pub async fn fetch_pir_messages(
         &self,
         query_ciphertexts: Vec<Vec<u8>>,
         start_height: u32,
         end_height: u32,
-        limb_index: u32,
-    ) -> Result<Vec<Vec<u8>>, String> {
-        const MAX_TRIES: u32 = 3;
-        let mut last_err = None;
-        for attempt in 0..MAX_TRIES {
-            let result = self
-                .fetch_pir_batch_once(
-                    query_ciphertexts.clone(),
-                    start_height,
-                    end_height,
-                    limb_index,
-                )
-                .await;
-            match result {
-                Ok(payloads) => {
-                    self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-                    return Ok(payloads);
-                }
-                Err(e) if attempt + 1 < MAX_TRIES => {
-                    let delay = Self::unavailable_retry_delay(200, attempt);
-                    tracing::warn!(
-                        target: "lightwallet-client",
-                        "FetchPirBatch failed (try {}/{MAX_TRIES}); backing off {:?}",
-                        attempt + 1,
-                        delay
-                    );
-                    smol::Timer::after(delay).await;
-                    last_err = Some(e);
-                }
-                Err(e) => {
-                    self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
-            }
-        }
-        self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-        Err(last_err.unwrap_or_else(|| "FetchPirBatch failed".into()))
-    }
-
-    pub(super) async fn fetch_pir_batch_once(
-        &self,
-        query_ciphertexts: Vec<Vec<u8>>,
-        start_height: u32,
-        end_height: u32,
-        limb_index: u32,
-    ) -> Result<Vec<Vec<u8>>, String> {
-        let timeout = self.fast_rpc_timeout().max(Duration::from_secs(60));
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-
-            let resp = match client
-                .fetch_pir_batch(self.timed_request(
-                    lightwallet_proto::BatchPirRequest {
-                        query_ciphertexts,
-                        start_height,
-                        end_height,
-                        limb_index,
-                        limb_count: 1,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(if status.code() == tonic::Code::ResourceExhausted {
-                        format!("FetchPirBatch RPC ResourceExhausted: {status}")
-                    } else {
-                        self.handle_rpc_status("FetchPirBatch RPC", status).await
-                    });
-                }
-            };
-            Ok(resp.into_inner().payload_ciphertexts)
-        })
-        .await
-    }
-
-    /// Streaming Round-2 Batch PIR: fetches limbs `[limb_index, limb_index + limb_count)` in 1 RPC.
-    pub async fn fetch_pir_batch_stream(
-        &self,
-        query_ciphertexts: Vec<Vec<u8>>,
-        start_height: u32,
-        end_height: u32,
-        limb_index: u32,
-        limb_count: u32,
-    ) -> Result<Vec<(u32, Vec<Vec<u8>>)>, String> {
+    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
         let timeout = self.stream_rpc_timeout().max(Duration::from_secs(120));
-        self.retry_unavailable("FetchPirBatchStream", || {
-            let queries = query_ciphertexts.clone();
-            async move {
-                async_compat::Compat::new(async {
-                    let channel =
-                        self.connect_channel()
-                            .await
-                            .map_err(|message| RpcAttemptErr {
-                                message,
-                                retryable: false,
-                            })?;
-                    let mut client = lwd_client(channel);
-                    let mut stream = match client
-                        .fetch_pir_batch_stream(self.timed_request(
-                            lightwallet_proto::BatchPirRequest {
-                                query_ciphertexts: queries,
-                                start_height,
-                                end_height,
-                                limb_index,
-                                limb_count,
-                            },
-                            timeout,
-                        ))
-                        .await
-                    {
-                        Ok(resp) => resp.into_inner(),
-                        Err(status) => {
-                            if status.code() == tonic::Code::Unimplemented {
-                                return Err(RpcAttemptErr {
-                                    message: "FetchPirBatchStream UNIMPLEMENTED".to_string(),
+        let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
+        let result = self
+            .retry_unavailable("FetchPirMessages", || {
+                let queries = query_ciphertexts.clone();
+                async move {
+                    async_compat::Compat::new(async {
+                        let channel =
+                            self.connect_channel()
+                                .await
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
                                     retryable: false,
-                                });
-                            }
-                            return Err(self
-                                .handle_rpc_attempt_status("FetchPirBatchStream RPC", status)
-                                .await);
-                        }
-                    };
-                    let max_chunks = usize::max(1, limb_count as usize);
-                    let mut out = Vec::with_capacity(max_chunks);
-                    loop {
-                        match stream.message().await {
-                            Ok(Some(chunk)) => {
-                                if out.len() >= max_chunks {
-                                    return Err(RpcAttemptErr {
-                                        message: format!(
-                                            "FetchPirBatchStream exceeded requested {max_chunks} limb chunk(s)"
-                                        ),
-                                        retryable: false,
-                                    });
-                                }
-                                out.push((chunk.limb_index, chunk.payload_ciphertexts));
-                            }
-                            Ok(None) => break,
+                                })?;
+                        let mut client = lwd_client(channel);
+                        let mut stream = match client
+                            .fetch_pir_messages(self.timed_request(
+                                lightwallet_proto::PirMessagesRequest {
+                                    start_height,
+                                    end_height,
+                                    query_ciphertexts: queries,
+                                },
+                                timeout,
+                            ))
+                            .await
+                        {
+                            Ok(resp) => resp.into_inner(),
                             Err(status) => {
                                 return Err(self
-                                    .handle_rpc_attempt_status("FetchPirBatchStream stream", status)
+                                    .handle_rpc_attempt_status("FetchPirMessages RPC", status)
                                     .await);
                             }
+                        };
+                        let mut out = Vec::with_capacity(limbs);
+                        loop {
+                            match stream.message().await {
+                                Ok(Some(chunk)) => {
+                                    if chunk.limb_index as usize != out.len() || out.len() >= limbs
+                                    {
+                                        return Err(RpcAttemptErr {
+                                            message: format!(
+                                                "FetchPirMessages sent limb {} out of order",
+                                                chunk.limb_index
+                                            ),
+                                            retryable: false,
+                                        });
+                                    }
+                                    out.push(chunk.payload_ciphertexts);
+                                }
+                                Ok(None) => break,
+                                Err(status) => {
+                                    return Err(self
+                                        .handle_rpc_attempt_status(
+                                            "FetchPirMessages stream",
+                                            status,
+                                        )
+                                        .await);
+                                }
+                            }
                         }
-                    }
-                    self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-                    Ok(out)
-                })
-                .await
-            }
-        })
-        .await
+                        Ok(out)
+                    })
+                    .await
+                }
+            })
+            .await;
+        self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
+        result
     }
 
     /// Retrieve and authenticate Merkle tree state at historical or tip height.

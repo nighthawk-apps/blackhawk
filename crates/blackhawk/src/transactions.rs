@@ -413,8 +413,11 @@ fn encrypt_outgoing_omr_metadata(
     Ok(enc)
 }
 
-/// Look up recipient UnifOMR clue PK and build a paper clue.
-/// Ownership proof from LWD MUST verify; otherwise treat as unregistered.
+/// Look up the recipient's UnifOMR clue key privately (by directory bucket)
+/// and build a paper clue. The entry must carry the recipient's own ownership
+/// proof, signed by their payment key, so lightwalletd cannot substitute a key.
+/// An error means "send without a clue"; the recipient then finds the payment
+/// by trial decryption.
 pub(crate) async fn resolve_outgoing_omr_clue(
     recipient_pk: &[u8; 32],
     network_byte: u8,
@@ -422,46 +425,25 @@ pub(crate) async fn resolve_outgoing_omr_clue(
 ) -> Result<(u8, Vec<u8>), String> {
     const SCHEME_UNIFOMR: u8 = crate::memo::SCHEME_UNIFOMR;
 
-    let client = lwd;
-    let info = client
-        .get_light_info()
+    let entry = lwd
+        .lookup_clue_key(recipient_pk)
         .await
-        .map_err(|e| format!("GetLightInfo failed: {e}"))?;
-    crate::lightwallet_client::verify_or_pin_directory_attest_pubkey(
-        client.endpoint(),
-        &info.directory_attest_pubkey,
-        true,
-    )?;
-    let (_found, clue_pk, ownership_proof, key_version) = client
-        .get_clue_public_key(recipient_pk.to_vec())
-        .await
-        .map_err(|e| format!("GetCluePublicKey failed: {e}"))?;
-    if clue_pk.is_empty() {
-        return Err(
-            "GetCluePublicKey returned empty clue public key; recipient must register UnifOMR"
-                .into(),
-        );
-    }
-    crate::unifomr::verify_directory_attestation(
-        &info.directory_attest_pubkey,
+        .map_err(|e| format!("GetClueKeyBucket failed: {e}"))?
+        .ok_or("recipient has no UnifOMR clue key on this lightwalletd")?;
+    crate::unifomr::verify_clue_pk_ownership(
         network_byte,
-        key_version,
+        entry.key_version,
         recipient_pk,
-        &clue_pk,
-        &ownership_proof,
+        &entry.clue_public_key,
+        &entry.ownership_proof,
     )
-    .map_err(|e| {
-        format!(
-            "GetCluePublicKey directory attestation failed ({e}); treating as unregistered \
-             or MITM"
-        )
-    })?;
-    let pk = crate::unifomr::deserialize_public_key(&clue_pk)
+    .map_err(|e| format!("UnifOMR clue key ownership proof failed ({e})"))?;
+    let pk = crate::unifomr::deserialize_public_key(&entry.clue_public_key)
         .map_err(|e| format!("Invalid UnifOMR clue public key: {e}"))?;
     let clue = crate::unifomr::build_omr_clue_from_pk(&pk);
     tracing::info!(
         target: "wallet-tx",
-        "Using verified UnifOMR clue public key for recipient"
+        "Using the recipient-signed UnifOMR clue public key"
     );
     Ok((SCHEME_UNIFOMR, clue))
 }
