@@ -466,10 +466,18 @@ pub fn on_background() {
     crate::tor::on_suspend();
 }
 
+/// Back in the foreground. This is not a network change; the platforms report
+/// those through [`on_network_changed`], which drops the Nym tunnel. Dropping
+/// it on every resume cut DarkIRC's peer links and paid for a new mixnet
+/// bootstrap after even a short trip to the background. Keep the tunnel,
+/// forget its health proof, and reset the gRPC channels, which rarely survive
+/// a suspend.
 pub fn on_foreground() {
     let was = SUSPENDED.swap(false, Ordering::SeqCst);
     if was {
-        on_network_changed();
+        #[cfg(feature = "nym")]
+        crate::nym::on_resume();
+        crate::lightwallet_client::invalidate_lightwallet_client_pool();
     }
 }
 

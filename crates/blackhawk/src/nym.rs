@@ -228,6 +228,16 @@ pub(crate) fn on_suspend() {
     clear_dns_cache();
 }
 
+/// Forget the tunnel's last health proof on return to the foreground.
+/// `Instant` stops while the device sleeps, so a proof taken before suspend
+/// can still look fresh. The tunnel and its live streams stay; if it died in
+/// the background, the next failed dial probes it and replaces it.
+pub(crate) fn on_resume() {
+    if let Ok(mut last) = LAST_HEALTHY.lock() {
+        *last = None;
+    }
+}
+
 /// Block until the Nym tunnel is up (or `timeout` elapses / bootstrap failed).
 #[cfg(test)]
 pub fn wait_until_running(timeout: Duration) -> Result<(), crate::DarkfiWalletNativeError> {
@@ -970,6 +980,24 @@ mod tests {
         assert_eq!(dns_cache_get("CACHE-TEST.EXAMPLE"), Some(ip));
         assert_eq!(dns_cache_get("cache-miss.example"), None);
         clear_dns_cache();
+    }
+
+    /// Returning to the foreground is not a network change: the tunnel, and
+    /// the DarkIRC peer links it carries, must survive. Only the health proof,
+    /// which can predate a deep sleep, is forgotten.
+    #[test]
+    fn resume_keeps_the_tunnel_and_forgets_its_health_proof() {
+        let _guard = DNS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        DROP_TUNNEL.store(false, Ordering::SeqCst);
+        mark_healthy(7);
+        on_suspend();
+        on_resume();
+        assert!(!DROP_TUNNEL.load(Ordering::SeqCst));
+        assert!(LAST_HEALTHY.lock().unwrap().is_none());
+        on_network_changed();
+        assert!(DROP_TUNNEL.swap(false, Ordering::SeqCst));
     }
 
     #[test]
