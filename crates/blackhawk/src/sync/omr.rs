@@ -163,27 +163,46 @@ pub(super) async fn load_window_blocks(
     padded_start: u32,
     padded_end: u32,
     matching_heights: &[u32],
-    use_pir: bool,
+    selection: &PirSelection,
     trial_decrypt_all: bool,
 ) -> Result<Vec<crate::lightwallet_client::LightCompactBlock>, String> {
+    let (window_start, window_end) = selection.window;
     load_window_blocks_with(
         matching_heights,
-        use_pir,
+        true,
         trial_decrypt_all,
         || {
             fetch_blocks_via_pir(
                 client,
                 wallet_secret,
                 network,
-                padded_start,
-                padded_end,
-                matching_heights,
+                window_start,
+                window_end,
+                &selection.slots,
+                selection.message_count,
             )
         },
-        || fetch_dummy_pir_batch(client, wallet_secret, network, padded_start, padded_end),
+        || {
+            fetch_dummy_pir_batch(
+                client,
+                wallet_secret,
+                network,
+                window_start,
+                window_end,
+                selection.message_count,
+            )
+        },
         || client.get_compact_output_bodies(padded_start, padded_end),
     )
     .await
+}
+
+/// The Round-2 PIR selection for one digest window: the matched message
+/// slots (all detection keys combined) out of `message_count` messages.
+pub(super) struct PirSelection {
+    pub window: (u32, u32),
+    pub slots: Vec<usize>,
+    pub message_count: usize,
 }
 
 /// Digest, then padded commitments, nullifiers, and blocks for one window.
@@ -209,6 +228,8 @@ pub(super) async fn prepare_omr_window(
     let (mut scan_end, padded_start, padded_end) = size_omr_window(scan_start, tip, max_range);
     sync_engine.set_status_message("UnifOMR scanning 1/2…");
     let mut matching_heights = Vec::new();
+    let mut selected_slots = std::collections::BTreeSet::new();
+    let mut message_count = 0usize;
     for secret in omr_secrets {
         let client_crypto = crate::unifomr::UnifOmrClient::from_wallet(&secret[..], network)?;
         let secret_tag = crate::lightwallet_client::omr_secret_pool_tag(&secret[..], network);
@@ -238,12 +259,20 @@ pub(super) async fn prepare_omr_window(
                 }
             }
         }
-        let heights = decrypt_unif_omr_heights(
+        // Every key's digest covers the same window, so slots line up.
+        let slots = decrypt_unif_omr_slots(
             std::slice::from_ref(&client_crypto),
             &digest_bytes,
-            &slot_heights,
+            slot_heights.len(),
         )?;
-        matching_heights.extend(heights);
+        message_count = slot_heights.len();
+        for slot in slots {
+            let height = slot_heights[slot];
+            if height >= scan_start && height <= scan_end {
+                matching_heights.push(height);
+                selected_slots.insert(slot);
+            }
+        }
     }
     matching_heights.sort_unstable();
     matching_heights.dedup();
@@ -261,6 +290,11 @@ pub(super) async fn prepare_omr_window(
         tip,
     )
     .await?;
+    let selection = PirSelection {
+        window: (padded_start, padded_end),
+        slots: selected_slots.into_iter().collect(),
+        message_count,
+    };
     let mut blocks = load_window_blocks(
         client,
         primary_secret,
@@ -268,7 +302,7 @@ pub(super) async fn prepare_omr_window(
         commit_start,
         commit_end,
         &matching_heights,
-        true,
+        &selection,
         trial_decrypt_all,
     )
     .await?;
@@ -1574,62 +1608,66 @@ pub(super) fn publish_scan_status(sync_engine: &SyncEngine, _drk: &drk::Drk) {
     }
 }
 
-/// Decrypt UnifOMR Round-1 digest(s) and collect matching heights.
-///
-/// `slot_heights` is the response's packed slot → height map (same for every
-/// key); slot `i` decrypts to a match iff its clue is pertinent, mapping to
-/// `slot_heights[i]`. Single-key responses are unframed; multi-key responses are
-/// length-prefixed frames (one digest per detection key), matching lightwalletd.
-pub(super) fn decrypt_unif_omr_heights(
+/// Decrypt UnifOMR Round-1 digest(s) and collect the matching message slots
+/// (sorted, de-duplicated). Single-key responses are unframed; multi-key
+/// responses are length-prefixed frames (one digest per detection key),
+/// matching lightwalletd.
+pub(super) fn decrypt_unif_omr_slots(
     clients: &[crate::unifomr::UnifOmrClient],
     encrypted_digest: &[u8],
-    slot_heights: &[u32],
-) -> Result<Vec<u32>, String> {
+    message_count: usize,
+) -> Result<Vec<usize>, String> {
     use std::collections::BTreeSet;
 
     if clients.is_empty() {
         return Err("No UnifOMR clients for digest decrypt".into());
     }
     if clients.len() == 1 {
-        let slots = clients[0]
-            .decrypt_digest_slots(encrypted_digest)
-            .map_err(|e| format!("UnifOMR digest decrypt failed: {e}"))?;
-        return crate::unifomr::UnifOmrClient::range_check_matches(&slots, slot_heights)
-            .map_err(|e| e.to_string());
+        return clients[0]
+            .decrypt_matching_slots(encrypted_digest, message_count)
+            .map_err(|e| format!("UnifOMR digest decrypt failed: {e}"));
     }
-
-    let mut heights = BTreeSet::new();
+    let mut slots = BTreeSet::new();
     let mut off = 0usize;
     for (i, client_crypto) in clients.iter().enumerate() {
-        if off
-            .checked_add(4)
-            .is_none_or(|e| e > encrypted_digest.len())
-        {
-            return Err(format!("truncated multi-key UnifOMR digest at key[{i}]"));
-        }
-        let len = u32::from_le_bytes([
-            encrypted_digest[off],
-            encrypted_digest[off + 1],
-            encrypted_digest[off + 2],
-            encrypted_digest[off + 3],
-        ]) as usize;
+        let len_bytes = encrypted_digest
+            .get(off..off.saturating_add(4))
+            .filter(|b| b.len() == 4)
+            .ok_or_else(|| format!("truncated multi-key UnifOMR digest at key[{i}]"))?;
+        let len =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
         off += 4;
-        let Some(end) = off.checked_add(len) else {
-            return Err(format!("UnifOMR digest length overflow for key[{i}]"));
-        };
-        if end > encrypted_digest.len() {
-            return Err(format!("truncated UnifOMR digest frame for key[{i}]"));
-        }
-        let frame = &encrypted_digest[off..end];
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| format!("UnifOMR digest length overflow for key[{i}]"))?;
+        let frame = encrypted_digest
+            .get(off..end)
+            .ok_or_else(|| format!("truncated UnifOMR digest frame for key[{i}]"))?;
         off = end;
-        let slots = client_crypto
-            .decrypt_digest_slots(frame)
-            .map_err(|e| format!("UnifOMR digest decrypt failed for key[{i}]: {e}"))?;
-        for h in crate::unifomr::UnifOmrClient::range_check_matches(&slots, slot_heights)? {
-            heights.insert(h);
-        }
+        slots.extend(
+            client_crypto
+                .decrypt_matching_slots(frame, message_count)
+                .map_err(|e| format!("UnifOMR digest decrypt failed for key[{i}]: {e}"))?,
+        );
     }
-    Ok(heights.into_iter().collect())
+    Ok(slots.into_iter().collect())
+}
+
+/// Matching heights (sorted, de-duplicated) for the digest's slots.
+#[cfg(test)]
+pub(super) fn decrypt_unif_omr_heights(
+    clients: &[crate::unifomr::UnifOmrClient],
+    encrypted_digest: &[u8],
+    slot_heights: &[u32],
+) -> Result<Vec<u32>, String> {
+    let mut heights: Vec<u32> =
+        decrypt_unif_omr_slots(clients, encrypted_digest, slot_heights.len())?
+            .into_iter()
+            .map(|i| slot_heights[i])
+            .collect();
+    heights.sort_unstable();
+    heights.dedup();
+    Ok(heights)
 }
 
 /// Redact potentially sensitive information from sync error messages.

@@ -57,8 +57,9 @@ pub const FLAG_HAS_RECIPIENT: u8 = 0x01;
 /// BLE must never carry these lightwalletd method tags.
 pub const BLE_FORBIDDEN_LWD: &[&str] = &[
     "GetUnifOmrDigest",
-    "FetchPirBatch",
-    "FetchPirBatchStream",
+    "GetUnifOmrDigestFromPool",
+    "RegisterDetectionKey",
+    "FetchPirMessages",
     "GetBlockRange",
     "GetNoteCommitments",
     "GetNullifiers",
@@ -71,7 +72,7 @@ pub const BLE_ALLOWED_LWD: &[&str] = &[
     "GetOmrCapabilities",
     "SendTransaction",
     "RegisterCluePublicKey",
-    "GetCluePublicKey",
+    "GetClueKeyBucket",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

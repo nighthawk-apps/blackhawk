@@ -611,7 +611,6 @@ fn light_server_info_default_fields() {
         omr_supported: true,
         best_block_hash: vec![0xAA; 32],
         backend_version: "darkfid 0.5.0".into(),
-        directory_attest_pubkey: vec![0xBB; 32],
         proto_version: CLIENT_PROTO_VERSION.into(),
         proto_version_mismatch: false,
         tip_fetched_unix: 0,
@@ -632,7 +631,6 @@ fn light_server_info_empty_optional_fields() {
         omr_supported: false,
         best_block_hash: vec![],
         backend_version: String::new(),
-        directory_attest_pubkey: vec![],
         proto_version: String::new(),
         proto_version_mismatch: false,
         tip_fetched_unix: 0,
@@ -653,11 +651,11 @@ fn min_encrypted_note_len_covers_ephem_key_and_tag() {
 }
 
 #[test]
-fn proto_major_mismatch_lockstep_2x() {
-    assert!(!proto_major_mismatch("2.0.0", CLIENT_PROTO_VERSION));
-    assert!(!proto_major_mismatch("2.1.4", CLIENT_PROTO_VERSION));
-    assert!(proto_major_mismatch("1.0.0", CLIENT_PROTO_VERSION));
-    assert!(proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
+fn proto_major_mismatch_lockstep_3x() {
+    assert!(!proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
+    assert!(!proto_major_mismatch("3.1.4", CLIENT_PROTO_VERSION));
+    assert!(proto_major_mismatch("2.2.0", CLIENT_PROTO_VERSION));
+    assert!(proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
     assert!(proto_major_mismatch("", CLIENT_PROTO_VERSION));
     assert!(proto_major_mismatch("not-semver", CLIENT_PROTO_VERSION));
 }
@@ -894,66 +892,6 @@ fn detection_key_pool_keys_by_endpoint_network_and_rejects_zero_expiry() {
     engine.set_strict_omr_only(false);
     assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_none());
     assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_none());
-}
-
-#[test]
-fn directory_attest_pin_store_tofu_persists_and_fails_closed() {
-    use darkfi_sdk::crypto::Keypair;
-    use rand::rngs::OsRng;
-
-    let dir = std::env::temp_dir().join(format!(
-        "blackhawk-dir-attest-pin-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let pk_a = Keypair::random(&mut OsRng).public.to_bytes();
-    let pk_b = Keypair::random(&mut OsRng).public.to_bytes();
-    let ep_a = "https://lwd-a.example:9067";
-    let ep_b = "https://lwd-b.example:9067";
-
-    {
-        let mut store = DirectoryAttestPinStore::new(Some(dir.clone()));
-
-        // Empty key allowed before pinning when not required (trial-decrypt / older LWD).
-        assert!(store.verify_or_pin(ep_a, &[], false).is_ok());
-        // Required mode rejects empty key without pinning.
-        assert!(store.verify_or_pin(ep_a, &[], true).is_err());
-
-        // Reject all-zero and malformed keys without poisoning TOFU.
-        assert!(store.verify_or_pin(ep_a, &[0u8; 32], true).is_err());
-        assert!(store.verify_or_pin(ep_a, &[0xFFu8; 32], true).is_err());
-
-        // First valid key pins on first use.
-        assert!(store.verify_or_pin(ep_a, &pk_a, true).is_ok());
-        // Normalized trailing slash matches same pin.
-        assert!(store
-            .verify_or_pin("https://lwd-a.example:9067/", &pk_a, true)
-            .is_ok());
-        // Different valid key fails closed.
-        assert!(store.verify_or_pin(ep_a, &pk_b, true).is_err());
-        // Omitting key after pin fails closed even when require_present=false.
-        assert!(store.verify_or_pin(ep_a, &[], false).is_err());
-
-        // Independent endpoint pins independently.
-        assert!(store.verify_or_pin(ep_b, &pk_b, true).is_ok());
-    }
-
-    // Reload from disk in a fresh store and confirm pins persisted.
-    {
-        let mut reloaded = DirectoryAttestPinStore::new(Some(dir.clone()));
-        assert!(reloaded.verify_or_pin(ep_a, &pk_a, true).is_ok());
-        assert!(reloaded.verify_or_pin(ep_a, &pk_b, true).is_err());
-        assert!(reloaded.verify_or_pin(ep_b, &pk_b, true).is_ok());
-
-        // Reset clears pin for ep_a only, allowing rotation.
-        reloaded.reset(ep_a);
-        assert!(reloaded.verify_or_pin(ep_a, &pk_b, true).is_ok());
-        assert!(reloaded.verify_or_pin(ep_b, &pk_b, true).is_ok());
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

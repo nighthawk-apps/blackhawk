@@ -1,7 +1,7 @@
 use super::*;
 
 /// Client proto version used for major-version lockstep with lightwalletd.
-pub const CLIENT_PROTO_VERSION: &str = "2.2.0";
+pub const CLIENT_PROTO_VERSION: &str = "3.0.0";
 
 /// True when both sides parse as semver and the major versions differ.
 /// True when the server version is missing or its major differs from this wallet.
@@ -186,8 +186,6 @@ pub struct LightServerInfo {
     /// Backend node (darkfid) version (finding 5.9).
     /// Empty string if server doesn't report it.
     pub backend_version: String,
-    /// 32-byte directory attest public key for GetCluePublicKey proofs.
-    pub directory_attest_pubkey: Vec<u8>,
     /// Monotonic proto version string (e.g. "2.0.0").
     pub proto_version: String,
     /// Whether server proto version is incompatible with client.

@@ -11,7 +11,7 @@
  */
 
 use crate::detector::check_fresh_ciphertext;
-use crate::params::{pir_bfv_params, SCHEME_UNIFOMR};
+use crate::params::{pir_bfv_params, MAX_PIR_STRIPES, SCHEME_UNIFOMR};
 use fhe::bfv::{BfvParameters, Ciphertext, Encoding, Plaintext, PublicKey, SecretKey};
 use fhe_traits::{
     DeserializeParametrized, FheDecoder, FheDecrypter, FheEncoder, FheEncrypter, Serialize,
@@ -24,23 +24,14 @@ use std::sync::Arc;
 /// Domain separation for Round-2 PIR key material.
 pub const UNIFOMR_PIR_DOMAIN: &[u8] = b"DarkFi-UnifOMR-PirKey-v1";
 
-/// Hard cap on limbs fetched per height (65,534 byte max payload + 2B length limb).
-pub const MAX_PIR_LIMBS: usize = 32_768;
+/// Hard cap on limbs in one Round-2 request: the fixed message-entry size.
+pub const MAX_PIR_LIMBS: usize = crate::pir_message::PIR_MESSAGE_LIMBS;
 
 /// Payload bytes per data limb; must stay below the BFV plaintext modulus.
 pub const PIR_LIMB_BYTES: usize = 2;
 
-/// Max stripes (must match server `MAX_PIR_STRIPES`).
-pub const MAX_PIR_STRIPES: usize = 8;
-
-/// Max compact-block bytes reassemblable via PIR (`MAX_PIR_LIMBS` includes length limb).
-pub const MAX_PIR_PAYLOAD_BYTES: usize = (MAX_PIR_LIMBS - 1) * PIR_LIMB_BYTES;
-
-/// Round a needed limb count up to the next power of two (min 8).
-pub fn padded_limb_count(needed: usize) -> usize {
-    let n = needed.clamp(8, MAX_PIR_LIMBS);
-    n.next_power_of_two().min(MAX_PIR_LIMBS)
-}
+/// Max payload bytes reassemblable via PIR (one message entry).
+pub const MAX_PIR_PAYLOAD_BYTES: usize = crate::pir_message::PIR_MESSAGE_MAX_BYTES;
 
 /// Derive PIR client seed from wallet secret (independent of detection key).
 pub fn derive_pir_seed(wallet_secret: &[u8], network: u8) -> Result<[u8; 32], String> {
@@ -195,13 +186,6 @@ impl BatchPirServer {
                 .map_err(|e| format!("PIR mod-switch: {e:?}"))?;
         }
         Ok(ct)
-    }
-
-    pub fn evaluate_limb_bytes(&self, query_bytes: &[u8], db: &[u64]) -> Result<Vec<u8>, String> {
-        let query = Ciphertext::from_bytes(query_bytes, &self.params)
-            .map_err(|e| format!("PIR query deserialize: {e:?}"))?;
-        check_fresh_ciphertext(&query, &self.params).map_err(|e| format!("PIR query: {e}"))?;
-        Ok(self.evaluate_limb(&query, db)?.to_bytes())
     }
 
     /// Evaluate all stripes for one limb from pre-parsed queries.
@@ -382,29 +366,6 @@ impl BatchPirClient {
             .collect()
     }
 
-    /// Single-stripe one-hot query (window <= degree).
-    pub fn generate_query(&self, index: usize, window_size: usize) -> Result<Vec<u8>, String> {
-        Ok(self
-            .generate_sealpir_queries(&[index], window_size)?
-            .remove(0))
-    }
-
-    /// Multi-hot query within one stripe (window <= degree).
-    pub fn generate_batch_query(
-        &self,
-        indices: &[usize],
-        window_size: usize,
-    ) -> Result<Vec<u8>, String> {
-        let mut q = self.generate_sealpir_queries(indices, window_size)?;
-        if q.len() != 1 {
-            return Err(format!(
-                "window {window_size} spans {} stripes; use generate_sealpir_queries",
-                q.len()
-            ));
-        }
-        Ok(q.remove(0))
-    }
-
     pub fn decrypt_response(&self, response: &[u8]) -> Result<Vec<u64>, String> {
         let ct = Ciphertext::from_bytes(response, &self.params)
             .map_err(|e| format!("PIR response: {e:?}"))?;
@@ -532,20 +493,25 @@ mod tests {
 
     #[test]
     fn test_payload_limit() {
-        assert_eq!(MAX_PIR_PAYLOAD_BYTES, 65_534);
         assert_eq!(pir_payload_limb_count(0), None);
         assert_eq!(pir_payload_limb_count(1), Some(2));
         assert_eq!(pir_payload_limb_count(3), Some(3));
-        assert_eq!(pir_payload_limb_count(65_534), Some(MAX_PIR_LIMBS));
-        assert_eq!(pir_payload_limb_count(65_535), None);
+        assert_eq!(
+            pir_payload_limb_count(MAX_PIR_PAYLOAD_BYTES as u64),
+            Some(MAX_PIR_LIMBS)
+        );
+        assert_eq!(
+            pir_payload_limb_count(MAX_PIR_PAYLOAD_BYTES as u64 + 1),
+            None
+        );
     }
 
     #[test]
     fn test_bfv_payload_roundtrip_and_parsed_batch() {
         let client = BatchPirClient::from_seed([5u8; 32]).unwrap();
         let server = BatchPirServer::with_unifomr_params().unwrap();
-        let mut target = vec![0xFFu8; 10_001];
-        for (i, b) in target.iter_mut().enumerate().skip(1000) {
+        let mut target = vec![0xFFu8; MAX_PIR_PAYLOAD_BYTES];
+        for (i, b) in target.iter_mut().enumerate().skip(100) {
             *b = (i * 131 % 256) as u8;
         }
         let payloads = vec![vec![0xAAu8; 500], target.clone(), b"x".to_vec()];

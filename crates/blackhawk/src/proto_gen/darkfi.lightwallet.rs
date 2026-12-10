@@ -76,9 +76,7 @@ pub struct CompactOutputBody {
     pub tx_hash: ::prost::alloc::vec::Vec<u8>,
     /// MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
     /// 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
-    /// 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
-    /// func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
-    /// caches left this field at proto3 default 0 ("unrecorded").
+    /// 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
     #[prost(uint32, tag = "9")]
     pub func_code: u32,
 }
@@ -148,9 +146,7 @@ pub struct CompactOutput {
     pub omr_metadata_enc: ::prost::alloc::vec::Vec<u8>,
     /// MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
     /// 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
-    /// 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
-    /// func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
-    /// caches left this field at proto3 default 0 ("unrecorded").
+    /// 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
     #[prost(uint32, tag = "7")]
     pub func_code: u32,
 }
@@ -355,10 +351,6 @@ pub struct LightInfo {
     /// / Backend node version string
     #[prost(string, tag = "8")]
     pub backend_version: ::prost::alloc::string::String,
-    /// 32-byte Schnorr public key for GetCluePublicKey directory attestations.
-    /// Clients verify ownership_proof against this key (not the payment key).
-    #[prost(bytes = "vec", tag = "9")]
-    pub directory_attest_pubkey: ::prost::alloc::vec::Vec<u8>,
     /// Protocol version for forward-compatible version negotiation.
     /// Clients compare against their compiled proto version.
     #[prost(string, tag = "10")]
@@ -424,12 +416,8 @@ pub struct OmrDigestResponse {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DetectionKeyChunk {
-    /// Only set on the first chunk (header).  Ignored on subsequent chunks.
-    #[prost(uint32, tag = "1")]
-    pub start_height: u32,
-    #[prost(uint32, tag = "2")]
-    pub end_height: u32,
-    /// Expected number of detection keys that will follow (cap 16).
+    /// Expected number of detection keys that will follow (cap 16). Only read
+    /// from the first chunk.
     #[prost(uint32, tag = "3")]
     pub num_keys: u32,
     /// Raw detection key bytes (partial or complete).
@@ -460,13 +448,6 @@ pub struct OmrCapabilities {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PaymentPubkey {
-    /// 32-byte DarkFi payment public key
-    #[prost(bytes = "vec", tag = "1")]
-    pub payment_pubkey: ::prost::alloc::vec::Vec<u8>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CluePublicKeyRegistration {
     #[prost(bytes = "vec", tag = "1")]
     pub payment_pubkey: ::prost::alloc::vec::Vec<u8>,
@@ -488,59 +469,53 @@ pub struct CluePublicKeyRegistration {
     pub key_version: u64,
 }
 #[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClueKeyBucketRequest {
+    /// Bucket index in \[0, 2^CLUE_BUCKET_BITS).
+    #[prost(uint32, tag = "1")]
+    pub bucket: u32,
+}
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CluePublicKey {
+pub struct ClueKeyEntry {
     #[prost(bytes = "vec", tag = "1")]
+    pub payment_pubkey: ::prost::alloc::vec::Vec<u8>,
+    /// Serialized UnifOMR RLWE public key (unifomr::serialize_public_key).
+    #[prost(bytes = "vec", tag = "2")]
     pub clue_public_key: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bool, tag = "2")]
-    pub found: bool,
-    /// Directory attestation (fixed padded wire length), signed by
-    /// LightInfo.directory_attest_pubkey over:
-    /// b"DarkFi-UnifOMR-DirAttest" || network || key_version || payment_pk || clue_pk
-    /// Real and decoy entries both verify. Clients MUST verify this (not a
-    /// payment-key Schnorr) before building a clue.
-    #[prost(bytes = "vec", tag = "3")]
-    pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
-    /// key_version from registration, or 1 for a decoy entry.
-    #[prost(uint64, tag = "4")]
+    #[prost(uint64, tag = "3")]
     pub key_version: u64,
+    /// The recipient's registration signature (darkfi-serial Schnorr) by the
+    /// payment key, over the CluePublicKeyRegistration message.
+    #[prost(bytes = "vec", tag = "4")]
+    pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClueKeyBucket {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<ClueKeyEntry>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BatchPirRequest {
-    /// BFV ciphertexts: SealPIR-style striped selection (one CT per stripe) over \[start_height, end_height\].
-    /// For multi-limb payloads, client sends one query CT per request (limb_index).
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    pub query_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// Inclusive height window the selection vector indexes into (slot i = start_height + i).
-    #[prost(uint32, tag = "2")]
+pub struct PirMessagesRequest {
+    /// The padded window of the digest this retrieval follows.
+    #[prost(uint32, tag = "1")]
     pub start_height: u32,
-    #[prost(uint32, tag = "3")]
+    #[prost(uint32, tag = "2")]
     pub end_height: u32,
-    /// Which limb of the protobuf CompactBlock to retrieve (0-based). Limb 0 is the
-    /// byte length; limb i >= 1 is bytes \[2(i-1), 2i) as a little-endian u16
-    /// (last chunk zero-padded), so every limb stays below the BFV plaintext modulus.
-    #[prost(uint32, tag = "4")]
-    pub limb_index: u32,
-    /// Number of consecutive limbs `[limb_index .. limb_index + limb_count)` for
-    /// FetchPirBatchStream. `0` is treated as `1`.
-    #[prost(uint32, tag = "5")]
-    pub limb_count: u32,
+    /// One BFV selection ciphertext per stripe of BFV_DEGREE messages,
+    /// covering the window's message count (slot_heights length).
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub query_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BatchPirResponse {
-    /// BFV ciphertext(s) encrypting the selected limb(s) / packed payload fragments.
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    pub payload_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BatchPirChunk {
-    /// 0-based limb column index corresponding to `BatchPirRequest.limb_index + k`.
+pub struct PirMessagesChunk {
+    /// 0-based limb index; limb 0 is each entry's byte length.
     #[prost(uint32, tag = "1")]
     pub limb_index: u32,
-    /// BFV ciphertexts (one per stripe) encrypting this limb across the requested heights.
+    /// One BFV ciphertext per stripe.
     #[prost(bytes = "vec", repeated, tag = "2")]
     pub payload_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
@@ -906,45 +881,10 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Phase 1: UnifOMR Detection (Linear Partial Decryption)
-        /// Client streams the detection key(s) in ~1 MiB chunks, avoiding the need
-        /// for a 160 MiB single-message gRPC limit.
-        /// The first message MUST be a DetectionKeyChunk with header fields set.
-        /// Kept for clients that have not registered a pooled handle.
-        pub async fn get_unif_omr_digest(
-            &mut self,
-            request: impl tonic::IntoStreamingRequest<Message = super::DetectionKeyChunk>,
-        ) -> std::result::Result<
-            tonic::Response<super::OmrDigestResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetUnifOmrDigest",
-            );
-            let mut req = request.into_streaming_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetUnifOmrDigest",
-                    ),
-                );
-            self.inner.client_streaming(req, path, codec).await
-        }
-        /// Upload a detection key once and receive a server-chosen handle.
-        /// Reuses DetectionKeyChunk. start_height and end_height on the chunks are
-        /// ignored; the digest range is PoolDigestRequest. The handle expires 24h
-        /// after registration. NOT_FOUND from GetUnifOmrDigestFromPool means
-        /// register again.
+        /// Phase 1: UnifOMR detection (linear partial decryption).
+        /// Upload detection key(s) once, streamed in ~1 MiB DetectionKeyChunks, and
+        /// receive a server-chosen handle. The handle expires 24h after
+        /// registration. NOT_FOUND from GetUnifOmrDigestFromPool means register again.
         pub async fn register_detection_key(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::DetectionKeyChunk>,
@@ -974,9 +914,8 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.client_streaming(req, path, codec).await
         }
-        /// Digest for a previously registered detection key. Same evaluator and
-        /// height-window rules as GetUnifOmrDigest. NOT_FOUND if the handle is
-        /// missing or expired.
+        /// Digest for a previously registered detection key over a padded window.
+        /// NOT_FOUND if the handle is missing or expired.
         pub async fn get_unif_omr_digest_from_pool(
             &mut self,
             request: impl tonic::IntoRequest<super::PoolDigestRequest>,
@@ -1006,12 +945,16 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Phase 2: Batch PIR Fetch (Non-Linear Payload Retrieval)
-        pub async fn fetch_pir_batch(
+        /// Phase 2: fixed-shape PIR over the digest window's messages (one entry
+        /// per clue-carrying output, in digest slot order). Every response streams
+        /// exactly PIR_MESSAGE_LIMBS limbs, whatever the client selected, so the
+        /// server cannot tell whether, or how much, a wallet matched. Clients send
+        /// an all-zero selection when nothing matched.
+        pub async fn fetch_pir_messages(
             &mut self,
-            request: impl tonic::IntoRequest<super::BatchPirRequest>,
+            request: impl tonic::IntoRequest<super::PirMessagesRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::BatchPirResponse>,
+            tonic::Response<tonic::codec::Streaming<super::PirMessagesChunk>>,
             tonic::Status,
         > {
             self.inner
@@ -1024,45 +967,14 @@ pub mod dark_fi_light_wallet_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirBatch",
+                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirMessages",
             );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(
                     GrpcMethod::new(
                         "darkfi.lightwallet.DarkFiLightWallet",
-                        "FetchPirBatch",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        /// Streaming Batch PIR Fetch: evaluates `[limb_index, limb_index + limb_count)` in one
-        /// request so Round-2 retrieval finishes in 2 RPCs (length limb + bucketed body limbs).
-        pub async fn fetch_pir_batch_stream(
-            &mut self,
-            request: impl tonic::IntoRequest<super::BatchPirRequest>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::BatchPirChunk>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirBatchStream",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "FetchPirBatchStream",
+                        "FetchPirMessages",
                     ),
                 );
             self.inner.server_streaming(req, path, codec).await
@@ -1311,8 +1223,8 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Publish the wallet's UnifOMR RLWE clue public key (pk_clue), keyed by
-        /// payment pubkey hash. Senders look this up before GenClue.
+        /// Publish a payment address's UnifOMR RLWE clue public key, signed by
+        /// that address's payment key.
         pub async fn register_clue_public_key(
             &mut self,
             request: impl tonic::IntoRequest<super::CluePublicKeyRegistration>,
@@ -1339,11 +1251,15 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Fetch a recipient's UnifOMR clue public key by payment pubkey (32 bytes).
-        pub async fn get_clue_public_key(
+        /// Every registration in one directory bucket (blackhawk-unifomr
+        /// clue_key_bucket of the payment pubkey). The sender picks its recipient
+        /// locally and verifies the recipient's own ownership proof, so the server
+        /// learns only the bucket and cannot substitute a key. An unregistered
+        /// recipient is absent: send without a clue (trial decryption finds it).
+        pub async fn get_clue_key_bucket(
             &mut self,
-            request: impl tonic::IntoRequest<super::PaymentPubkey>,
-        ) -> std::result::Result<tonic::Response<super::CluePublicKey>, tonic::Status> {
+            request: impl tonic::IntoRequest<super::ClueKeyBucketRequest>,
+        ) -> std::result::Result<tonic::Response<super::ClueKeyBucket>, tonic::Status> {
             self.inner
                 .ready()
                 .await
@@ -1354,14 +1270,14 @@ pub mod dark_fi_light_wallet_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetCluePublicKey",
+                "/darkfi.lightwallet.DarkFiLightWallet/GetClueKeyBucket",
             );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(
                     GrpcMethod::new(
                         "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetCluePublicKey",
+                        "GetClueKeyBucket",
                     ),
                 );
             self.inner.unary(req, path, codec).await

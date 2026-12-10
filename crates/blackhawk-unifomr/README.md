@@ -1,6 +1,6 @@
 # blackhawk-unifomr
 
-MIT-licensed UnifOMR v2 (ePrint 2026/910, Param2). This crate is the only OMR implementation in Blackhawk: RLWE clues, a BFV partial-decryption detector, streaming Batch PIR, and clue-directory helpers.
+MIT-licensed UnifOMR v2 (ePrint 2026/910, Param2). This crate is the only OMR implementation in Blackhawk: RLWE clues, a BFV partial-decryption detector, fixed-shape message PIR, and the recipient-signed, bucketed clue-key directory.
 
 It depends only on crates.io crates. It does not link DarkFi. Schnorr ownership proofs that need `darkfi-sdk` stay in the `blackhawk` crate (`blackhawk::unifomr`).
 
