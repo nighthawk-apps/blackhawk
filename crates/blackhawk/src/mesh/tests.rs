@@ -99,6 +99,27 @@ fn lwd_allowlist_rejects_unifomr_digest() {
 }
 
 #[test]
+fn lwd_allowlist_refuses_unifomr_clue_directory() {
+    for m in [
+        "GetClueKeyBucket",
+        "RegisterCluePublicKey",
+        "getcluekeybucket",
+    ] {
+        assert!(
+            !BLE_ALLOWED_LWD
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(m)),
+            "{m}"
+        );
+        let payload = format!("{m}\n").into_bytes();
+        assert!(
+            matches!(validate_lwd_ctrl(&payload), Err(LwdCtrlError::Forbidden(_))),
+            "{m}"
+        );
+    }
+}
+
+#[test]
 fn lwd_allowlist_rejects_pir_and_blocks() {
     for m in BLE_FORBIDDEN_LWD {
         let payload = format!("{m}\nxxxx").into_bytes();

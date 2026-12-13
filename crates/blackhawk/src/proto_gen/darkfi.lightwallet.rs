@@ -372,7 +372,8 @@ pub struct DetectionKeyHandle {
     #[prost(uint64, tag = "2")]
     pub expires_unix: u64,
 }
-/// Digest window for a pooled detection key. Height rules match GetUnifOmrDigest.
+/// Digest window for a pooled detection key: the inclusive height range
+/// \[start_height, end_height\].
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PoolDigestRequest {
@@ -405,14 +406,17 @@ pub struct OmrDigestResponse {
     /// multi-key response.
     #[prost(bytes = "vec", tag = "3")]
     pub slot_heights: ::prost::alloc::vec::Vec<u8>,
+    /// 32-byte hash of the block at the request's end_height: the chain the
+    /// digest was computed over. The client echoes it as
+    /// PirMessagesRequest.expected_end_hash so Round 2 reads the same chain.
+    #[prost(bytes = "vec", tag = "4")]
+    pub window_end_hash: ::prost::alloc::vec::Vec<u8>,
 }
-/// Client-streaming message for GetUnifOmrDigest and RegisterDetectionKey.
-/// The first chunk MUST carry the header fields (start/end height, key count).
-/// Subsequent chunks carry raw detection key bytes.  Multiple keys are sent
-/// sequentially: finish key 0's bytes, then key 1's bytes, etc.  Each key
+/// Client-streaming message for RegisterDetectionKey. The first chunk carries
+/// num_keys. Every chunk carries raw detection key bytes. Multiple keys are
+/// sent sequentially: finish key 0's bytes, then key 1's bytes, etc. Each key
 /// boundary is indicated by `key_done = true` on the last chunk of that key.
-/// RegisterDetectionKey ignores start_height and end_height; the digest range
-/// is PoolDigestRequest.
+/// The digest range is chosen later, per PoolDigestRequest.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DetectionKeyChunk {
@@ -508,6 +512,13 @@ pub struct PirMessagesRequest {
     /// covering the window's message count (slot_heights length).
     #[prost(bytes = "vec", repeated, tag = "3")]
     pub query_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// OmrDigestResponse.window_end_hash from Round 1. When set (32 bytes), the
+    /// server answers ABORTED if its block at end_height now has another hash
+    /// (a reorg between the rounds) instead of serving another chain's
+    /// messages; the client then starts the window again from Round 1. Any
+    /// other non-empty length is INVALID_ARGUMENT. Empty skips the check.
+    #[prost(bytes = "vec", tag = "4")]
+    pub expected_end_hash: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

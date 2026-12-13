@@ -225,13 +225,28 @@ pub struct RpcMetrics {
     pub block_requests: AtomicU64,
 }
 
+/// Round-1 UnifOMR digest for one pooled detection key over a padded window.
+#[derive(Debug, Clone)]
+pub struct OmrDigest {
+    /// FHE digest (length-prefixed frames when the handle holds several keys).
+    pub encrypted_digest: Vec<u8>,
+    /// Packed little-endian u32 slot → block-height map.
+    pub slot_heights: Vec<u8>,
+    /// `false` when the server truncated the window at a whole height.
+    pub complete: bool,
+    /// Hash of the block at the window's end height, when the server sends
+    /// it. Round 2 echoes it so lightwalletd refuses to answer from a
+    /// different chain.
+    pub window_end_hash: Option<[u8; 32]>,
+}
+
 /// OMR capabilities returned by GetOmrCapabilities.
 /// Mirrors the protobuf `OmrCapabilities` message in `lightwallet.proto`.
 #[derive(Debug, Clone)]
 pub struct OmrServerCapabilities {
     /// Whether OMR is currently enabled and operational
     pub enabled: bool,
-    /// Supported OMR scheme name (e.g. "fmd" for Fuzzy Message Detection)
+    /// Advertised OMR scheme; sync accepts only `UNIFOMR_SCHEME_NAME`.
     pub scheme: String,
     /// Server-side false positive rate (informational)
     pub false_positive_rate: f64,

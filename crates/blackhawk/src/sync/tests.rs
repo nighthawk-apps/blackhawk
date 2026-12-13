@@ -1056,3 +1056,104 @@ fn decrypt_unif_omr_heights_unions_multi_secret_framed_digest() {
     let union = omr::decrypt_unif_omr_heights(&[client_a, client_b], &framed, &unpacked).unwrap();
     assert_eq!(union, vec![12, 44]);
 }
+
+fn digest_window(slot_heights: &[u32], complete: bool, end_hash: Option<[u8; 32]>) -> DigestWindow {
+    DigestWindow {
+        slot_heights: slot_heights.to_vec(),
+        complete,
+        end_hash,
+    }
+}
+
+#[test]
+fn multi_key_digests_must_share_one_window() {
+    let base = digest_window(&[100, 100, 103], true, Some([1; 32]));
+    let mut seen = None;
+    merge_digest_window(&mut seen, base.clone(), 0).unwrap();
+    merge_digest_window(&mut seen, base.clone(), 1).unwrap();
+    assert_eq!(seen.as_ref(), Some(&base));
+
+    for (field, other) in [
+        (
+            "slot_heights",
+            digest_window(&[100, 103], true, Some([1; 32])),
+        ),
+        (
+            "complete",
+            digest_window(&[100, 100, 103], false, Some([1; 32])),
+        ),
+        (
+            "window_end_hash",
+            digest_window(&[100, 100, 103], true, Some([2; 32])),
+        ),
+        (
+            "window_end_hash",
+            digest_window(&[100, 100, 103], true, None),
+        ),
+    ] {
+        let err = merge_digest_window(&mut seen, other, 2).unwrap_err();
+        assert!(
+            err.contains(&format!("key 2 disagrees with key 0 on {field}")),
+            "{err}"
+        );
+        // The first key's window is kept, never overwritten.
+        assert_eq!(seen.as_ref(), Some(&base));
+    }
+}
+
+#[test]
+fn window_matches_keep_scan_range_slots() {
+    use std::collections::BTreeSet;
+    // Padded window [96, 111], scan range [100, 110].
+    let window = digest_window(&[97, 100, 100, 104, 110, 111], true, None);
+    let matched: BTreeSet<usize> = [0, 1, 2, 3, 5].into_iter().collect();
+    let got = select_window_matches(&window, &matched, 100, 110)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got,
+        WindowMatches {
+            scan_end: 110,
+            slots: vec![1, 2, 3],
+            heights: vec![100, 104],
+        }
+    );
+
+    let bad: BTreeSet<usize> = [6].into_iter().collect();
+    let err = select_window_matches(&window, &bad, 100, 110).unwrap_err();
+    assert!(err.contains("slot 6 of 6"), "{err}");
+}
+
+#[test]
+fn truncated_window_never_advances_past_covered_height() {
+    use std::collections::BTreeSet;
+    let matched: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+
+    // Truncated after height 104: scan end clamps there.
+    let window = digest_window(&[100, 102, 104], false, None);
+    let got = select_window_matches(&window, &matched, 100, 110)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.scan_end, 104);
+    assert_eq!(got.heights, vec![100, 102, 104]);
+
+    // Truncated with nothing covered: no progress.
+    let empty = digest_window(&[], false, None);
+    assert_eq!(
+        select_window_matches(&empty, &BTreeSet::new(), 100, 110).unwrap(),
+        None
+    );
+
+    // Truncated inside the padding below the cursor: refuse the window.
+    let below = digest_window(&[96, 98], false, None);
+    let err = select_window_matches(&below, &matched, 100, 110).unwrap_err();
+    assert!(err.contains("truncated below scan cursor"), "{err}");
+
+    // A complete digest covers the whole scan range even with no clues.
+    let none = digest_window(&[], true, None);
+    let got = select_window_matches(&none, &BTreeSet::new(), 100, 110)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.scan_end, 110);
+    assert!(got.slots.is_empty());
+}

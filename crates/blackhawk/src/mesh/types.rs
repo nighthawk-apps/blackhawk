@@ -54,12 +54,17 @@ pub const NH_PONG: u8 = 0xAB;
 
 pub const FLAG_HAS_RECIPIENT: u8 = 0x01;
 
-/// BLE must never carry these lightwalletd method tags.
+/// BLE must never carry these lightwalletd method tags. UnifOMR (detection,
+/// PIR and the clue-key directory) does not run over Bluetooth: a directory
+/// bucket alone is up to 1024 entries of about 2.7 KB, far over
+/// [`LWD_CTRL_MAX`].
 pub const BLE_FORBIDDEN_LWD: &[&str] = &[
     "GetUnifOmrDigest",
     "GetUnifOmrDigestFromPool",
     "RegisterDetectionKey",
     "FetchPirMessages",
+    "RegisterCluePublicKey",
+    "GetClueKeyBucket",
     "GetBlockRange",
     "GetNoteCommitments",
     "GetNullifiers",
@@ -67,13 +72,7 @@ pub const BLE_FORBIDDEN_LWD: &[&str] = &[
 ];
 
 /// Small RPCs allowed on directed BLE `NH_LWD_CTRL`.
-pub const BLE_ALLOWED_LWD: &[&str] = &[
-    "GetLightInfo",
-    "GetOmrCapabilities",
-    "SendTransaction",
-    "RegisterCluePublicKey",
-    "GetClueKeyBucket",
-];
+pub const BLE_ALLOWED_LWD: &[&str] = &["GetLightInfo", "GetOmrCapabilities", "SendTransaction"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketType {

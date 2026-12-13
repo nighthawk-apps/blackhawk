@@ -33,6 +33,16 @@ pub const MAX_PIR_NOTE_BYTES: usize = 544;
 /// 399 from the Nighthawk apps (which append `|CLUE|` and a 32-byte hash).
 pub const MAX_PIR_METADATA_BYTES: usize = 448;
 
+/// Largest `output_index` carried in a PIR entry. The index is the output's
+/// position among its transaction's Money outputs, which block gas keeps far
+/// below this; a larger value is a malformed entry.
+pub const MAX_PIR_OUTPUT_INDEX: u32 = 4096;
+
+/// Largest serialized BFV ciphertext accepted in a Round-2 response, per
+/// stripe and limb. A mod-switched response under the PIR parameters is about
+/// 33 KiB; anything far larger is refused before it is decrypted.
+pub const MAX_PIR_RESPONSE_CIPHERTEXT_BYTES: usize = 48 * 1024;
+
 /// Fixed fields: height, block hash, prev hash, tx hash, output index,
 /// func code, coin, and the two u16 length prefixes.
 const FIXED_BYTES: usize = 4 + 32 + 32 + 32 + 4 + 1 + 32 + 2 + 2;
@@ -67,6 +77,7 @@ impl PirMessage {
     pub fn encode(&self) -> Option<Vec<u8>> {
         if self.encrypted_note.len() > MAX_PIR_NOTE_BYTES
             || self.omr_metadata_enc.len() > MAX_PIR_METADATA_BYTES
+            || self.output_index > MAX_PIR_OUTPUT_INDEX
         {
             return None;
         }
@@ -87,14 +98,21 @@ impl PirMessage {
         Some(out)
     }
 
-    /// Decode an entry produced by [`Self::encode`].
+    /// Decode an entry produced by [`Self::encode`]. Rejects truncated input,
+    /// trailing bytes, and any field past its bound.
     pub fn decode(bytes: &[u8]) -> Result<Self, OmrError> {
+        if bytes.len() > PIR_MESSAGE_MAX_BYTES {
+            return Err("PIR entry exceeds PIR_MESSAGE_MAX_BYTES".into());
+        }
         let mut r = Reader { bytes, off: 0 };
         let height = u32::from_le_bytes(r.array()?);
         let block_hash = r.array()?;
         let prev_hash = r.array()?;
         let tx_hash = r.array()?;
         let output_index = u32::from_le_bytes(r.array()?);
+        if output_index > MAX_PIR_OUTPUT_INDEX {
+            return Err("PIR entry output_index exceeds MAX_PIR_OUTPUT_INDEX".into());
+        }
         let [func_code] = r.array()?;
         let coin = r.array()?;
         let note_len = u16::from_le_bytes(r.array()?) as usize;
@@ -215,7 +233,8 @@ impl BatchPirClient {
     }
 
     /// Decode the selected entries from the [`PIR_MESSAGE_LIMBS`] limb
-    /// responses (`responses[limb][stripe]`). An oversized entry is an error.
+    /// responses (`responses[limb][stripe]`), in `selected` order. An
+    /// oversized entry or a slot outside the window is an error.
     pub fn decode_messages(
         &self,
         responses: &[Vec<Vec<u8>>],
@@ -231,8 +250,28 @@ impl BatchPirClient {
         }
         let mut columns = Vec::with_capacity(PIR_MESSAGE_LIMBS);
         for stripes in responses {
+            if let Some(big) = stripes
+                .iter()
+                .find(|ct| ct.len() > MAX_PIR_RESPONSE_CIPHERTEXT_BYTES)
+            {
+                return Err(format!(
+                    "PIR response ciphertext is {} bytes (max {MAX_PIR_RESPONSE_CIPHERTEXT_BYTES})",
+                    big.len()
+                )
+                .into());
+            }
             let slots = self.decrypt_sealpir_stripes(stripes, message_count)?;
-            columns.push(selected.iter().map(|&i| slots[i]).collect::<Vec<u64>>());
+            let column = selected
+                .iter()
+                .map(|&i| {
+                    slots.get(i).copied().ok_or_else(|| {
+                        OmrError::from(format!(
+                            "selected PIR slot {i} is outside the {message_count}-message window"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<u64>, OmrError>>()?;
+            columns.push(column);
         }
         (0..selected.len())
             .map(|k| {
@@ -331,6 +370,129 @@ mod tests {
         let responses = server.evaluate_messages(&parsed, &columns, 2).unwrap();
         let err = client.decode_messages(&responses, &[1], 2).unwrap_err();
         assert!(err.0.contains("trial decryption"), "{err}");
+    }
+
+    /// Byte offsets of the fixed fields in an encoded entry.
+    const OUTPUT_INDEX_AT: usize = 4 + 32 + 32 + 32;
+    const NOTE_LEN_AT: usize = OUTPUT_INDEX_AT + 4 + 1 + 32;
+
+    fn patch_u16(bytes: &mut [u8], at: usize, value: u16) {
+        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn output_index_bound() {
+        let at_max = message(10, MAX_PIR_OUTPUT_INDEX, 60);
+        let bytes = at_max.encode().unwrap();
+        assert_eq!(PirMessage::decode(&bytes).unwrap(), at_max);
+
+        assert!(message(10, MAX_PIR_OUTPUT_INDEX + 1, 60).encode().is_none());
+        for bad in [MAX_PIR_OUTPUT_INDEX + 1, u32::MAX] {
+            let mut forged = bytes.clone();
+            forged[OUTPUT_INDEX_AT..OUTPUT_INDEX_AT + 4].copy_from_slice(&bad.to_le_bytes());
+            let err = PirMessage::decode(&forged).unwrap_err();
+            assert!(err.0.contains("output_index"), "{err}");
+        }
+    }
+
+    #[test]
+    fn decode_rejects_every_truncation_and_trailing_bytes() {
+        let bytes = message(7, 2, 60).encode().unwrap();
+        for len in 0..bytes.len() {
+            assert!(PirMessage::decode(&bytes[..len]).is_err(), "prefix {len}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let err = PirMessage::decode(&trailing).unwrap_err();
+        assert!(err.0.contains("trailing"), "{err}");
+        let huge = vec![0u8; PIR_MESSAGE_MAX_BYTES + 1];
+        assert!(PirMessage::decode(&huge).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_oversized_or_lying_lengths() {
+        let note = 60usize;
+        let bytes = message(7, 2, note).encode().unwrap();
+        let meta_len_at = NOTE_LEN_AT + 2 + note;
+
+        let mut big_note = bytes.clone();
+        patch_u16(&mut big_note, NOTE_LEN_AT, MAX_PIR_NOTE_BYTES as u16 + 1);
+        let err = PirMessage::decode(&big_note).unwrap_err();
+        assert!(err.0.contains("note exceeds"), "{err}");
+
+        let mut max_note = bytes.clone();
+        patch_u16(&mut max_note, NOTE_LEN_AT, u16::MAX);
+        assert!(PirMessage::decode(&max_note).is_err());
+
+        // Within the bound but longer than the bytes that follow.
+        let mut long_note = bytes.clone();
+        patch_u16(&mut long_note, NOTE_LEN_AT, MAX_PIR_NOTE_BYTES as u16);
+        let err = PirMessage::decode(&long_note).unwrap_err();
+        assert!(err.0.contains("truncated"), "{err}");
+
+        let mut big_meta = bytes.clone();
+        patch_u16(
+            &mut big_meta,
+            meta_len_at,
+            MAX_PIR_METADATA_BYTES as u16 + 1,
+        );
+        let err = PirMessage::decode(&big_meta).unwrap_err();
+        assert!(err.0.contains("metadata exceeds"), "{err}");
+
+        let mut long_meta = bytes.clone();
+        patch_u16(&mut long_meta, meta_len_at, 41);
+        let err = PirMessage::decode(&long_meta).unwrap_err();
+        assert!(err.0.contains("truncated"), "{err}");
+
+        // A shorter claimed length leaves trailing bytes behind.
+        let mut short_meta = bytes;
+        patch_u16(&mut short_meta, meta_len_at, 39);
+        let err = PirMessage::decode(&short_meta).unwrap_err();
+        assert!(err.0.contains("trailing"), "{err}");
+    }
+
+    fn window_responses(
+        client: &BatchPirClient,
+        window: &[PirMessage],
+        selected: &[usize],
+    ) -> Vec<Vec<Vec<u8>>> {
+        let server = BatchPirServer::with_unifomr_params().unwrap();
+        let columns = message_limb_columns(&encode_payloads(window));
+        let queries = client.message_queries(selected, window.len()).unwrap();
+        let parsed = server.parse_queries(&queries).unwrap();
+        server
+            .evaluate_messages(&parsed, &columns, window.len())
+            .unwrap()
+    }
+
+    #[test]
+    fn out_of_window_selection_is_an_error_not_a_panic() {
+        let client = BatchPirClient::from_seed([23u8; 32]).unwrap();
+        let window: Vec<PirMessage> = (0..3).map(|i| message(50, i, 60)).collect();
+        let responses = window_responses(&client, &window, &[1]);
+        for bad in [vec![3usize], vec![0, 3], vec![usize::MAX]] {
+            let err = client.decode_messages(&responses, &bad, 3).unwrap_err();
+            assert!(err.0.contains("outside"), "{bad:?}: {err}");
+        }
+        assert_eq!(
+            client.decode_messages(&responses, &[1], 3).unwrap(),
+            vec![window[1].clone()]
+        );
+    }
+
+    #[test]
+    fn response_ciphertext_size_is_bounded() {
+        let client = BatchPirClient::from_seed([24u8; 32]).unwrap();
+        let window: Vec<PirMessage> = (0..4).map(|i| message(60, i, 60)).collect();
+        let mut responses = window_responses(&client, &window, &[2]);
+        let largest = responses.iter().flatten().map(Vec::len).max().unwrap();
+        assert!(
+            largest <= MAX_PIR_RESPONSE_CIPHERTEXT_BYTES,
+            "real response ciphertext is {largest} bytes"
+        );
+        responses[3][0] = vec![0u8; MAX_PIR_RESPONSE_CIPHERTEXT_BYTES + 1];
+        let err = client.decode_messages(&responses, &[2], 4).unwrap_err();
+        assert!(err.0.contains("ciphertext"), "{err}");
     }
 
     #[test]

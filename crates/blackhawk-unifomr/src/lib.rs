@@ -36,7 +36,7 @@ pub use detector::{
 };
 pub use directory::{
     clue_key_bucket, clue_pk_ownership_message, clue_public_key_wire_len, CLUE_BUCKET_COUNT,
-    CLUE_KEY_VERSION, CLUE_PK_OWNERSHIP_DOMAIN,
+    CLUE_KEY_VERSION, CLUE_PK_OWNERSHIP_DOMAIN, MAX_CLUE_BUCKET_ENTRIES,
 };
 pub use params::{
     bfv_params, packing_degree, pir_bfv_params, ClueNote, OmrError, BFV_DEGREE,
@@ -47,5 +47,6 @@ pub use params::{
 };
 pub use pir_message::{
     message_limb_columns, message_stripes, PirMessage, MAX_PIR_METADATA_BYTES, MAX_PIR_NOTE_BYTES,
-    PIR_MESSAGE_LIMBS, PIR_MESSAGE_MAX_BYTES,
+    MAX_PIR_OUTPUT_INDEX, MAX_PIR_RESPONSE_CIPHERTEXT_BYTES, PIR_MESSAGE_LIMBS,
+    PIR_MESSAGE_MAX_BYTES,
 };

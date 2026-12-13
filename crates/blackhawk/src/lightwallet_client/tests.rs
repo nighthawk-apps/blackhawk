@@ -1013,3 +1013,174 @@ async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
     let err = visible_money_outputs(&short_fee_tx).await.unwrap_err();
     assert!(err.contains("fee params too short"), "{err}");
 }
+
+// =========================================================================
+// UnifOMR clue-key bucket and Round-2 stream bounds
+// =========================================================================
+
+/// `n` distinct 32-byte payment keys that hash to `bucket`.
+fn payment_keys_in_bucket(bucket: u32, n: usize) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0u32;
+    while out.len() < n {
+        let mut pk = [0u8; 32];
+        pk[..4].copy_from_slice(&i.to_le_bytes());
+        if blackhawk_unifomr::clue_key_bucket(&pk) == bucket {
+            out.push(pk);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn clue_entry(payment_pubkey: [u8; 32]) -> lightwallet_proto::ClueKeyEntry {
+    lightwallet_proto::ClueKeyEntry {
+        payment_pubkey: payment_pubkey.to_vec(),
+        clue_public_key: vec![0x5A; blackhawk_unifomr::CLUE_PK_WIRE_LEN],
+        key_version: blackhawk_unifomr::CLUE_KEY_VERSION,
+        ownership_proof: vec![0x01; 64],
+    }
+}
+
+#[test]
+fn clue_bucket_accepts_distinct_entries_and_finds_recipient() {
+    let bucket = 17;
+    let keys = payment_keys_in_bucket(bucket, 3);
+    let entries: Vec<_> = keys.iter().copied().map(clue_entry).collect();
+    validate_clue_key_bucket(bucket, &entries).unwrap();
+    validate_clue_key_bucket(bucket, &[]).unwrap();
+    let found = find_clue_key_entry(entries.clone(), &keys[1]).unwrap();
+    assert_eq!(found, entries[1]);
+    assert!(find_clue_key_entry(entries, &[0xEE; 32]).is_none());
+}
+
+#[test]
+fn clue_bucket_rejects_more_than_max_entries() {
+    let bucket = 3;
+    let max = blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES;
+    assert_eq!(max, 1024);
+    let keys = payment_keys_in_bucket(bucket, max + 1);
+    let mut entries: Vec<_> = keys.into_iter().map(clue_entry).collect();
+    let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
+    assert!(err.contains("1025 entries"), "{err}");
+    entries.pop();
+    validate_clue_key_bucket(bucket, &entries).unwrap();
+}
+
+#[test]
+fn clue_bucket_rejects_duplicate_payment_pubkey() {
+    let bucket = 200;
+    let keys = payment_keys_in_bucket(bucket, 2);
+    // The server offers two registrations for one recipient, so it would
+    // pick which clue key the sender uses.
+    let mut substitute = clue_entry(keys[0]);
+    substitute.clue_public_key = vec![0xA5; blackhawk_unifomr::CLUE_PK_WIRE_LEN];
+    substitute.key_version = 2;
+    let entries = vec![clue_entry(keys[0]), clue_entry(keys[1]), substitute];
+    let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
+    assert!(err.contains("entry 2 repeats"), "{err}");
+}
+
+#[test]
+fn clue_bucket_rejects_key_version_zero() {
+    let bucket = 9;
+    let keys = payment_keys_in_bucket(bucket, 2);
+    let mut zero = clue_entry(keys[1]);
+    zero.key_version = 0;
+    let err = validate_clue_key_bucket(bucket, &[clue_entry(keys[0]), zero]).unwrap_err();
+    assert!(err.contains("entry 1: key_version is 0"), "{err}");
+}
+
+#[test]
+fn clue_bucket_rejects_malformed_or_misfiled_entries() {
+    let bucket = 42;
+    let key = payment_keys_in_bucket(bucket, 1)[0];
+
+    let mut short_pk = clue_entry(key);
+    short_pk.payment_pubkey.pop();
+    let err = validate_clue_key_bucket(bucket, &[short_pk]).unwrap_err();
+    assert!(err.contains("payment_pubkey is 31 bytes"), "{err}");
+
+    let mut short_clue = clue_entry(key);
+    short_clue.clue_public_key.pop();
+    let err = validate_clue_key_bucket(bucket, &[short_clue]).unwrap_err();
+    assert!(err.contains("clue_public_key"), "{err}");
+
+    let other = payment_keys_in_bucket(bucket + 1, 1)[0];
+    let err = validate_clue_key_bucket(bucket, &[clue_entry(other)]).unwrap_err();
+    assert!(err.contains("another bucket"), "{err}");
+}
+
+#[test]
+fn clue_bucket_decode_cap_fits_a_full_bucket() {
+    use prost::Message;
+    let bucket = 77;
+    let entries: Vec<_> =
+        payment_keys_in_bucket(bucket, blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES)
+            .into_iter()
+            .map(clue_entry)
+            .collect();
+    let encoded = lightwallet_proto::ClueKeyBucket { entries }.encoded_len();
+    assert!(
+        encoded <= MAX_CLUE_BUCKET_BYTES,
+        "{encoded} > {MAX_CLUE_BUCKET_BYTES}"
+    );
+}
+
+#[test]
+fn optional_block_hash_requires_32_bytes_when_present() {
+    assert_eq!(optional_block_hash(&[]).unwrap(), None);
+    assert_eq!(optional_block_hash(&[7u8; 32]).unwrap(), Some([7u8; 32]));
+    assert!(optional_block_hash(&[7u8; 31]).is_err());
+    assert!(optional_block_hash(&[7u8; 33]).is_err());
+}
+
+fn pir_chunk(
+    limb_index: u32,
+    stripes: usize,
+    ct_len: usize,
+) -> lightwallet_proto::PirMessagesChunk {
+    lightwallet_proto::PirMessagesChunk {
+        limb_index,
+        payload_ciphertexts: vec![vec![0x11; ct_len]; stripes],
+    }
+}
+
+#[test]
+fn pir_chunk_must_be_next_limb_with_one_bounded_ciphertext_per_stripe() {
+    let max = blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+    let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
+    validate_pir_chunk(&pir_chunk(0, 2, 33_000), 0, 2).unwrap();
+    validate_pir_chunk(&pir_chunk(5, 1, max), 5, 1).unwrap();
+
+    let err = validate_pir_chunk(&pir_chunk(1, 2, 100), 0, 2).unwrap_err();
+    assert!(err.contains("out of order"), "{err}");
+    let err = validate_pir_chunk(&pir_chunk(limbs as u32, 1, 100), limbs, 1).unwrap_err();
+    assert!(err.contains("more than"), "{err}");
+
+    // Extra stripes would grow memory before decode; fewer cannot decode.
+    let err = validate_pir_chunk(&pir_chunk(0, 3, 100), 0, 2).unwrap_err();
+    assert!(err.contains("3 ciphertexts (expected 2)"), "{err}");
+    let err = validate_pir_chunk(&pir_chunk(0, 1, 100), 0, 2).unwrap_err();
+    assert!(err.contains("1 ciphertexts (expected 2)"), "{err}");
+
+    let err = validate_pir_chunk(&pir_chunk(0, 1, max + 1), 0, 1).unwrap_err();
+    assert!(err.contains("ciphertext is"), "{err}");
+    let err = validate_pir_chunk(&pir_chunk(0, 1, 0), 0, 1).unwrap_err();
+    assert!(err.contains("ciphertext is 0 bytes"), "{err}");
+}
+
+#[test]
+fn pir_chunk_decode_cap_fits_a_full_chunk() {
+    use prost::Message;
+    let max = blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+    for stripes in [1, blackhawk_unifomr::MAX_PIR_STRIPES] {
+        let chunk = pir_chunk(
+            blackhawk_unifomr::PIR_MESSAGE_LIMBS as u32 - 1,
+            stripes,
+            max,
+        );
+        assert!(chunk.encoded_len() <= pir_chunk_max_bytes(stripes));
+        assert!(pir_chunk_max_bytes(stripes) < stripes * (max + 64) + 64);
+    }
+}

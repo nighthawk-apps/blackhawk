@@ -163,7 +163,7 @@ pub(crate) const DOMAIN_TAG: &[u8] = b"DarkFi-OMR-DetectionKey-v1";
 
 /// An OMR detection key in serialized wire format.
 ///
-/// Wire bytes for UnifOMR detection-key RPCs (`GetUnifOmrDigest`).
+/// Wire bytes for the UnifOMR detection-key RPC (`RegisterDetectionKey`).
 /// It contains the version, network, scheme, and the actual key material
 /// in a single self-describing byte sequence.
 ///

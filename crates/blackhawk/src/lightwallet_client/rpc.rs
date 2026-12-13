@@ -1386,7 +1386,7 @@ impl LightwalletClient {
         handle: &[u8],
         start_height: u32,
         end_height: u32,
-    ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
+    ) -> Result<OmrDigest, String> {
         validate_block_range(start_height, end_height)?;
         if handle.len() != 32 {
             return Err(format!(
@@ -1431,7 +1431,21 @@ impl LightwalletClient {
                             }
                         };
                         let inner = resp.into_inner();
-                        Ok((inner.encrypted_digest, inner.slot_heights, inner.complete))
+                        let window_end_hash =
+                            optional_block_hash(&inner.window_end_hash).map_err(|e| {
+                                RpcAttemptErr {
+                                    message: format!(
+                                        "GetUnifOmrDigestFromPool window_end_hash: {e}"
+                                    ),
+                                    retryable: false,
+                                }
+                            })?;
+                        Ok(OmrDigest {
+                            encrypted_digest: inner.encrypted_digest,
+                            slot_heights: inner.slot_heights,
+                            complete: inner.complete,
+                            window_end_hash,
+                        })
                     })
                     .await
                 }
@@ -1744,15 +1758,20 @@ impl LightwalletClient {
         result
     }
 
-    /// Every clue-key registration in one directory bucket.
+    /// Every clue-key registration in one directory bucket, checked with
+    /// [`validate_clue_key_bucket`]. A response that fails any check is
+    /// refused whole.
     pub async fn get_clue_key_bucket(
         &self,
         bucket: u32,
     ) -> Result<Vec<lightwallet_proto::ClueKeyEntry>, String> {
+        if bucket >= blackhawk_unifomr::CLUE_BUCKET_COUNT {
+            return Err(format!("clue key bucket {bucket} is out of range"));
+        }
         let timeout = self.fast_rpc_timeout();
-        async_compat::Compat::new(async {
+        let entries = async_compat::Compat::new(async {
             let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
+            let mut client = lwd_client(channel).max_decoding_message_size(MAX_CLUE_BUCKET_BYTES);
             match client
                 .get_clue_key_bucket(
                     self.timed_request(lightwallet_proto::ClueKeyBucketRequest { bucket }, timeout),
@@ -1763,7 +1782,9 @@ impl LightwalletClient {
                 Err(status) => Err(self.handle_rpc_status("GetClueKeyBucket RPC", status).await),
             }
         })
-        .await
+        .await?;
+        validate_clue_key_bucket(bucket, &entries)?;
+        Ok(entries)
     }
 
     /// A recipient's clue-key registration, fetched privately by directory
@@ -1774,11 +1795,8 @@ impl LightwalletClient {
         payment_pubkey: &[u8; 32],
     ) -> Result<Option<lightwallet_proto::ClueKeyEntry>, String> {
         let bucket = blackhawk_unifomr::clue_key_bucket(payment_pubkey);
-        Ok(self
-            .get_clue_key_bucket(bucket)
-            .await?
-            .into_iter()
-            .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
+        let entries = self.get_clue_key_bucket(bucket).await?;
+        Ok(find_clue_key_entry(entries, payment_pubkey))
     }
 
     /// Allowlisted BLE `NH_LWD_CTRL` relay. The gateway uses this process's
@@ -1835,42 +1853,37 @@ impl LightwalletClient {
                 }
                 .encode_to_vec())
             }
-            "RegisterCluePublicKey" => {
-                let reg = lightwallet_proto::CluePublicKeyRegistration::decode(body)
-                    .map_err(|e| format!("RegisterCluePublicKey decode: {e}"))?;
-                self.register_clue_public_key(
-                    reg.payment_pubkey,
-                    reg.clue_public_key,
-                    reg.ownership_proof,
-                    reg.key_version,
-                )
-                .await?;
-                Ok(Vec::new())
-            }
-            "GetClueKeyBucket" => {
-                let req = lightwallet_proto::ClueKeyBucketRequest::decode(body)
-                    .map_err(|e| format!("GetClueKeyBucket decode: {e}"))?;
-                let entries = self.get_clue_key_bucket(req.bucket).await?;
-                Ok(lightwallet_proto::ClueKeyBucket { entries }.encode_to_vec())
-            }
             _ => Err("not allowlisted".into()),
         }
     }
 
     /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
     /// Returns every limb's stripe responses (`[limb][stripe]`), always
-    /// `PIR_MESSAGE_LIMBS` of them, in order.
+    /// `PIR_MESSAGE_LIMBS` of them, in order, with one bounded ciphertext per
+    /// query stripe. `expected_end_hash` is the Round-1 `window_end_hash`:
+    /// lightwalletd answers ABORTED if the window's chain changed since.
     pub async fn fetch_pir_messages(
         &self,
         query_ciphertexts: Vec<Vec<u8>>,
         start_height: u32,
         end_height: u32,
+        expected_end_hash: Option<[u8; 32]>,
     ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+        validate_block_range(start_height, end_height)?;
+        let stripes = query_ciphertexts.len();
+        if stripes == 0 || stripes > blackhawk_unifomr::MAX_PIR_STRIPES {
+            return Err(format!(
+                "FetchPirMessages needs 1..={} stripe queries, got {stripes}",
+                blackhawk_unifomr::MAX_PIR_STRIPES
+            ));
+        }
         let timeout = self.stream_rpc_timeout().max(Duration::from_secs(120));
         let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
+        let expected_end_hash = expected_end_hash.map(|h| h.to_vec()).unwrap_or_default();
         let result = self
             .retry_unavailable("FetchPirMessages", || {
                 let queries = query_ciphertexts.clone();
+                let expected_end_hash = expected_end_hash.clone();
                 async move {
                     async_compat::Compat::new(async {
                         let channel =
@@ -1880,13 +1893,15 @@ impl LightwalletClient {
                                     message,
                                     retryable: false,
                                 })?;
-                        let mut client = lwd_client(channel);
+                        let mut client = lwd_client(channel)
+                            .max_decoding_message_size(pir_chunk_max_bytes(stripes));
                         let mut stream = match client
                             .fetch_pir_messages(self.timed_request(
                                 lightwallet_proto::PirMessagesRequest {
                                     start_height,
                                     end_height,
                                     query_ciphertexts: queries,
+                                    expected_end_hash,
                                 },
                                 timeout,
                             ))
@@ -1903,19 +1918,24 @@ impl LightwalletClient {
                         loop {
                             match stream.message().await {
                                 Ok(Some(chunk)) => {
-                                    if chunk.limb_index as usize != out.len() || out.len() >= limbs
-                                    {
-                                        return Err(RpcAttemptErr {
-                                            message: format!(
-                                                "FetchPirMessages sent limb {} out of order",
-                                                chunk.limb_index
-                                            ),
+                                    validate_pir_chunk(&chunk, out.len(), stripes).map_err(
+                                        |message| RpcAttemptErr {
+                                            message,
                                             retryable: false,
-                                        });
-                                    }
+                                        },
+                                    )?;
                                     out.push(chunk.payload_ciphertexts);
                                 }
-                                Ok(None) => break,
+                                Ok(None) if out.len() == limbs => break,
+                                Ok(None) => {
+                                    return Err(RpcAttemptErr {
+                                        message: format!(
+                                            "FetchPirMessages ended after {} of {limbs} limbs",
+                                            out.len()
+                                        ),
+                                        retryable: false,
+                                    });
+                                }
                                 Err(status) => {
                                     return Err(self
                                         .handle_rpc_attempt_status(

@@ -197,6 +197,135 @@ pub fn validate_block_range(start: u32, end: u32) -> Result<(), String> {
 }
 
 // =============================================================================
+// UnifOMR response bounds
+// =============================================================================
+
+/// Most bytes one serialized clue-key entry may take on the wire: the fixed
+/// clue public key, a 32-byte payment key, a 64-byte Schnorr signature, the
+/// version, and protobuf framing, rounded up.
+pub(crate) const MAX_CLUE_KEY_ENTRY_WIRE_BYTES: usize = 4 * 1024;
+
+/// gRPC decode cap for `GetClueKeyBucket` (a full bucket is about 2.8 MB).
+pub(crate) const MAX_CLUE_BUCKET_BYTES: usize =
+    blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES * MAX_CLUE_KEY_ENTRY_WIRE_BYTES;
+
+/// A 32-byte block hash, or `None` for an empty field. Any other length is an error.
+pub(crate) fn optional_block_hash(bytes: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    <[u8; 32]>::try_from(bytes)
+        .map(Some)
+        .map_err(|_| format!("block hash is {} bytes (expected 32)", bytes.len()))
+}
+
+/// Check a `GetClueKeyBucket` response before a sender picks its recipient:
+/// at most [`blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES`] entries, each a
+/// 32-byte payment key that hashes to `bucket`, a clue public key of the
+/// fixed wire length, `key_version >= 1`, and no payment key twice (a
+/// duplicate would let the server pick which registration the sender uses).
+pub(crate) fn validate_clue_key_bucket(
+    bucket: u32,
+    entries: &[lightwallet_proto::ClueKeyEntry],
+) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    if entries.len() > blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES {
+        return Err(format!(
+            "GetClueKeyBucket returned {} entries (max {})",
+            entries.len(),
+            blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES
+        ));
+    }
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let pk = <[u8; 32]>::try_from(entry.payment_pubkey.as_slice()).map_err(|_| {
+            format!(
+                "GetClueKeyBucket entry {i}: payment_pubkey is {} bytes (expected 32)",
+                entry.payment_pubkey.len()
+            )
+        })?;
+        if entry.key_version == 0 {
+            return Err(format!("GetClueKeyBucket entry {i}: key_version is 0"));
+        }
+        if entry.clue_public_key.len() != blackhawk_unifomr::CLUE_PK_WIRE_LEN {
+            return Err(format!(
+                "GetClueKeyBucket entry {i}: clue_public_key is {} bytes (expected {})",
+                entry.clue_public_key.len(),
+                blackhawk_unifomr::CLUE_PK_WIRE_LEN
+            ));
+        }
+        if blackhawk_unifomr::clue_key_bucket(&pk) != bucket {
+            return Err(format!(
+                "GetClueKeyBucket entry {i} belongs to another bucket"
+            ));
+        }
+        if !seen.insert(pk) {
+            return Err(format!(
+                "GetClueKeyBucket entry {i} repeats a payment_pubkey"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The entry for `payment_pubkey` in a bucket already checked by
+/// [`validate_clue_key_bucket`].
+pub(crate) fn find_clue_key_entry(
+    entries: Vec<lightwallet_proto::ClueKeyEntry>,
+    payment_pubkey: &[u8; 32],
+) -> Option<lightwallet_proto::ClueKeyEntry> {
+    entries
+        .into_iter()
+        .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice())
+}
+
+/// gRPC decode cap for one `PirMessagesChunk` of `stripes` ciphertexts.
+pub(crate) fn pir_chunk_max_bytes(stripes: usize) -> usize {
+    // Per ciphertext: field tag plus a length varint; then the limb index.
+    stripes.saturating_mul(blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES + 8) + 16
+}
+
+/// Check one streamed `FetchPirMessages` chunk before it is kept: it is the
+/// next limb (`have` limbs already received, at most `PIR_MESSAGE_LIMBS`),
+/// it carries exactly one ciphertext per query stripe, and no ciphertext is
+/// empty or over [`blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES`].
+pub(crate) fn validate_pir_chunk(
+    chunk: &lightwallet_proto::PirMessagesChunk,
+    have: usize,
+    stripes: usize,
+) -> Result<(), String> {
+    let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
+    if have >= limbs {
+        return Err(format!("FetchPirMessages sent more than {limbs} limbs"));
+    }
+    if chunk.limb_index as usize != have {
+        return Err(format!(
+            "FetchPirMessages sent limb {} out of order (expected {have})",
+            chunk.limb_index
+        ));
+    }
+    if chunk.payload_ciphertexts.len() != stripes {
+        return Err(format!(
+            "FetchPirMessages limb {have} has {} ciphertexts (expected {stripes})",
+            chunk.payload_ciphertexts.len()
+        ));
+    }
+    let max = blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+    if let Some(ct) = chunk
+        .payload_ciphertexts
+        .iter()
+        .find(|ct| ct.is_empty() || ct.len() > max)
+    {
+        return Err(format!(
+            "FetchPirMessages limb {have} ciphertext is {} bytes (1..={max})",
+            ct.len()
+        ));
+    }
+    Ok(())
+}
+
+// =============================================================================
 // Block Range Padding (Privacy Leak #4)
 // =============================================================================
 

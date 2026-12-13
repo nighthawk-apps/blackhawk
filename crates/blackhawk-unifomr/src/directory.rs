@@ -37,6 +37,10 @@ pub fn clue_public_key_wire_len() -> usize {
 /// Number of directory buckets.
 pub const CLUE_BUCKET_COUNT: u32 = 1 << CLUE_BUCKET_BITS;
 
+/// Most registrations lightwalletd returns for one bucket. Clients refuse a
+/// larger bucket.
+pub const MAX_CLUE_BUCKET_ENTRIES: usize = 1024;
+
 /// Directory bucket of a 32-byte payment public key.
 pub fn clue_key_bucket(payment_pubkey: &[u8; 32]) -> u32 {
     let mut h = blake3::Hasher::new();
