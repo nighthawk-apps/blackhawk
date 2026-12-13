@@ -30,9 +30,14 @@ enum RtcVideoCodec {
     "H264",
 };
 
+// A string wiped from memory when the Rust side drops it. A plain String in
+// Kotlin and Swift.
+[Custom]
+typedef string SecretString;
+
 dictionary RtcTurnCredentials {
-    string username;
-    string credential;
+    SecretString username;
+    SecretString credential;
     u64 ttl_s;
 };
 
@@ -42,9 +47,14 @@ dictionary RtcEngineConfig {
     sequence<string> ice_servers;
     boolean disable_direct_connection;
     RtcTurnCredentials? turn_credentials;
-    // Reach TURN over TCP/TLS through the local Tor or Nym SOCKS5 proxy on
-    // 127.0.0.1:<port>, hiding the device IP from the relay. Needs relay-only.
+    // Reach TURN over TLS (a turns: server) through the local Tor or Nym
+    // SOCKS5 proxy on 127.0.0.1:<port>, hiding the device IP from the relay.
+    // Needs relay-only. No UDP socket is opened in this mode.
     u16? relay_socks_port;
+    // RFC 1929 credentials for that proxy. Blackhawk's in-process Tor and Nym
+    // proxies require them (current_socks_auth()); set both or neither.
+    string? relay_socks_username = null;
+    string? relay_socks_password = null;
 };
 
 dictionary RtcVideoFrame {

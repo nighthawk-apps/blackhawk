@@ -3,19 +3,23 @@
 //! ([`crate::turn_stream`]).
 //!
 //! Handles `turn:` / `turns:` URI parsing, STUN Allocate with RFC 5389
-//! long-term credentials (`REALM` + `NONCE` + `MESSAGE-INTEGRITY`),
-//! `CreatePermission`, `Send Indication` wrapping, and `Data Indication`
-//! unwrapping over the call's shared non-blocking UDP socket.
+//! long-term credentials (`REALM` + `NONCE` + `MESSAGE-INTEGRITY`), verified
+//! `MESSAGE-INTEGRITY` on Allocate success responses, `Refresh` and
+//! `CreatePermission` with `438 Stale Nonce` retries, `Send Indication`
+//! wrapping, and `Data Indication` unwrapping over the call's shared
+//! non-blocking UDP socket.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::media::TurnCredentials;
 use crate::signaling::{IceCandidateFrame, IceCandidateType, IceTransport};
-use crate::turn_stream::StreamTarget;
+use crate::turn_stream::{StreamTarget, REDACTED};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_HEADER_LEN: usize = 20;
@@ -24,9 +28,13 @@ const MSG_ALLOCATE_REQ: u16 = 0x0003;
 const MSG_ALLOCATE_RES: u16 = 0x0103;
 const MSG_ALLOCATE_ERR: u16 = 0x0113;
 const MSG_REFRESH_REQ: u16 = 0x0004;
+const MSG_REFRESH_RES: u16 = 0x0104;
+const MSG_REFRESH_ERR: u16 = 0x0114;
 const MSG_SEND_INDICATION: u16 = 0x0016;
 const MSG_DATA_INDICATION: u16 = 0x0017;
 const MSG_CREATE_PERM_REQ: u16 = 0x0008;
+const MSG_CREATE_PERM_RES: u16 = 0x0108;
+const MSG_CREATE_PERM_ERR: u16 = 0x0118;
 
 const ATTR_USERNAME: u16 = 0x0006;
 const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
@@ -42,8 +50,19 @@ const ATTR_FINGERPRINT: u16 = 0x8028;
 
 const TRANSPORT_UDP_BYTES: [u8; 4] = [17, 0, 0, 0];
 
+const ERR_UNAUTHORIZED: u16 = 401;
+const ERR_STALE_NONCE: u16 = 438;
+const MESSAGE_INTEGRITY_LEN: usize = 20;
+/// RFC 5389 §15.7 / §15.8: REALM and NONCE are under 128 characters.
+const MAX_REALM_NONCE_BYTES: usize = 763;
+/// Permissions expire after 300 s (RFC 5766 §8) and Send indications do not
+/// extend them, so they are refreshed well before.
+const PERMISSION_REFRESH: Duration = Duration::from_secs(180);
+/// Outstanding CreatePermission transactions remembered to match responses.
+const MAX_PERMISSION_TXNS: usize = 64;
+
 /// Parsed TURN server endpoint + optional embedded credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ParsedTurnUri {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -128,8 +147,21 @@ impl ParsedTurnUri {
     }
 }
 
+impl fmt::Debug for ParsedTurnUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedTurnUri")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("is_tls", &self.is_tls)
+            .field("wants_tcp", &self.wants_tcp)
+            .field("username", &self.username.as_ref().map(|_| REDACTED))
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
 /// Pure-Rust TURN client state operating over the session's shared UDP socket.
-#[derive(Debug)]
+/// The credentials are wiped from memory on drop and never printed by `Debug`.
 pub(crate) struct TurnClient {
     server_addr: SocketAddr,
     stream_target: Option<StreamTarget>,
@@ -140,9 +172,45 @@ pub(crate) struct TurnClient {
     relayed_addr: Option<SocketAddr>,
     last_allocate_tx: Option<Instant>,
     last_refresh_tx: Option<Instant>,
+    /// Bumped whenever the server hands out a new nonce. Requests remember the
+    /// generation they were signed with, so a `438 Stale Nonce` is retried
+    /// only when we now hold a newer nonce than the request carried.
+    nonce_gen: u64,
+    /// The outstanding Refresh and its nonce generation.
+    refresh_txn: Option<([u8; 12], u64)>,
     permitted_peers: HashSet<SocketAddr>,
+    /// Outstanding CreatePermission transactions: peer and nonce generation.
+    permission_txns: VecDeque<([u8; 12], SocketAddr, u64)>,
+    /// Peers whose CreatePermission met a stale nonce: resent on the next poll.
+    permission_retries: Vec<SocketAddr>,
+    last_permission_refresh: Option<Instant>,
     txn_id: [u8; 12],
 }
+
+impl fmt::Debug for TurnClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnClient")
+            .field("server_addr", &self.server_addr)
+            .field("stream_target", &self.stream_target)
+            .field("username", &REDACTED)
+            .field("password", &REDACTED)
+            .field("realm", &self.realm)
+            .field("nonce", &self.nonce.as_ref().map(|_| REDACTED))
+            .field("relayed_addr", &self.relayed_addr)
+            .field("permitted_peers", &self.permitted_peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TurnClient {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+        self.nonce.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for TurnClient {}
 
 impl TurnClient {
     /// The TURN client for the call's UDP socket: the first plain `turn:` entry.
@@ -170,24 +238,20 @@ impl TurnClient {
         None
     }
 
-    /// The TURN client for relay-proxy mode: the first `turns:` entry, else the
-    /// first `?transport=tcp` one, reached as a stream through Tor or Nym. The
-    /// host is not resolved here; the proxy does that. TURN packets from the
-    /// stream are attributed to [`Self::server_addr`], a placeholder.
+    /// The TURN client for relay-proxy mode: the first `turns:` entry, reached
+    /// as a TLS stream through Tor or Nym. Cleartext `turn:?transport=tcp` is
+    /// refused: the exit would see the TURN username, realm and nonce, and could
+    /// rewrite every unauthenticated response. The host is not resolved here;
+    /// the proxy does that. TURN packets from the stream are attributed to
+    /// [`Self::server_addr`], a placeholder.
     pub(crate) fn from_config_for_stream(
         ice_servers: &[String],
         explicit_creds: Option<&TurnCredentials>,
     ) -> Option<Self> {
-        let parsed: Vec<ParsedTurnUri> = ice_servers
+        let pick = ice_servers
             .iter()
             .filter_map(|raw| ParsedTurnUri::parse(raw))
-            .filter(|p| !p.is_plain_udp())
-            .collect();
-        let pick = parsed
-            .iter()
-            .find(|p| p.is_tls)
-            .or_else(|| parsed.first())?
-            .clone();
+            .find(|p| p.is_tls)?;
         let target = StreamTarget {
             host: pick.host.clone(),
             port: pick.port,
@@ -198,19 +262,20 @@ impl TurnClient {
     }
 
     fn new(
-        parsed: ParsedTurnUri,
+        mut parsed: ParsedTurnUri,
         server_addr: SocketAddr,
         explicit_creds: Option<&TurnCredentials>,
         stream_target: Option<StreamTarget>,
     ) -> Self {
-        let username = explicit_creds
-            .map(|c| c.username.clone())
-            .or(parsed.username)
-            .unwrap_or_default();
-        let password = explicit_creds
-            .map(|c| c.credential.clone())
-            .or(parsed.password)
-            .unwrap_or_default();
+        let (username, password) = match explicit_creds {
+            Some(c) => (c.username.clone(), c.credential.clone()),
+            None => (
+                parsed.username.take().unwrap_or_default(),
+                parsed.password.take().unwrap_or_default(),
+            ),
+        };
+        parsed.username.zeroize();
+        parsed.password.zeroize();
         let mut txn_id = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn_id);
         Self {
@@ -223,7 +288,12 @@ impl TurnClient {
             relayed_addr: None,
             last_allocate_tx: None,
             last_refresh_tx: None,
+            nonce_gen: 0,
+            refresh_txn: None,
             permitted_peers: HashSet::new(),
+            permission_txns: VecDeque::new(),
+            permission_retries: Vec::new(),
+            last_permission_refresh: None,
             txn_id,
         }
     }
@@ -244,7 +314,11 @@ impl TurnClient {
     pub(crate) fn trigger_regather(&mut self) {
         self.last_allocate_tx = None;
         self.last_refresh_tx = None;
+        self.refresh_txn = None;
         self.permitted_peers.clear();
+        self.permission_txns.clear();
+        self.permission_retries.clear();
+        self.last_permission_refresh = None;
     }
 
     pub(crate) fn build_relay_candidate(
@@ -267,7 +341,8 @@ impl TurnClient {
         })
     }
 
-    /// Returns outbound TURN control packets to send (Allocate / Refresh).
+    /// Returns outbound TURN control packets to send: Allocate, Refresh, and
+    /// CreatePermission refreshes or stale-nonce retries.
     pub(crate) fn poll_control(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if self.relayed_addr.is_none() {
@@ -279,15 +354,31 @@ impl TurnClient {
                 self.last_allocate_tx = Some(now);
                 out.push(self.build_allocate_packet());
             }
-        } else {
-            let due = match self.last_refresh_tx {
-                None => true,
-                Some(t) => now.saturating_duration_since(t) >= Duration::from_secs(60),
-            };
-            if due {
-                self.last_refresh_tx = Some(now);
-                out.push(self.build_refresh_packet(600));
+            return out;
+        }
+        let due = match self.last_refresh_tx {
+            None => true,
+            Some(t) => now.saturating_duration_since(t) >= Duration::from_secs(60),
+        };
+        if due {
+            self.last_refresh_tx = Some(now);
+            out.push(self.build_refresh_packet(600));
+        }
+        let mut peers = std::mem::take(&mut self.permission_retries);
+        peers.retain(|p| self.permitted_peers.contains(p));
+        let refresh_permissions = self
+            .last_permission_refresh
+            .is_some_and(|t| now.saturating_duration_since(t) >= PERMISSION_REFRESH);
+        if refresh_permissions {
+            self.last_permission_refresh = Some(now);
+            for peer in &self.permitted_peers {
+                if !peers.contains(peer) {
+                    peers.push(*peer);
+                }
             }
+        }
+        for peer in peers {
+            out.push(self.create_permission_packet(peer));
         }
         out
     }
@@ -297,15 +388,25 @@ impl TurnClient {
             return None;
         }
         self.permitted_peers.insert(peer);
-        let mut attrs = Vec::new();
+        self.last_permission_refresh
+            .get_or_insert_with(Instant::now);
+        Some(self.create_permission_packet(peer))
+    }
+
+    fn create_permission_packet(&mut self, peer: SocketAddr) -> Vec<u8> {
         let mut txn = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn);
+        if self.permission_txns.len() >= MAX_PERMISSION_TXNS {
+            self.permission_txns.pop_front();
+        }
+        self.permission_txns.push_back((txn, peer, self.nonce_gen));
+        let mut attrs = Vec::new();
         push_attr(
             &mut attrs,
             ATTR_XOR_PEER_ADDRESS,
             &encode_xor_addr(peer, &txn),
         );
-        Some(self.finalize_stun(MSG_CREATE_PERM_REQ, txn, attrs, true))
+        self.finalize_stun(MSG_CREATE_PERM_REQ, txn, attrs, true)
     }
 
     pub(crate) fn wrap_send_indication(&self, peer: SocketAddr, payload: &[u8]) -> Vec<u8> {
@@ -323,8 +424,9 @@ impl TurnClient {
 
     /// Inspect an inbound packet from `server_addr`.
     /// Returns `Some(Ok((peer_addr, inner_payload)))` if it is a TURN Data Indication,
-    /// `Some(Err(()))` if it was a TURN control response (Allocate/Refresh/Error),
-    /// or `None` if it is not a STUN/TURN packet from our TURN server.
+    /// `Some(Err(new_relay))` if it was a TURN control response (Allocate/Refresh/
+    /// CreatePermission/Error), or `None` if it is not a STUN/TURN packet from our
+    /// TURN server.
     pub(crate) fn handle_packet(
         &mut self,
         source: SocketAddr,
@@ -338,17 +440,21 @@ impl TurnClient {
         if STUN_HEADER_LEN + msg_len > packet.len() {
             return Some(Err(false));
         }
+        let packet = &packet[..STUN_HEADER_LEN + msg_len];
         let mut txn = [0u8; 12];
         txn.copy_from_slice(&packet[8..20]);
-        let attrs = parse_attrs(&packet[STUN_HEADER_LEN..STUN_HEADER_LEN + msg_len]);
+        let attrs = parse_attrs(&packet[STUN_HEADER_LEN..]);
 
-        // Allocate responses must answer our outstanding request. A spoofed UDP
-        // source alone must not plant a relayed address, realm or nonce.
-        if matches!(msg_type, MSG_ALLOCATE_RES | MSG_ALLOCATE_ERR) && txn != self.txn_id {
-            return Some(Err(false));
-        }
         match msg_type {
+            // Responses must answer our outstanding request. A spoofed UDP source
+            // alone must not plant a relayed address, realm or nonce.
+            MSG_ALLOCATE_RES | MSG_ALLOCATE_ERR if txn != self.txn_id => Some(Err(false)),
             MSG_ALLOCATE_RES => {
+                // Only a response signed with our long-term key may set the relay:
+                // XOR-RELAYED-ADDRESS is otherwise unauthenticated.
+                if !self.verify_integrity(packet) {
+                    return Some(Err(false));
+                }
                 if let Some(val) = attrs
                     .iter()
                     .find(|(t, _)| *t == ATTR_XOR_RELAYED_ADDRESS)
@@ -363,19 +469,36 @@ impl TurnClient {
                 Some(Err(false))
             }
             MSG_ALLOCATE_ERR => {
-                let error_code = attrs
-                    .iter()
-                    .find(|(t, _)| *t == ATTR_ERROR_CODE)
-                    .and_then(|(_, v)| decode_error_code(v));
-                if let Some((_, realm)) = attrs.iter().find(|(t, _)| *t == ATTR_REALM) {
-                    self.realm = String::from_utf8(realm.to_vec()).ok();
-                }
-                if let Some((_, nonce)) = attrs.iter().find(|(t, _)| *t == ATTR_NONCE) {
-                    self.nonce = String::from_utf8(nonce.to_vec()).ok();
-                }
-                if error_code == Some(401) || error_code == Some(438) {
+                self.take_realm_nonce(&attrs);
+                if matches!(error_code(&attrs), Some(ERR_UNAUTHORIZED | ERR_STALE_NONCE)) {
                     // Retry promptly on next poll with realm+nonce.
                     self.last_allocate_tx = None;
+                }
+                Some(Err(false))
+            }
+            MSG_REFRESH_RES | MSG_REFRESH_ERR => {
+                let Some((_, sent_gen)) = self.refresh_txn.filter(|(t, _)| *t == txn) else {
+                    return Some(Err(false));
+                };
+                self.refresh_txn = None;
+                if msg_type == MSG_REFRESH_ERR && self.stale_nonce_retry(&attrs, sent_gen) {
+                    // Coturn nonces expire (~10 min): refresh again now with the
+                    // new one, before the allocation lapses.
+                    self.last_refresh_tx = None;
+                }
+                Some(Err(false))
+            }
+            MSG_CREATE_PERM_RES | MSG_CREATE_PERM_ERR => {
+                let Some(pos) = self.permission_txns.iter().position(|(t, ..)| *t == txn) else {
+                    return Some(Err(false));
+                };
+                if let Some((_, peer, sent_gen)) = self.permission_txns.remove(pos) {
+                    if msg_type == MSG_CREATE_PERM_ERR
+                        && self.stale_nonce_retry(&attrs, sent_gen)
+                        && !self.permission_retries.contains(&peer)
+                    {
+                        self.permission_retries.push(peer);
+                    }
                 }
                 Some(Err(false))
             }
@@ -401,12 +524,61 @@ impl TurnClient {
         self.finalize_stun(MSG_ALLOCATE_REQ, self.txn_id, attrs, true)
     }
 
-    fn build_refresh_packet(&self, lifetime_s: u32) -> Vec<u8> {
+    fn build_refresh_packet(&mut self, lifetime_s: u32) -> Vec<u8> {
         let mut txn = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn);
+        self.refresh_txn = Some((txn, self.nonce_gen));
         let mut attrs = Vec::new();
         push_attr(&mut attrs, ATTR_LIFETIME, &lifetime_s.to_be_bytes());
         self.finalize_stun(MSG_REFRESH_REQ, txn, attrs, true)
+    }
+
+    /// For an error answering a request signed with nonce generation
+    /// `sent_gen`: on `438 Stale Nonce`, adopt the new nonce and report whether
+    /// a retry would carry a newer one. A server repeating the nonce we sent
+    /// gets no immediate retry loop.
+    fn stale_nonce_retry(&mut self, attrs: &[(u16, &[u8])], sent_gen: u64) -> bool {
+        if error_code(attrs) != Some(ERR_STALE_NONCE) {
+            return false;
+        }
+        self.take_realm_nonce(attrs);
+        self.nonce_gen > sent_gen
+    }
+
+    /// Adopt the REALM and NONCE of an error response.
+    fn take_realm_nonce(&mut self, attrs: &[(u16, &[u8])]) {
+        let text = |ty: u16| {
+            attrs
+                .iter()
+                .find(|(t, _)| *t == ty)
+                .filter(|(_, v)| v.len() <= MAX_REALM_NONCE_BYTES)
+                .and_then(|(_, v)| String::from_utf8(v.to_vec()).ok())
+        };
+        if let Some(realm) = text(ATTR_REALM) {
+            self.realm = Some(realm);
+        }
+        if let Some(nonce) = text(ATTR_NONCE) {
+            if self.nonce.as_deref() != Some(nonce.as_str()) {
+                self.nonce.zeroize();
+                self.nonce = Some(nonce);
+                self.nonce_gen += 1;
+            }
+        }
+    }
+
+    /// The long-term credential key for the current realm, if we can sign.
+    fn auth_key(&self) -> Option<Zeroizing<[u8; 16]>> {
+        let realm = self.realm.as_deref()?;
+        if self.username.is_empty() || self.password.is_empty() {
+            return None;
+        }
+        Some(long_term_key(&self.username, realm, &self.password))
+    }
+
+    /// True when `msg` carries a MESSAGE-INTEGRITY made with our long-term key.
+    fn verify_integrity(&self, msg: &[u8]) -> bool {
+        self.auth_key()
+            .is_some_and(|key| verify_message_integrity(msg, &key[..]))
     }
 
     fn finalize_stun(
@@ -416,25 +588,69 @@ impl TurnClient {
         mut attrs: Vec<u8>,
         include_auth: bool,
     ) -> Vec<u8> {
-        let auth_key = if include_auth {
-            if let (Some(realm), Some(nonce)) = (&self.realm, &self.nonce) {
-                if !self.username.is_empty() && !self.password.is_empty() {
-                    push_attr(&mut attrs, ATTR_USERNAME, self.username.as_bytes());
-                    push_attr(&mut attrs, ATTR_REALM, realm.as_bytes());
-                    push_attr(&mut attrs, ATTR_NONCE, nonce.as_bytes());
-                    let ha1_input = format!("{}:{}:{}", self.username, realm, self.password);
-                    Some(md5(ha1_input.as_bytes()))
-                } else {
-                    None
-                }
-            } else {
-                None
+        let auth_key = match (&self.realm, &self.nonce, self.auth_key()) {
+            (Some(realm), Some(nonce), Some(key)) if include_auth => {
+                push_attr(&mut attrs, ATTR_USERNAME, self.username.as_bytes());
+                push_attr(&mut attrs, ATTR_REALM, realm.as_bytes());
+                push_attr(&mut attrs, ATTR_NONCE, nonce.as_bytes());
+                Some(key)
             }
-        } else {
-            None
+            _ => None,
         };
-        build_stun_packet(msg_type, txn_id, &attrs, auth_key.as_ref(), true)
+        build_stun_packet(msg_type, txn_id, &attrs, auth_key.as_deref(), true)
     }
+}
+
+/// RFC 5389 §15.4 long-term credential key: `MD5(username ":" realm ":" password)`.
+fn long_term_key(username: &str, realm: &str, password: &str) -> Zeroizing<[u8; 16]> {
+    let mut input = Zeroizing::new(Vec::with_capacity(
+        username.len() + realm.len() + password.len() + 2,
+    ));
+    input.extend_from_slice(username.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(realm.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(password.as_bytes());
+    Zeroizing::new(md5(&input))
+}
+
+/// RFC 5389 §15.4: the HMAC-SHA1 covers the message up to MESSAGE-INTEGRITY,
+/// with the header length counting through that attribute (so a trailing
+/// FINGERPRINT is excluded). Compared in constant time.
+fn verify_message_integrity(msg: &[u8], key: &[u8]) -> bool {
+    let mut off = STUN_HEADER_LEN;
+    while off + 4 <= msg.len() {
+        let attr_type = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let len = usize::from(u16::from_be_bytes([msg[off + 2], msg[off + 3]]));
+        if attr_type == ATTR_MESSAGE_INTEGRITY {
+            let end = off + 4 + MESSAGE_INTEGRITY_LEN;
+            if len != MESSAGE_INTEGRITY_LEN || end > msg.len() {
+                return false;
+            }
+            let Ok(covered) = u16::try_from(end - STUN_HEADER_LEN) else {
+                return false;
+            };
+            let mut signed = msg[..off].to_vec();
+            signed[2..4].copy_from_slice(&covered.to_be_bytes());
+            return ct_eq(&hmac_sha1(key, &signed), &msg[off + 4..end]);
+        }
+        off += 4 + ((len + 3) & !3);
+    }
+    false
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn error_code(attrs: &[(u16, &[u8])]) -> Option<u16> {
+    attrs
+        .iter()
+        .find(|(t, _)| *t == ATTR_ERROR_CODE)
+        .and_then(|(_, v)| decode_error_code(v))
 }
 
 pub(crate) fn is_stun_packet(packet: &[u8]) -> bool {
@@ -575,33 +791,42 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Padded length of a Merkle–Damgård message (`0x80`, zeros, 64-bit length).
+fn md_padded_len(len: usize) -> usize {
+    (len + 8) / 64 * 64 + 64
+}
+
+/// HMAC-SHA1. Buffers derived from `key` are wiped before returning.
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    let mut k_pad = [0u8; 64];
+    let mut k_pad = Zeroizing::new([0u8; 64]);
     if key.len() > 64 {
         let d = sha1(key);
         k_pad[..20].copy_from_slice(&d);
     } else {
         k_pad[..key.len()].copy_from_slice(key);
     }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
     for i in 0..64 {
         ipad[i] ^= k_pad[i];
         opad[i] ^= k_pad[i];
     }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    inner.extend_from_slice(&ipad);
+    let mut inner = Zeroizing::new(Vec::with_capacity(64 + msg.len()));
+    inner.extend_from_slice(&ipad[..]);
     inner.extend_from_slice(msg);
-    let inner_hash = sha1(&inner);
+    let inner_hash = Zeroizing::new(sha1(&inner));
 
-    let mut outer = Vec::with_capacity(64 + 20);
-    outer.extend_from_slice(&opad);
-    outer.extend_from_slice(&inner_hash);
+    let mut outer = Zeroizing::new(Vec::with_capacity(64 + 20));
+    outer.extend_from_slice(&opad[..]);
+    outer.extend_from_slice(&inner_hash[..]);
     sha1(&outer)
 }
 
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut msg = data.to_vec();
+    // Sized up front so the copy is never reallocated, then wiped: `data` may
+    // be key-derived HMAC input.
+    let mut msg = Zeroizing::new(Vec::with_capacity(md_padded_len(data.len())));
+    msg.extend_from_slice(data);
     let bit_len = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -681,7 +906,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
         0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
         0xeb86d391,
     ];
-    let mut msg = data.to_vec();
+    // Sized up front so the copy is never reallocated, then wiped: `data` is
+    // the `user:realm:password` long-term key input.
+    let mut msg = Zeroizing::new(Vec::with_capacity(md_padded_len(data.len())));
+    msg.extend_from_slice(data);
     let bit_len = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -733,9 +961,123 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// The server side of TURN exchanges, for tests here and in `session`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) const TEST_REALM: &str = "nighthawk.test";
+    pub(crate) const TEST_NONCE: &str = "nonce-1";
+
+    pub(crate) fn txn_of(pkt: &[u8]) -> [u8; 12] {
+        pkt[8..20].try_into().unwrap()
+    }
+
+    pub(crate) fn msg_type_of(pkt: &[u8]) -> u16 {
+        u16::from_be_bytes([pkt[0], pkt[1]])
+    }
+
+    pub(crate) fn attr_of(pkt: &[u8], ty: u16) -> Option<Vec<u8>> {
+        parse_attrs(&pkt[STUN_HEADER_LEN..])
+            .into_iter()
+            .find(|(t, _)| *t == ty)
+            .map(|(_, v)| v.to_vec())
+    }
+
+    pub(crate) fn error_response(
+        msg_type: u16,
+        txn: [u8; 12],
+        code: u16,
+        realm: &str,
+        nonce: &str,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        let class = u8::try_from(code / 100).unwrap();
+        let number = u8::try_from(code % 100).unwrap();
+        push_attr(&mut attrs, ATTR_ERROR_CODE, &[0, 0, class, number]);
+        push_attr(&mut attrs, ATTR_REALM, realm.as_bytes());
+        push_attr(&mut attrs, ATTR_NONCE, nonce.as_bytes());
+        build_stun_packet(msg_type, txn, &attrs, None, true)
+    }
+
+    /// An Allocate success, signed with `(username, realm, password)` if given.
+    pub(crate) fn allocate_success(
+        txn: [u8; 12],
+        relayed: SocketAddr,
+        signer: Option<(&str, &str, &str)>,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        push_attr(
+            &mut attrs,
+            ATTR_XOR_RELAYED_ADDRESS,
+            &encode_xor_addr(relayed, &txn),
+        );
+        push_attr(&mut attrs, ATTR_LIFETIME, &600u32.to_be_bytes());
+        let key = signer.map(|(u, r, p)| long_term_key(u, r, p));
+        build_stun_packet(MSG_ALLOCATE_RES, txn, &attrs, key.as_deref(), true)
+    }
+
+    /// One step of a fake TURN server: an unauthenticated Allocate gets a 401
+    /// challenge, an authenticated one a success signed with `user`/`pass`.
+    /// `None` for anything that is not an Allocate.
+    pub(crate) fn answer_allocate(
+        req: &[u8],
+        relayed: SocketAddr,
+        user: &str,
+        pass: &str,
+    ) -> Option<Vec<u8>> {
+        if !is_stun_packet(req) || msg_type_of(req) != MSG_ALLOCATE_REQ {
+            return None;
+        }
+        let txn = txn_of(req);
+        if attr_of(req, ATTR_NONCE).is_none() {
+            return Some(error_response(
+                MSG_ALLOCATE_ERR,
+                txn,
+                ERR_UNAUTHORIZED,
+                TEST_REALM,
+                TEST_NONCE,
+            ));
+        }
+        Some(allocate_success(
+            txn,
+            relayed,
+            Some((user, TEST_REALM, pass)),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
+
+    const SERVER: &str = "203.0.113.10:3478";
+
+    fn server() -> SocketAddr {
+        SERVER.parse().unwrap()
+    }
+
+    /// A client for `u`/`p` at [`SERVER`], before any 401 challenge.
+    fn test_client(relayed: Option<SocketAddr>) -> TurnClient {
+        let parsed = ParsedTurnUri::parse("turn:u:p@203.0.113.10:3478").unwrap();
+        let mut client = TurnClient::new(parsed, server(), None, None);
+        client.relayed_addr = relayed;
+        client.txn_id = [1u8; 12];
+        client
+    }
+
+    /// A client that has been challenged and holds realm and nonce.
+    fn authed_client(relayed: Option<SocketAddr>) -> TurnClient {
+        let mut client = test_client(relayed);
+        client.realm = Some(TEST_REALM.into());
+        client.nonce = Some(TEST_NONCE.into());
+        client
+    }
+
+    fn key() -> Zeroizing<[u8; 16]> {
+        long_term_key("u", TEST_REALM, "p")
+    }
 
     #[test]
     fn parses_turn_uri_with_and_without_credentials() {
@@ -749,6 +1091,8 @@ mod tests {
         assert_eq!(parsed.port, 443);
         assert_eq!(parsed.username.as_deref(), Some("alice"));
         assert_eq!(parsed.password.as_deref(), Some("secret"));
+        let shown = format!("{parsed:?}");
+        assert!(!shown.contains("alice") && !shown.contains("secret"));
 
         let v6 = ParsedTurnUri::parse("turn:[2001:db8::1]:3478").expect("valid v6 turn uri");
         assert!(!v6.is_tls);
@@ -780,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_mode_prefers_turns_and_never_resolves_the_host() {
+    fn stream_mode_requires_turns_and_never_resolves_the_host() {
         let servers = vec![
             "turn:relay.invalid:3478?transport=udp".to_string(),
             "turn:relay.invalid:3478?transport=tcp".to_string(),
@@ -795,9 +1139,9 @@ mod tests {
         );
         assert!(client.server_addr().ip().is_unspecified());
 
+        // Cleartext TURN over TCP would show a Tor/Nym exit the credentials.
         let tcp_only = vec!["turn:relay.invalid:3478?transport=tcp".to_string()];
-        let client = TurnClient::from_config_for_stream(&tcp_only, None).unwrap();
-        assert!(!client.stream_target().unwrap().tls);
+        assert!(TurnClient::from_config_for_stream(&tcp_only, None).is_none());
 
         let udp_only = vec!["turn:relay.invalid:3478".to_string()];
         assert!(TurnClient::from_config_for_stream(&udp_only, None).is_none());
@@ -805,85 +1149,246 @@ mod tests {
 
     #[test]
     fn turn_send_and_data_indication_roundtrip() {
-        let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
         let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
-        let client = TurnClient {
-            server_addr: server,
-            stream_target: None,
-            username: "u".into(),
-            password: "p".into(),
-            realm: None,
-            nonce: None,
-            relayed_addr: Some("203.0.113.10:60000".parse().unwrap()),
-            last_allocate_tx: None,
-            last_refresh_tx: None,
-            permitted_peers: HashSet::new(),
-            txn_id: [1u8; 12],
-        };
+        let client = test_client(Some("203.0.113.10:60000".parse().unwrap()));
         let mut ind = client.wrap_send_indication(peer, b"hello-dtls");
         // Rewrite Send Indication msg type (0x0016) to Data Indication (0x0017) as relay does.
         ind[0..2].copy_from_slice(&MSG_DATA_INDICATION.to_be_bytes());
         let mut rx_client = client;
-        let res = rx_client.handle_packet(server, &ind);
+        let res = rx_client.handle_packet(server(), &ind);
         assert_eq!(res, Some(Ok((peer, b"hello-dtls".to_vec()))));
     }
 
     #[test]
     fn allocate_response_with_foreign_txn_is_ignored() {
-        let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
-        let mut client = TurnClient {
-            server_addr: server,
-            stream_target: None,
-            username: "u".into(),
-            password: "p".into(),
-            realm: None,
-            nonce: None,
-            relayed_addr: None,
-            last_allocate_tx: None,
-            last_refresh_tx: None,
-            permitted_peers: HashSet::new(),
-            txn_id: [1u8; 12],
-        };
+        let mut client = authed_client(None);
         let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
-        let mk = |txn: [u8; 12]| {
-            let mut attrs = Vec::new();
-            push_attr(
-                &mut attrs,
-                ATTR_XOR_RELAYED_ADDRESS,
-                &encode_xor_addr(relayed, &txn),
-            );
-            build_stun_packet(MSG_ALLOCATE_RES, txn, &attrs, None, false)
-        };
+        let signer = Some(("u", TEST_REALM, "p"));
         assert_eq!(
-            client.handle_packet(server, &mk([9u8; 12])),
+            client.handle_packet(server(), &allocate_success([9u8; 12], relayed, signer)),
             Some(Err(false))
         );
         assert_eq!(client.relayed_addr(), None);
         assert_eq!(
-            client.handle_packet(server, &mk([1u8; 12])),
+            client.handle_packet(server(), &allocate_success([1u8; 12], relayed, signer)),
             Some(Err(true))
         );
         assert_eq!(client.relayed_addr(), Some(relayed));
     }
 
+    /// XOR-RELAYED-ADDRESS is only trusted under a MESSAGE-INTEGRITY made with
+    /// the long-term key: unsigned, wrongly keyed and tampered responses fail.
     #[test]
-    fn turn_trigger_regather_resets_timers_and_permissions() {
-        let server: SocketAddr = "203.0.113.10:3478".parse().unwrap();
+    fn allocate_success_requires_valid_message_integrity() {
+        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let txn = [1u8; 12];
+        let valid = allocate_success(txn, relayed, Some(("u", TEST_REALM, "p")));
+        assert!(verify_message_integrity(&valid, &key()[..]));
+
+        let mut client = authed_client(None);
+        let unsigned = allocate_success(txn, relayed, None);
+        assert_eq!(client.handle_packet(server(), &unsigned), Some(Err(false)));
+        let wrong_key = allocate_success(txn, relayed, Some(("u", TEST_REALM, "guess")));
+        assert_eq!(client.handle_packet(server(), &wrong_key), Some(Err(false)));
+        let wrong_realm = allocate_success(txn, relayed, Some(("u", "other", "p")));
+        assert_eq!(
+            client.handle_packet(server(), &wrong_realm),
+            Some(Err(false))
+        );
+        // Flip one bit of the relayed IP (header 20 + attr header 4 + family/port 4).
+        let mut tampered = valid.clone();
+        tampered[28] ^= 0x01;
+        assert!(!verify_message_integrity(&tampered, &key()[..]));
+        assert_eq!(client.handle_packet(server(), &tampered), Some(Err(false)));
+        // A truncated MESSAGE-INTEGRITY value never verifies.
+        assert!(!verify_message_integrity(
+            &valid[..valid.len() - 12],
+            &key()[..]
+        ));
+        assert_eq!(client.relayed_addr(), None);
+
+        // Without a 401 challenge there is no realm, hence no key: refuse.
+        let mut unchallenged = test_client(None);
+        assert_eq!(
+            unchallenged.handle_packet(server(), &valid),
+            Some(Err(false))
+        );
+        assert_eq!(unchallenged.relayed_addr(), None);
+
+        assert_eq!(client.handle_packet(server(), &valid), Some(Err(true)));
+        assert_eq!(client.relayed_addr(), Some(relayed));
+    }
+
+    /// RFC 5769 §2.4: request with long-term authentication (SASLprep'd
+    /// password "TheMatrIX").
+    #[test]
+    fn message_integrity_matches_rfc5769_long_term_vector() {
+        let msg: [u8; 116] = [
+            0x00, 0x01, 0x00, 0x60, 0x21, 0x12, 0xa4, 0x42, 0x78, 0xad, 0x34, 0x33, 0xc6, 0xad,
+            0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e, 0x00, 0x06, 0x00, 0x12, 0xe3, 0x83, 0x9e, 0xe3,
+            0x83, 0x88, 0xe3, 0x83, 0xaa, 0xe3, 0x83, 0x83, 0xe3, 0x82, 0xaf, 0xe3, 0x82, 0xb9,
+            0x00, 0x00, 0x00, 0x15, 0x00, 0x1c, 0x66, 0x2f, 0x2f, 0x34, 0x39, 0x39, 0x6b, 0x39,
+            0x35, 0x34, 0x64, 0x36, 0x4f, 0x4c, 0x33, 0x34, 0x6f, 0x4c, 0x39, 0x46, 0x53, 0x54,
+            0x76, 0x79, 0x36, 0x34, 0x73, 0x41, 0x00, 0x14, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d,
+            0x70, 0x6c, 0x65, 0x2e, 0x6f, 0x72, 0x67, 0x00, 0x00, 0x08, 0x00, 0x14, 0xf6, 0x70,
+            0x24, 0x65, 0x6d, 0xd6, 0x4a, 0x3e, 0x02, 0xb8, 0xe0, 0x71, 0x2e, 0x85, 0xc9, 0xa2,
+            0x8c, 0xa8, 0x96, 0x66,
+        ];
+        let key = long_term_key(
+            "\u{30DE}\u{30C8}\u{30EA}\u{30C3}\u{30AF}\u{30B9}",
+            "example.org",
+            "TheMatrIX",
+        );
+        assert!(verify_message_integrity(&msg, &key[..]));
+        let wrong = long_term_key(
+            "\u{30DE}\u{30C8}\u{30EA}\u{30C3}\u{30AF}\u{30B9}",
+            "example.org",
+            "TheMatrix",
+        );
+        assert!(!verify_message_integrity(&msg, &wrong[..]));
+    }
+
+    #[test]
+    fn md5_and_hmac_sha1_known_answers() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        // RFC 2202 test cases 1 and 2.
+        assert_eq!(
+            hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
+            "b617318655057264e28bc0b6fb378c8ef146be00"
+        );
+        assert_eq!(
+            hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        );
+    }
+
+    /// The fake server's 401-then-signed-success exchange allocates.
+    #[test]
+    fn challenged_allocate_is_signed_and_accepted() {
+        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let mut client = test_client(None);
+        let now = Instant::now();
+        let first = client.poll_control(now).remove(0);
+        assert!(attr_of(&first, ATTR_MESSAGE_INTEGRITY).is_none());
+        let challenge = answer_allocate(&first, relayed, "u", "p").unwrap();
+        assert_eq!(client.handle_packet(server(), &challenge), Some(Err(false)));
+        let second = client.poll_control(now).remove(0);
+        assert!(verify_message_integrity(&second, &key()[..]));
+        let success = answer_allocate(&second, relayed, "u", "p").unwrap();
+        assert_eq!(client.handle_packet(server(), &success), Some(Err(true)));
+        assert_eq!(client.relayed_addr(), Some(relayed));
+    }
+
+    #[test]
+    fn refresh_stale_nonce_is_retried_with_the_new_nonce() {
+        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
+        let now = Instant::now();
+        let refresh = client.poll_control(now);
+        assert_eq!(refresh.len(), 1);
+        assert_eq!(msg_type_of(&refresh[0]), MSG_REFRESH_REQ);
+        assert_eq!(
+            attr_of(&refresh[0], ATTR_NONCE).unwrap(),
+            TEST_NONCE.as_bytes()
+        );
+        let txn = txn_of(&refresh[0]);
+        assert!(client.poll_control(now).is_empty(), "not due again yet");
+
+        // A 438 for some other transaction is ignored.
+        let foreign = error_response(MSG_REFRESH_ERR, [7u8; 12], 438, TEST_REALM, "nonce-x");
+        assert_eq!(client.handle_packet(server(), &foreign), Some(Err(false)));
+        assert_eq!(client.nonce.as_deref(), Some(TEST_NONCE));
+        assert!(client.poll_control(now).is_empty());
+
+        let stale = error_response(MSG_REFRESH_ERR, txn, 438, TEST_REALM, "nonce-2");
+        assert_eq!(client.handle_packet(server(), &stale), Some(Err(false)));
+        let retry = client.poll_control(now);
+        assert_eq!(retry.len(), 1, "stale nonce triggers an immediate retry");
+        assert_eq!(msg_type_of(&retry[0]), MSG_REFRESH_REQ);
+        assert_eq!(attr_of(&retry[0], ATTR_NONCE).unwrap(), b"nonce-2");
+        assert!(verify_message_integrity(&retry[0], &key()[..]));
+
+        // The server repeating the nonce we just used gets no retry loop.
+        let again = error_response(
+            MSG_REFRESH_ERR,
+            txn_of(&retry[0]),
+            438,
+            TEST_REALM,
+            "nonce-2",
+        );
+        assert_eq!(client.handle_packet(server(), &again), Some(Err(false)));
+        assert!(client.poll_control(now).is_empty());
+    }
+
+    #[test]
+    fn create_permission_stale_nonce_is_retried() {
+        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
+        let peer_a: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let peer_b: SocketAddr = "198.51.100.78:52000".parse().unwrap();
+        let now = Instant::now();
+        let _ = client.poll_control(now);
+        let perm_a = client.build_create_permission(peer_a).unwrap();
+        let perm_b = client.build_create_permission(peer_b).unwrap();
+        assert_eq!(msg_type_of(&perm_a), MSG_CREATE_PERM_REQ);
+
+        // Both in flight when the nonce expires: both are retried.
+        for perm in [&perm_a, &perm_b] {
+            let stale = error_response(MSG_CREATE_PERM_ERR, txn_of(perm), 438, TEST_REALM, "n2");
+            assert_eq!(client.handle_packet(server(), &stale), Some(Err(false)));
+        }
+        let retries: Vec<Vec<u8>> = client
+            .poll_control(now)
+            .into_iter()
+            .filter(|p| msg_type_of(p) == MSG_CREATE_PERM_REQ)
+            .collect();
+        assert_eq!(retries.len(), 2);
+        let mut peers = Vec::new();
+        for pkt in &retries {
+            assert_eq!(attr_of(pkt, ATTR_NONCE).unwrap(), b"n2");
+            assert!(verify_message_integrity(pkt, &key()[..]));
+            let xor_peer = attr_of(pkt, ATTR_XOR_PEER_ADDRESS).unwrap();
+            peers.push(decode_xor_addr(&xor_peer, &txn_of(pkt)).unwrap());
+        }
+        peers.sort();
+        assert_eq!(peers, vec![peer_a, peer_b]);
+
+        // Success responses retire the transactions; nothing more to resend.
+        for pkt in &retries {
+            let mut ok = build_stun_packet(MSG_CREATE_PERM_RES, txn_of(pkt), &[], None, true);
+            assert_eq!(client.handle_packet(server(), &ok), Some(Err(false)));
+            ok[8] ^= 0xff;
+            assert_eq!(client.handle_packet(server(), &ok), Some(Err(false)));
+        }
+        assert!(client.permission_txns.is_empty());
+        assert!(client.poll_control(now).is_empty());
+    }
+
+    #[test]
+    fn permissions_are_refreshed_before_they_expire() {
+        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
         let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
         let now = Instant::now();
-        let mut client = TurnClient {
-            server_addr: server,
-            stream_target: None,
-            username: "u".into(),
-            password: "p".into(),
-            realm: Some("nighthawk".into()),
-            nonce: Some("nonce".into()),
-            relayed_addr: Some("203.0.113.10:60000".parse().unwrap()),
-            last_allocate_tx: Some(now),
-            last_refresh_tx: Some(now),
-            permitted_peers: HashSet::new(),
-            txn_id: [1u8; 12],
-        };
+        assert!(client.build_create_permission(peer).is_some());
+        let _ = client.poll_control(now);
+        let later = now + PERMISSION_REFRESH + Duration::from_secs(1);
+        let perms: Vec<Vec<u8>> = client
+            .poll_control(later)
+            .into_iter()
+            .filter(|p| msg_type_of(p) == MSG_CREATE_PERM_REQ)
+            .collect();
+        assert_eq!(perms.len(), 1);
+        let xor_peer = attr_of(&perms[0], ATTR_XOR_PEER_ADDRESS).unwrap();
+        assert_eq!(decode_xor_addr(&xor_peer, &txn_of(&perms[0])), Some(peer));
+    }
+
+    #[test]
+    fn turn_trigger_regather_resets_timers_and_permissions() {
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let now = Instant::now();
+        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
+        client.last_allocate_tx = Some(now);
+        client.last_refresh_tx = Some(now);
         assert!(client.build_create_permission(peer).is_some());
         assert!(client.build_create_permission(peer).is_none());
         assert!(client.poll_control(now).is_empty());
@@ -891,5 +1396,22 @@ mod tests {
         client.trigger_regather();
         assert!(client.build_create_permission(peer).is_some());
         assert!(!client.poll_control(now).is_empty());
+    }
+
+    #[test]
+    fn turn_client_debug_hides_credentials() {
+        let creds = TurnCredentials {
+            username: "1700003600:nhuser".into(),
+            credential: "c29tZS1obWFjLXNlY3JldA==".into(),
+            ttl_s: 600,
+        };
+        let servers = vec!["turn:192.0.2.3:3478".to_string()];
+        let mut client = TurnClient::from_config(&servers, Some(&creds)).unwrap();
+        client.nonce = Some("secret-nonce".into());
+        let shown = format!("{client:?}");
+        assert!(shown.contains("192.0.2.3:3478"));
+        assert!(!shown.contains("nhuser"));
+        assert!(!shown.contains("c29tZS1obWFjLXNlY3JldA"));
+        assert!(!shown.contains("secret-nonce"));
     }
 }

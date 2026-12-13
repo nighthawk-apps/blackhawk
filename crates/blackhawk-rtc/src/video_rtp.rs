@@ -8,6 +8,10 @@ use crate::media::{VideoCodec, VideoFrameEncoded};
 
 const MAX_RTP_PAYLOAD_BYTES: usize = 1200;
 const ANNEX_B_START_CODE: [u8; 4] = [0, 0, 0, 1];
+/// Largest access unit (and so FU-A NAL) reassembled. A 1080p keyframe from a
+/// phone encoder is a few hundred KiB; anything past this is dropped whole
+/// rather than letting a peer grow the buffers without bound.
+pub(crate) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// One RTP packet payload produced by [`packetize_h264_annex_b`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,12 +104,15 @@ pub(crate) fn packetize_h264_annex_b(annex_b: &[u8]) -> Vec<H264RtpChunk> {
 }
 
 /// Stateful RFC 6184 H.264 RTP depacketizer accumulating NAL units per RTP timestamp
-/// and emitting complete Annex-B `VideoFrameEncoded` frames.
+/// and emitting complete Annex-B `VideoFrameEncoded` frames. Neither buffer
+/// grows past [`MAX_FRAME_BYTES`]: an oversized frame is discarded.
 #[derive(Debug, Default)]
 pub(crate) struct H264Depacketizer {
     current_ts: Option<u32>,
     au_buf: Vec<u8>,
     au_has_idr: bool,
+    /// The current access unit overflowed; drop the rest of it.
+    au_oversized: bool,
     fu_buf: Vec<u8>,
     fu_active: bool,
 }
@@ -161,10 +168,14 @@ impl H264Depacketizer {
                 if is_start {
                     self.fu_buf.clear();
                     self.fu_buf.push(orig_nal_hdr);
-                    self.fu_buf.extend_from_slice(frag_body);
                     self.fu_active = true;
-                } else if self.fu_active {
-                    self.fu_buf.extend_from_slice(frag_body);
+                }
+                if self.fu_active {
+                    if self.fu_buf.len() + frag_body.len() > MAX_FRAME_BYTES {
+                        self.drop_oversized_au();
+                    } else {
+                        self.fu_buf.extend_from_slice(frag_body);
+                    }
                 }
 
                 if is_end && self.fu_active {
@@ -176,6 +187,10 @@ impl H264Depacketizer {
             _ => {}
         }
 
+        if marker && self.au_oversized {
+            self.reset_au();
+            return None;
+        }
         if marker && !self.au_buf.is_empty() {
             let payload = std::mem::take(&mut self.au_buf);
             let keyframe = self.au_has_idr;
@@ -191,7 +206,11 @@ impl H264Depacketizer {
     }
 
     fn append_nal(&mut self, nal: &[u8]) {
-        if nal.is_empty() {
+        if nal.is_empty() || self.au_oversized {
+            return;
+        }
+        if self.au_buf.len() + ANNEX_B_START_CODE.len() + nal.len() > MAX_FRAME_BYTES {
+            self.drop_oversized_au();
             return;
         }
         let nalu_type = nal[0] & 0x1F;
@@ -202,10 +221,21 @@ impl H264Depacketizer {
         self.au_buf.extend_from_slice(nal);
     }
 
+    /// Discard the access unit in progress, releasing its memory; the rest of
+    /// it (until the marker or a new timestamp) is ignored.
+    fn drop_oversized_au(&mut self) {
+        self.au_buf = Vec::new();
+        self.fu_buf = Vec::new();
+        self.fu_active = false;
+        self.au_has_idr = false;
+        self.au_oversized = true;
+    }
+
     fn reset_au(&mut self) {
         self.current_ts = None;
         self.au_buf.clear();
         self.au_has_idr = false;
+        self.au_oversized = false;
         self.fu_buf.clear();
         self.fu_active = false;
     }
@@ -265,5 +295,82 @@ mod tests {
         let frame = out.expect("reassembled FU-A frame");
         assert!(frame.keyframe);
         assert_eq!(frame.payload, annex_b);
+    }
+
+    fn small_idr() -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+    }
+
+    /// The depacketizer still works after dropping an oversized frame.
+    fn assert_recovers(depkt: &mut H264Depacketizer, ts: u32) {
+        let chunks = packetize_h264_annex_b(&small_idr());
+        let frame = depkt
+            .push_rtp(ts, true, &chunks[0].payload)
+            .expect("next frame decodes");
+        assert_eq!(frame.payload, small_idr());
+    }
+
+    /// An endless FU-A (start, middles, no end) cannot grow `fu_buf` past the cap.
+    #[test]
+    fn oversized_fu_a_is_dropped_without_unbounded_growth() {
+        let mut depkt = H264Depacketizer::default();
+        let mut start = vec![0x7c, 0x85];
+        start.extend_from_slice(&[0xAB; MAX_RTP_PAYLOAD_BYTES - 2]);
+        let mut middle = vec![0x7c, 0x05];
+        middle.extend_from_slice(&[0xCD; MAX_RTP_PAYLOAD_BYTES - 2]);
+        let mut end = vec![0x7c, 0x45];
+        end.extend_from_slice(&[0xEF; 16]);
+
+        assert!(depkt.push_rtp(1_000, false, &start).is_none());
+        let fragments = MAX_FRAME_BYTES / (MAX_RTP_PAYLOAD_BYTES - 2) + 64;
+        for _ in 0..fragments {
+            assert!(depkt.push_rtp(1_000, false, &middle).is_none());
+            assert!(depkt.fu_buf.len() <= MAX_FRAME_BYTES);
+            assert!(depkt.au_buf.len() <= MAX_FRAME_BYTES);
+        }
+        assert!(depkt.au_oversized);
+        assert!(depkt.fu_buf.capacity() <= MAX_FRAME_BYTES + MAX_RTP_PAYLOAD_BYTES);
+        // The end fragment and marker do not resurrect a truncated frame.
+        assert!(depkt.push_rtp(1_000, true, &end).is_none());
+        assert!(depkt.fu_buf.is_empty() && depkt.au_buf.is_empty());
+        assert_recovers(&mut depkt, 2_000);
+    }
+
+    /// Many complete NALs in one access unit cannot grow `au_buf` past the cap.
+    #[test]
+    fn oversized_access_unit_is_dropped_without_unbounded_growth() {
+        let mut depkt = H264Depacketizer::default();
+        let mut nal = vec![0x41];
+        nal.extend_from_slice(&[0x11; MAX_RTP_PAYLOAD_BYTES - 1]);
+        let packets = MAX_FRAME_BYTES / MAX_RTP_PAYLOAD_BYTES + 64;
+        for _ in 0..packets {
+            assert!(depkt.push_rtp(5_000, false, &nal).is_none());
+            assert!(depkt.au_buf.len() <= MAX_FRAME_BYTES);
+        }
+        assert!(depkt.au_oversized);
+        assert!(depkt.push_rtp(5_000, true, &nal).is_none());
+        assert_recovers(&mut depkt, 6_000);
+
+        // An oversized access unit abandoned without a marker is forgotten
+        // when the next timestamp starts.
+        for _ in 0..packets {
+            depkt.push_rtp(7_000, false, &nal);
+        }
+        assert!(depkt.au_oversized);
+        assert_recovers(&mut depkt, 8_000);
+    }
+
+    /// A frame just under the cap is still delivered intact.
+    #[test]
+    fn frame_at_the_cap_is_kept() {
+        let mut annex_b = vec![0, 0, 0, 1, 0x65];
+        annex_b.resize(MAX_FRAME_BYTES, 0x5A);
+        let chunks = packetize_h264_annex_b(&annex_b);
+        let mut depkt = H264Depacketizer::default();
+        let mut out = None;
+        for c in &chunks {
+            out = depkt.push_rtp(9_000, c.marker, &c.payload);
+        }
+        assert_eq!(out.expect("frame at the cap").payload, annex_b);
     }
 }

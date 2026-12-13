@@ -1436,11 +1436,13 @@ dependencies = [
  "blackhawk-pq",
  "opus-pure",
  "rand 0.8.8",
+ "rcgen",
  "rustls 0.23.48",
  "sha2 0.10.9",
  "str0m",
  "thiserror 2.0.21",
  "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]
@@ -1451,6 +1453,7 @@ dependencies = [
  "log",
  "thiserror 2.0.21",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,7 +4,10 @@
 //! `VideoToolbox` on iOS). Audio PCM frames target 48 kHz mono 20 ms Opus packets
 //! (source-compiled `libopus`, no proprietary WebRTC binaries).
 
+use std::fmt;
+
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Default PCM sample rate for Nighthawk voice calls (Opus native rate).
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -91,11 +94,22 @@ pub struct VideoFrameEncoded {
 }
 
 /// Short-lived Coturn REST HMAC credentials (`use-auth-secret` format).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Wiped from memory on drop; `Debug` never prints them.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct TurnCredentials {
     pub username: String,
     pub credential: String,
     pub ttl_s: u64,
+}
+
+impl fmt::Debug for TurnCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnCredentials")
+            .field("username", &crate::turn_stream::REDACTED)
+            .field("credential", &crate::turn_stream::REDACTED)
+            .field("ttl_s", &self.ttl_s)
+            .finish()
+    }
 }
 
 impl TurnCredentials {
@@ -155,6 +169,19 @@ mod tests {
             ttl_s: 60,
         }
         .is_valid_at(1_700_000_000));
+    }
+
+    #[test]
+    fn turn_credentials_debug_is_redacted() {
+        let creds = TurnCredentials {
+            username: "1700003600:nhuser".into(),
+            credential: "base64HmacDigest==".into(),
+            ttl_s: 3600,
+        };
+        let shown = format!("{creds:?}");
+        assert!(!shown.contains("nhuser"));
+        assert!(!shown.contains("base64HmacDigest"));
+        assert!(shown.contains("3600"));
     }
 
     #[test]

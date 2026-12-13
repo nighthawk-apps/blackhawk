@@ -43,6 +43,10 @@ pub const DATA_CHANNEL_LABEL: &str = "nh-call-ctrl";
 /// Maximum terminated call IDs tracked for EventGraph replay protection.
 const MAX_TERMINATED_CALL_IDS: usize = 256;
 
+/// Most remote ICE candidates kept per call. A 1:1 call needs a handful; the
+/// cap stops a peer (or a replayed DAG) trickling candidates without bound.
+pub const MAX_REMOTE_CANDIDATES: usize = 64;
+
 /// Media tracks negotiated for a 1:1 call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtcMediaKind {
@@ -86,8 +90,20 @@ pub enum RtcConfigError {
     StunDisallowedInRelayPolicy(String),
     #[error("relay over Tor/Nym needs the TurnRelayOnly policy or disable_direct_connection")]
     RelayProxyNeedsRelayOnly,
-    #[error("relay over Tor/Nym needs a turns: or ?transport=tcp TURN server")]
-    RelayProxyNeedsStreamTurn,
+    /// Cleartext `turn:?transport=tcp` would show the Tor/Nym exit the TURN
+    /// credentials, so relay-proxy mode only dials `turns:`.
+    #[error("relay over Tor/Nym needs a turns: (TLS) TURN server")]
+    RelayProxyNeedsTlsTurn,
+    #[error("relay proxy SOCKS5 credentials need both a username and a password of 1..=255 bytes")]
+    RelayProxyBadSocksAuth,
+    /// Without a relay proxy, TURN is spoken over the call's UDP socket, which
+    /// cannot reach a `turns:`/TCP-only server: the call could never connect.
+    #[error("TurnRelayOnly without a Tor/Nym relay proxy needs a plain UDP turn: server")]
+    RelayOnlyNeedsUdpTurn,
+    /// No configured TURN server could be used (for example, its host name
+    /// did not resolve), so a relay-only call cannot start.
+    #[error("no usable TURN server for a relay-only call")]
+    NoUsableTurnServer,
 }
 
 /// Candidate ingestion errors for [`RtcCallHandle`].
@@ -99,6 +115,8 @@ pub enum RtcCandidateError {
     BlockedByIcePolicy(IceCandidateType),
     #[error("cannot add ICE candidate in state {0:?}")]
     InvalidState(RtcCallState),
+    #[error("too many remote ICE candidates (max {MAX_REMOTE_CANDIDATES})")]
+    TooManyCandidates,
 }
 
 /// Outcome of applying a remote signaling frame to [`RtcCallHandle`].
@@ -121,9 +139,9 @@ pub struct RtcCallConfig {
     /// Honors the global wallet/chat `disableDirectConnection` setting.
     /// When true, direct P2P ICE candidates are blocked even if `AllowDirectWithWarning` is set.
     pub disable_direct_connection: bool,
-    /// Reach the TURN server over TCP/TLS through this local SOCKS5 proxy (Tor or
+    /// Reach the TURN server over TLS through this local SOCKS5 proxy (Tor or
     /// Nym), so the relay operator never sees the device's IP. Relay-only; needs a
-    /// `turns:` or `?transport=tcp` server. Costs latency, most on Nym.
+    /// `turns:` server. No local UDP socket is opened. Costs latency, most on Nym.
     pub relay_proxy: Option<RelayProxy>,
 }
 
@@ -152,23 +170,44 @@ impl RtcCallConfig {
                 ));
             }
         }
-        if self.relay_proxy.is_some() {
-            if !relay_only {
-                return Err(RtcConfigError::RelayProxyNeedsRelayOnly);
+        match &self.relay_proxy {
+            Some(proxy) => {
+                if !relay_only {
+                    return Err(RtcConfigError::RelayProxyNeedsRelayOnly);
+                }
+                if !proxy.has_valid_auth() {
+                    return Err(RtcConfigError::RelayProxyBadSocksAuth);
+                }
+                if !self.has_tls_turn_server() {
+                    return Err(RtcConfigError::RelayProxyNeedsTlsTurn);
+                }
             }
-            if !self.has_stream_turn_server() {
-                return Err(RtcConfigError::RelayProxyNeedsStreamTurn);
+            // Fail closed: relay-only with no TURN the UDP socket can reach would
+            // build a session that silently never connects.
+            None if relay_only && !self.has_plain_udp_turn_server() => {
+                return Err(RtcConfigError::RelayOnlyNeedsUdpTurn);
             }
+            None => {}
         }
         Ok(())
     }
 
-    /// True when a `turns:` or `?transport=tcp` TURN server is configured.
-    pub fn has_stream_turn_server(&self) -> bool {
+    /// True when a `turns:` (TURN over TLS) server is configured: what
+    /// relay-proxy mode dials through Tor or Nym.
+    pub fn has_tls_turn_server(&self) -> bool {
         self.ice_servers
             .iter()
             .filter_map(|raw| crate::turn::ParsedTurnUri::parse(raw))
-            .any(|p| !p.is_plain_udp())
+            .any(|p| p.is_tls)
+    }
+
+    /// True when a plain UDP `turn:` server is configured: what the call's UDP
+    /// socket uses without a relay proxy.
+    pub fn has_plain_udp_turn_server(&self) -> bool {
+        self.ice_servers
+            .iter()
+            .filter_map(|raw| crate::turn::ParsedTurnUri::parse(raw))
+            .any(|p| p.is_plain_udp())
     }
 
     /// True when direct P2P media candidates must be blocked and TURN relay is mandatory.
@@ -554,6 +593,7 @@ impl RtcCallHandle {
 
     /// Record a remote ICE trickle candidate while enforcing `RtcCallConfig` privacy policy.
     /// Returns `Ok(true)` if the candidate was added (new), `Ok(false)` if duplicate.
+    /// At most [`MAX_REMOTE_CANDIDATES`] are kept; further new ones are refused.
     pub fn add_remote_candidate(
         &mut self,
         candidate: IceCandidateFrame,
@@ -577,6 +617,9 @@ impl RtcCallHandle {
         });
         if dup {
             return Ok(false);
+        }
+        if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
+            return Err(RtcCandidateError::TooManyCandidates);
         }
         // Keep relay candidates prioritized at the front when preferred.
         if self.config.prefers_turn_relay() && candidate.candidate_type == IceCandidateType::Relay {
@@ -645,11 +688,37 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
+    /// A relay-only config without a proxy: one plain UDP TURN server.
+    fn udp_relay_cfg() -> RtcCallConfig {
+        RtcCallConfig {
+            media_kind: RtcMediaKind::AudioVideo,
+            ice_policy: RtcIcePolicy::TurnRelayOnly,
+            ice_servers: vec!["turn:turn.nighthawkapps.com:3478".to_string()],
+            disable_direct_connection: false,
+            relay_proxy: None,
+        }
+    }
+
+    fn relay_cand(call_id: &str, last_octet: u8, port: u16) -> IceCandidateFrame {
+        IceCandidateFrame {
+            call_id: call_id.into(),
+            unix_s: 1_700_000_005,
+            candidate_type: IceCandidateType::Relay,
+            transport: IceTransport::Udp,
+            address: IpAddr::V4(Ipv4Addr::new(203, 0, 113, last_octet)),
+            port,
+            ice_ufrag: "Bobb5678".into(),
+            ice_pwd: "PwdToken1234567890abcd".into(),
+        }
+    }
+
     #[test]
-    fn relay_proxy_needs_relay_only_and_a_stream_turn_server() {
-        let proxy = Some(RelayProxy {
-            socks_addr: "127.0.0.1:9050".parse().unwrap(),
-        });
+    fn relay_proxy_needs_relay_only_and_a_tls_turn_server() {
+        let proxy = Some(RelayProxy::with_auth(
+            "127.0.0.1:9050".parse().unwrap(),
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+        ));
         let ok = RtcCallConfig {
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec!["turns:turn.example.org:443?transport=tcp".into()],
@@ -657,6 +726,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ok.validate(), Ok(()));
+        // Credentials are optional (a proxy that does not check them).
+        let no_auth = RtcCallConfig {
+            relay_proxy: Some(RelayProxy::new("127.0.0.1:9050".parse().unwrap())),
+            ..ok.clone()
+        };
+        assert_eq!(no_auth.validate(), Ok(()));
 
         let direct = RtcCallConfig {
             ice_policy: RtcIcePolicy::AllowDirectWithWarning,
@@ -669,12 +744,119 @@ mod tests {
 
         let udp_only = RtcCallConfig {
             ice_servers: vec!["turn:turn.example.org:3478".into()],
-            ..ok
+            ..ok.clone()
         };
         assert_eq!(
             udp_only.validate(),
-            Err(RtcConfigError::RelayProxyNeedsStreamTurn)
+            Err(RtcConfigError::RelayProxyNeedsTlsTurn)
         );
+
+        // Cleartext TURN over TCP through a Tor/Nym exit is refused.
+        let tcp_only = RtcCallConfig {
+            ice_servers: vec!["turn:turn.example.org:3478?transport=tcp".into()],
+            ..ok.clone()
+        };
+        assert_eq!(
+            tcp_only.validate(),
+            Err(RtcConfigError::RelayProxyNeedsTlsTurn)
+        );
+
+        for bad in [
+            RelayProxy {
+                socks_addr: "127.0.0.1:9050".parse().unwrap(),
+                socks_username: Some("user".into()),
+                socks_password: None,
+            },
+            RelayProxy::with_auth("127.0.0.1:9050".parse().unwrap(), "", "pass"),
+            RelayProxy::with_auth("127.0.0.1:9050".parse().unwrap(), "u", "p".repeat(256)),
+        ] {
+            let cfg = RtcCallConfig {
+                relay_proxy: Some(bad),
+                ..ok.clone()
+            };
+            assert_eq!(cfg.validate(), Err(RtcConfigError::RelayProxyBadSocksAuth));
+        }
+
+        // The SOCKS password never shows up in the config's Debug output.
+        let shown = format!("{ok:?}");
+        assert!(!shown.contains("0123456789abcdef0123456789abcdef"));
+    }
+
+    /// Without a relay proxy, relay-only needs a UDP `turn:` server: a
+    /// `turns:`-only list would silently build a session with no TURN client.
+    #[test]
+    fn relay_only_without_proxy_needs_a_udp_turn_server() {
+        assert_eq!(udp_relay_cfg().validate(), Ok(()));
+        for servers in [
+            vec![],
+            vec!["turns:turn.example.org:443?transport=tcp".to_string()],
+            vec!["turn:turn.example.org:3478?transport=tcp".to_string()],
+        ] {
+            let cfg = RtcCallConfig {
+                ice_servers: servers.clone(),
+                ..udp_relay_cfg()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(RtcConfigError::RelayOnlyNeedsUdpTurn),
+                "{servers:?}"
+            );
+            let direct_disabled = RtcCallConfig {
+                ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+                disable_direct_connection: true,
+                ..cfg.clone()
+            };
+            assert_eq!(
+                direct_disabled.validate(),
+                Err(RtcConfigError::RelayOnlyNeedsUdpTurn)
+            );
+            // P2P is allowed, so no TURN is fine.
+            let p2p = RtcCallConfig {
+                ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+                ..cfg
+            };
+            assert_eq!(p2p.validate(), Ok(()));
+        }
+        let mixed = RtcCallConfig {
+            ice_servers: vec![
+                "turns:turn.example.org:443?transport=tcp".to_string(),
+                "turn:turn.example.org:3478".to_string(),
+            ],
+            ..udp_relay_cfg()
+        };
+        assert_eq!(mixed.validate(), Ok(()));
+    }
+
+    #[test]
+    fn remote_candidates_are_capped() {
+        let mut alice = RtcCallHandle::new(udp_relay_cfg()).unwrap();
+        let call_id = "aabbccddeeff0011";
+        alice
+            .start_outgoing(
+                call_id.into(),
+                1_700_000_000,
+                false,
+                "Alic1234".into(),
+                "ab".repeat(32),
+            )
+            .unwrap();
+        for i in 0..MAX_REMOTE_CANDIDATES {
+            let port = 40_000 + u16::try_from(i).unwrap();
+            assert_eq!(
+                alice.add_remote_candidate(relay_cand(call_id, 10, port)),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            alice.add_remote_candidate(relay_cand(call_id, 11, 50_000)),
+            Err(RtcCandidateError::TooManyCandidates)
+        );
+        // Duplicates of kept candidates still report as duplicates.
+        assert_eq!(
+            alice.add_remote_candidate(relay_cand(call_id, 10, 40_000)),
+            Ok(false)
+        );
+        assert_eq!(alice.remote_candidates().len(), MAX_REMOTE_CANDIDATES);
     }
 
     #[test]
@@ -693,7 +875,8 @@ mod tests {
         assert_eq!(cfg.ice_policy, RtcIcePolicy::TurnRelayOnly);
         assert_eq!(cfg.media_kind, RtcMediaKind::AudioOnly);
         assert!(cfg.prefers_turn_relay());
-        assert!(cfg.validate().is_ok());
+        // Relay-only with no TURN server at all fails closed.
+        assert_eq!(cfg.validate(), Err(RtcConfigError::RelayOnlyNeedsUdpTurn));
     }
 
     #[test]
@@ -777,14 +960,7 @@ mod tests {
 
     #[test]
     fn handle_lifecycle_and_hangup() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioVideo,
-            ice_policy: RtcIcePolicy::TurnRelayOnly,
-            ice_servers: vec!["turns:turn.nighthawkapps.com:443?transport=tcp".to_string()],
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
-        let mut handle = RtcCallHandle::new(cfg).expect("valid config");
+        let mut handle = RtcCallHandle::new(udp_relay_cfg()).expect("valid config");
         assert_eq!(handle.state(), RtcCallState::Idle);
         assert_eq!(handle.media_kind(), RtcMediaKind::AudioVideo);
         assert_eq!(handle.ice_policy(), RtcIcePolicy::TurnRelayOnly);
@@ -795,13 +971,7 @@ mod tests {
 
     #[test]
     fn caller_callee_signaling_ice_exchange_and_replay_guard() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioVideo,
-            ice_policy: RtcIcePolicy::TurnRelayOnly,
-            ice_servers: vec!["turns:turn.nighthawkapps.com:443?transport=tcp".to_string()],
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
+        let cfg = udp_relay_cfg();
         let mut alice = RtcCallHandle::new(cfg.clone()).unwrap();
         let mut bob = RtcCallHandle::new(cfg).unwrap();
 
@@ -903,7 +1073,7 @@ mod tests {
 
     #[test]
     fn declining_incoming_call_emits_reject() {
-        let mut bob = RtcCallHandle::new(RtcCallConfig::default()).unwrap();
+        let mut bob = RtcCallHandle::new(udp_relay_cfg()).unwrap();
         let offer = CallFrame {
             kind: CallKind::Offer,
             call_id: "1122334455667788".into(),

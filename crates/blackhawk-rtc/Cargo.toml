@@ -19,6 +19,12 @@ webpki-roots = "1"
 sha2 = "0.10.9"
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 thiserror = "2"
+# Wipe TURN/SOCKS credentials from memory on drop.
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# Self-signed certificate for the `turns:` loopback handshake test.
+rcgen = "0.14"
 
 [lints.rust]
 warnings = "deny"

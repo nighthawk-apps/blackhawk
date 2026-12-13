@@ -26,7 +26,10 @@ use crate::signaling::{
 use crate::turn::TurnClient;
 use crate::turn_stream::TurnStream;
 use crate::video_rtp::{packetize_h264_annex_b, H264Depacketizer};
-use crate::{CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError};
+use crate::{
+    CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError,
+    MAX_REMOTE_CANDIDATES,
+};
 
 const PT_H264_DYNAMIC: u8 = 100;
 const MAX_RX_AUDIO_FRAMES: usize = 25;
@@ -78,7 +81,9 @@ pub struct LivePollResult {
 pub struct LiveCallSession {
     handle: RtcCallHandle,
     rtc: Rtc,
-    socket: UdpSocket,
+    /// The call's UDP socket. `None` in relay-proxy mode: TURN then runs over
+    /// the Tor/Nym stream and nothing on the device listens for UDP.
+    socket: Option<UdpSocket>,
     local_addr: SocketAddr,
     local_ufrag: String,
     local_pwd: String,
@@ -99,6 +104,9 @@ pub struct LiveCallSession {
     pending_outgoing_signals: VecDeque<String>,
     pending_remote_candidates: Vec<IceCandidateFrame>,
     early_candidates: VecDeque<IceCandidateFrame>,
+    /// UDP packets dropped under relay-only because they did not come from
+    /// the TURN server.
+    dropped_unsolicited: u64,
     next_timeout: Option<Instant>,
     opus_encoder: OpusEncoder,
     opus_decoder: OpusDecoder,
@@ -131,6 +139,7 @@ impl LiveCallSession {
     }
 
     /// Construct a new live session bound to an explicit local IP (useful for loopback tests).
+    /// In relay-proxy mode no UDP socket is bound and `bind_ip` is unused.
     pub fn new_with_bind_ip(
         config: RtcCallConfig,
         turn_credentials: Option<TurnCredentials>,
@@ -138,15 +147,32 @@ impl LiveCallSession {
     ) -> Result<Self, LiveSessionError> {
         let handle = RtcCallHandle::new(config.clone())?;
 
-        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
-        socket.set_nonblocking(true)?;
-        let bound_addr = socket.local_addr()?;
-        let effective_ip = if bound_addr.ip().is_unspecified() {
-            discover_local_ipv4()
-        } else {
-            bound_addr.ip()
+        let ice_servers = config.preferred_ice_servers();
+        let turn_client = match config.relay_proxy {
+            Some(_) => TurnClient::from_config_for_stream(&ice_servers, turn_credentials.as_ref()),
+            None => TurnClient::from_config(&ice_servers, turn_credentials.as_ref()),
         };
-        let local_addr = SocketAddr::new(effective_ip, bound_addr.port());
+        // Fail closed: a relay-only call without a TURN client could never connect.
+        if config.requires_turn_relay() && turn_client.is_none() {
+            return Err(RtcConfigError::NoUsableTurnServer.into());
+        }
+
+        let (socket, local_addr) = if config.relay_proxy.is_some() {
+            (None, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        } else {
+            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+            socket.set_nonblocking(true)?;
+            let bound_addr = socket.local_addr()?;
+            let effective_ip = if bound_addr.ip().is_unspecified() {
+                discover_local_ipv4()
+            } else {
+                bound_addr.ip()
+            };
+            (
+                Some(socket),
+                SocketAddr::new(effective_ip, bound_addr.port()),
+            )
+        };
 
         let local_ufrag = random_alnum(8);
         let local_pwd = random_alnum(24);
@@ -172,11 +198,6 @@ impl LiveCallSession {
             rtc.add_local_candidate(host_cand);
         }
 
-        let ice_servers = config.preferred_ice_servers();
-        let turn_client = match config.relay_proxy {
-            Some(_) => TurnClient::from_config_for_stream(&ice_servers, turn_credentials.as_ref()),
-            None => TurnClient::from_config(&ice_servers, turn_credentials.as_ref()),
-        };
         let turn_stream = match (
             &config.relay_proxy,
             turn_client.as_ref().and_then(TurnClient::stream_target),
@@ -227,6 +248,7 @@ impl LiveCallSession {
             pending_outgoing_signals: VecDeque::new(),
             pending_remote_candidates: Vec::new(),
             early_candidates: VecDeque::new(),
+            dropped_unsolicited: 0,
             next_timeout: None,
             opus_encoder,
             opus_decoder,
@@ -263,6 +285,8 @@ impl LiveCallSession {
         &self.local_pwd
     }
 
+    /// The call's UDP address; `0.0.0.0:0` in relay-proxy mode, which has no
+    /// UDP socket.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -553,12 +577,31 @@ impl LiveCallSession {
     /// Drive UDP receive, TURN control/indications, and `str0m` timeouts/events.
     pub fn poll(&mut self, now_unix_s: u64) -> LivePollResult {
         let now = Instant::now();
+        let relay_only = self.handle.config().requires_turn_relay();
         let mut buf = [0u8; 2048];
         for _ in 0..64 {
-            match self.socket.recv_from(&mut buf) {
+            let Some(socket) = self.socket.as_ref() else {
+                break;
+            };
+            match socket.recv_from(&mut buf) {
                 Ok((n, source)) => {
                     let pkt = &buf[..n];
+                    // Relay-only: everything arrives wrapped by the TURN server.
+                    // A packet from anyone else (a scan, a forged ICE check) must
+                    // never reach str0m, where it could open a direct path.
+                    let from_turn_server = self
+                        .turn_client
+                        .as_ref()
+                        .is_some_and(|turn| turn.server_addr() == source);
+                    if relay_only && !from_turn_server {
+                        self.dropped_unsolicited += 1;
+                        continue;
+                    }
                     let handled_by_turn = self.handle_turn_packet(source, pkt, now, now_unix_s);
+                    if !handled_by_turn && relay_only {
+                        self.dropped_unsolicited += 1;
+                        continue;
+                    }
 
                     if !handled_by_turn {
                         if let Ok(contents) = pkt.try_into() {
@@ -597,7 +640,12 @@ impl LiveCallSession {
         if let Some(turn) = self.turn_client.as_mut() {
             let server = turn.server_addr();
             for ctrl in turn.poll_control(now) {
-                send_turn(&self.socket, self.turn_stream.as_ref(), server, &ctrl);
+                send_turn(
+                    self.socket.as_ref(),
+                    self.turn_stream.as_ref(),
+                    server,
+                    &ctrl,
+                );
             }
         }
 
@@ -653,7 +701,7 @@ impl LiveCallSession {
             for addr in peer_addrs {
                 if let Some(perm) = turn.build_create_permission(addr) {
                     send_turn(
-                        &self.socket,
+                        self.socket.as_ref(),
                         self.turn_stream.as_ref(),
                         turn.server_addr(),
                         &perm,
@@ -681,17 +729,26 @@ impl LiveCallSession {
         self.pending_outgoing_signals.drain(..).collect()
     }
 
+    /// Queue a new, policy-allowed candidate for `str0m`. Duplicates are not
+    /// queued again, and both lists stop at [`MAX_REMOTE_CANDIDATES`].
     fn add_remote_candidate(&mut self, cand: IceCandidateFrame) {
-        if self.handle.add_remote_candidate(cand.clone()).is_ok() {
-            self.pending_remote_candidates.push(cand);
+        if self.handle.add_remote_candidate(cand.clone()) == Ok(true) {
+            if self.pending_remote_candidates.len() < MAX_REMOTE_CANDIDATES {
+                self.pending_remote_candidates.push(cand);
+            }
             self.try_configure_transport(Instant::now());
         }
     }
 
     /// Keep a candidate for a call that has not been offered yet. Bounded and
-    /// deduplicated; candidates for an ended call ID are dropped.
+    /// deduplicated; candidates for an ended call ID are dropped, and so are
+    /// ones the ICE policy blocks, before they can evict usable relay
+    /// candidates from the FIFO.
     fn hold_early_candidate(&mut self, cand: IceCandidateFrame) {
-        if self.handle.is_call_terminated(&cand.call_id) || self.early_candidates.contains(&cand) {
+        if !self.handle.config().allows_candidate(cand.candidate_type)
+            || self.handle.is_call_terminated(&cand.call_id)
+            || self.early_candidates.contains(&cand)
+        {
             return;
         }
         if self.early_candidates.len() >= MAX_EARLY_CANDIDATES {
@@ -777,7 +834,7 @@ impl LiveCallSession {
             if let Some(turn) = self.turn_client.as_mut() {
                 if let Some(perm) = turn.build_create_permission(addr) {
                     send_turn(
-                        &self.socket,
+                        self.socket.as_ref(),
                         self.turn_stream.as_ref(),
                         turn.server_addr(),
                         &perm,
@@ -871,7 +928,7 @@ impl LiveCallSession {
                             if tx.source == relayed || self.handle.config().requires_turn_relay() {
                                 let ind = turn.wrap_send_indication(tx.destination, &tx.contents);
                                 send_turn(
-                                    &self.socket,
+                                    self.socket.as_ref(),
                                     self.turn_stream.as_ref(),
                                     turn.server_addr(),
                                     &ind,
@@ -889,7 +946,9 @@ impl LiveCallSession {
                     // Relay-only must never reach the peer from our own address, even if
                     // a transmit shows up before (or without) a TURN allocation.
                     if !sent_via_turn && !self.handle.config().requires_turn_relay() {
-                        let _ = self.socket.send_to(&tx.contents, tx.destination);
+                        if let Some(socket) = &self.socket {
+                            let _ = socket.send_to(&tx.contents, tx.destination);
+                        }
                     }
                 }
                 Ok(Output::Event(ev)) => match ev {
@@ -995,13 +1054,20 @@ fn random_alnum(len: usize) -> String {
 const TURN_STREAM_REDIAL: Duration = Duration::from_secs(5);
 
 /// Send a TURN message over the relay-proxy stream when there is one, else
-/// over the call's UDP socket.
-fn send_turn(socket: &UdpSocket, stream: Option<&TurnStream>, server: SocketAddr, pkt: &[u8]) {
-    match stream {
-        Some(stream) => stream.send(pkt),
-        None => {
+/// over the call's UDP socket. Relay-proxy mode has no socket, so a TURN
+/// message is never sent in the clear if its stream is missing.
+fn send_turn(
+    socket: Option<&UdpSocket>,
+    stream: Option<&TurnStream>,
+    server: SocketAddr,
+    pkt: &[u8],
+) {
+    match (stream, socket) {
+        (Some(stream), _) => stream.send(pkt),
+        (None, Some(socket)) => {
             let _ = socket.send_to(pkt, server);
         }
+        (None, None) => {}
     }
 }
 
@@ -1029,8 +1095,263 @@ fn parse_hex_32(hex: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RtcIcePolicy, RtcMediaKind};
+    use crate::signaling::CallFrame;
+    use crate::turn::test_support::answer_allocate;
+    use crate::{CallKind, RelayProxy, RtcIcePolicy, RtcMediaKind};
     use std::time::Duration;
+
+    fn now_s() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn turn_creds() -> TurnCredentials {
+        TurnCredentials {
+            username: "u".into(),
+            credential: "p".into(),
+            ttl_s: 600,
+        }
+    }
+
+    /// Relay-only over the UDP socket, TURN at `turn`.
+    fn udp_relay_cfg(turn: SocketAddr) -> RtcCallConfig {
+        RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::TurnRelayOnly,
+            ice_servers: vec![format!("turn:{turn}")],
+            disable_direct_connection: false,
+            relay_proxy: None,
+        }
+    }
+
+    fn candidate_wire(
+        call_id: &str,
+        unix_s: u64,
+        kind: IceCandidateType,
+        last_octet: u8,
+        port: u16,
+    ) -> String {
+        IceCandidateFrame {
+            call_id: call_id.into(),
+            unix_s,
+            candidate_type: kind,
+            transport: IceTransport::Udp,
+            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, last_octet)),
+            port,
+            ice_ufrag: "Ab12cd34".into(),
+            ice_pwd: "PwdToken1234567890abcd".into(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn offer_wire(call_id: &str, unix_s: u64) -> String {
+        CallFrame {
+            kind: CallKind::Offer,
+            call_id: call_id.into(),
+            unix_s,
+            video: false,
+            ice_ufrag: "Ab12cd34".into(),
+            dtls_fp_hex: "ab".repeat(32),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// TURN over Tor/Nym binds no UDP socket at all: nothing on the device
+    /// answers UDP, and TURN can only go out through the proxy stream.
+    #[test]
+    fn relay_proxy_session_binds_no_udp_socket() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::TurnRelayOnly,
+            ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
+            disable_direct_connection: false,
+            relay_proxy: Some(RelayProxy::with_auth(
+                proxy.local_addr().unwrap(),
+                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef",
+            )),
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut session = LiveCallSession::new_with_bind_ip(cfg, Some(turn_creds()), localhost)
+            .expect("relay-proxy session");
+        assert!(session.socket.is_none());
+        assert!(session.turn_stream.is_some());
+        assert!(session.local_addr().ip().is_unspecified());
+        assert_eq!(session.local_addr().port(), 0);
+
+        let now = now_s();
+        let offer = session
+            .start_outgoing("0011223344556677".into(), now, false)
+            .unwrap();
+        assert!(offer.starts_with("NHCALL1:O|"));
+        // No host candidate is ever offered, and polling needs no socket.
+        assert!(session.poll(now).outgoing_signals.is_empty());
+        assert_eq!(session.dropped_unsolicited, 0);
+    }
+
+    /// Relay-only must fail closed when its TURN server is unusable over UDP,
+    /// instead of building a session that never connects.
+    #[test]
+    fn relay_only_session_without_udp_turn_fails_closed() {
+        let cfg = RtcCallConfig {
+            ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
+            ..udp_relay_cfg("127.0.0.1:3478".parse().unwrap())
+        };
+        let err = LiveCallSession::new_with_bind_ip(
+            cfg,
+            Some(turn_creds()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .err()
+        .expect("turns:-only relay without a proxy is refused");
+        assert!(matches!(
+            err,
+            LiveSessionError::Config(RtcConfigError::RelayOnlyNeedsUdpTurn)
+        ));
+    }
+
+    /// Under relay-only, UDP from anyone but the TURN server is dropped before
+    /// it reaches `str0m`, while the TURN exchange itself still allocates.
+    #[test]
+    fn relay_only_drops_udp_not_from_the_turn_server() {
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
+        turn.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let turn_addr = turn.local_addr().unwrap();
+        let mut session = LiveCallSession::new_with_bind_ip(
+            udp_relay_cfg(turn_addr),
+            Some(turn_creds()),
+            localhost,
+        )
+        .unwrap();
+        let now = now_s();
+        session
+            .start_outgoing("0011223344556677".into(), now, false)
+            .unwrap();
+
+        // Fake TURN server: 401 challenge, then a signed Allocate success.
+        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let mut relay_candidate = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 2048];
+        while relay_candidate.is_none() && Instant::now() < deadline {
+            let polled = session.poll(now);
+            relay_candidate = polled
+                .outgoing_signals
+                .into_iter()
+                .find(|s| s.starts_with("NHCALL1:C|"));
+            if let Ok((n, from)) = turn.recv_from(&mut buf) {
+                if let Some(reply) = answer_allocate(&buf[..n], relayed, "u", "p") {
+                    turn.send_to(&reply, from).unwrap();
+                }
+            }
+        }
+        let relay_candidate = relay_candidate.expect("allocation over UDP TURN");
+        assert!(relay_candidate.contains("|r|u|198.51.100.9|40000|"));
+        assert_eq!(session.dropped_unsolicited, 0);
+
+        // An unsolicited sender: a forged STUN Binding request and junk.
+        let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut binding = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+        binding.extend_from_slice(&[7u8; 12]);
+        attacker.send_to(&binding, session.local_addr()).unwrap();
+        attacker
+            .send_to(b"not-a-stun-packet", session.local_addr())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.dropped_unsolicited < 2 && Instant::now() < deadline {
+            let _ = session.poll(now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.dropped_unsolicited, 2);
+        // Nothing was answered toward the attacker.
+        attacker
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(attacker.recv_from(&mut buf).is_err());
+    }
+
+    /// A peer trickling candidates cannot grow the pending queue: duplicates
+    /// are not re-queued and unique ones stop at the cap.
+    #[test]
+    fn remote_candidate_flood_is_capped() {
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ice_servers: Vec::new(),
+            disable_direct_connection: false,
+            relay_proxy: None,
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut caller = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
+        let now = now_s();
+        let call_id = "8899aabbccddeeff";
+        // While Offering, candidates wait in `pending_remote_candidates`.
+        caller.start_outgoing(call_id.into(), now, false).unwrap();
+
+        let dup = candidate_wire(call_id, now, IceCandidateType::Host, 7, 40_000);
+        for _ in 0..500 {
+            caller.apply_signal(&dup, now).unwrap();
+        }
+        assert_eq!(caller.pending_remote_candidates.len(), 1);
+
+        for i in 0..500u16 {
+            let wire = candidate_wire(call_id, now, IceCandidateType::Host, 8, 41_000 + i);
+            caller.apply_signal(&wire, now).unwrap();
+        }
+        assert_eq!(
+            caller.pending_remote_candidates.len(),
+            MAX_REMOTE_CANDIDATES
+        );
+        assert_eq!(
+            caller.handle.remote_candidates().len(),
+            MAX_REMOTE_CANDIDATES
+        );
+    }
+
+    /// Host candidates blocked by relay-only must not take early-candidate
+    /// slots, or a burst of them would evict the relay candidate the call needs.
+    #[test]
+    fn policy_blocked_early_candidates_cannot_evict_relay_ones() {
+        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut callee = LiveCallSession::new_with_bind_ip(
+            udp_relay_cfg(turn.local_addr().unwrap()),
+            Some(turn_creds()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .unwrap();
+        let now = now_s();
+        let call_id = "aabbccddeeff0011";
+        let relay = candidate_wire(call_id, now, IceCandidateType::Relay, 9, 40_000);
+        assert!(callee.apply_signal(&relay, now).unwrap().is_empty());
+        for i in 0..(MAX_EARLY_CANDIDATES as u16 * 2) {
+            let host = candidate_wire(call_id, now, IceCandidateType::Host, 10, 50_000 + i);
+            let srflx = candidate_wire(
+                call_id,
+                now,
+                IceCandidateType::ServerReflexive,
+                11,
+                50_000 + i,
+            );
+            callee.apply_signal(&host, now).unwrap();
+            callee.apply_signal(&srflx, now).unwrap();
+        }
+        assert_eq!(callee.early_candidates.len(), 1);
+
+        let replies = callee.apply_signal(&offer_wire(call_id, now), now).unwrap();
+        assert!(replies[0].starts_with("NHCALL1:R|"));
+        assert_eq!(callee.poll(now).remote_candidate_count, 1);
+        assert_eq!(
+            callee.handle.remote_candidates()[0].candidate_type,
+            IceCandidateType::Relay
+        );
+    }
 
     #[test]
     fn opus_pure_48khz_mono_20ms_sine_roundtrip() {

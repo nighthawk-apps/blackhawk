@@ -5,6 +5,7 @@
 
 #![allow(clippy::large_const_arrays)]
 
+use std::fmt;
 use std::sync::Mutex;
 
 use blackhawk_rtc::{
@@ -13,6 +14,67 @@ use blackhawk_rtc::{
     VideoFrameEncoded,
 };
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Shown by `Debug` in place of a credential.
+const REDACTED: &str = "<redacted>";
+
+/// A UniFFI `string` (a plain `String` in Kotlin and Swift) that is wiped from
+/// memory when dropped and never printed by `Debug`.
+#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Move the value out (into a type that wipes it in turn), leaving this empty.
+    fn take(&mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED)
+    }
+}
+
+uniffi::custom_type!(SecretString, String, {
+    lower: |secret| secret.expose().to_owned(),
+    try_lift: |value| Ok(SecretString(value)),
+});
+
+/// `turn:user:pass@host` is shown as `turn:<redacted>@host`.
+fn redact_uri_userinfo(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return uri.to_string();
+    };
+    let slashes = if rest.starts_with("//") { "//" } else { "" };
+    let rest = &rest[slashes.len()..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}:{slashes}{REDACTED}{}", &rest[at..]),
+        None => uri.to_string(),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RtcEngineError {
@@ -103,22 +165,102 @@ impl From<VideoCodec> for RtcVideoCodec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Coturn REST credentials. Every field that holds a secret is a
+/// [`SecretString`], so the record is wiped on drop and `Debug` hides them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtcTurnCredentials {
-    pub username: String,
-    pub credential: String,
+    pub username: SecretString,
+    pub credential: SecretString,
     pub ttl_s: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl ZeroizeOnDrop for RtcTurnCredentials {}
+
+impl fmt::Debug for RtcTurnCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtcTurnCredentials")
+            .field("username", &REDACTED)
+            .field("credential", &REDACTED)
+            .field("ttl_s", &self.ttl_s)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtcEngineConfig {
     pub video: bool,
     pub ice_policy: RtcEngineIcePolicy,
     pub ice_servers: Vec<String>,
     pub disable_direct_connection: bool,
     pub turn_credentials: Option<RtcTurnCredentials>,
-    /// Local Tor or Nym SOCKS5 port: reach TURN over TCP/TLS through it.
+    /// Local Tor or Nym SOCKS5 port: reach TURN over TLS (`turns:`) through it.
     pub relay_socks_port: Option<u16>,
+    /// RFC 1929 username for that proxy. Blackhawk's in-process Tor and Nym
+    /// proxies require it (`current_socks_auth()`); set both or neither.
+    pub relay_socks_username: Option<String>,
+    /// RFC 1929 password for that proxy. Moved into a [`RelayProxy`], which
+    /// wipes it on drop; never printed by `Debug`.
+    pub relay_socks_password: Option<String>,
+}
+
+impl fmt::Debug for RtcEngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ice_servers: Vec<String> = self
+            .ice_servers
+            .iter()
+            .map(|uri| redact_uri_userinfo(uri))
+            .collect();
+        f.debug_struct("RtcEngineConfig")
+            .field("video", &self.video)
+            .field("ice_policy", &self.ice_policy)
+            .field("ice_servers", &ice_servers)
+            .field("disable_direct_connection", &self.disable_direct_connection)
+            .field("turn_credentials", &self.turn_credentials)
+            .field("relay_socks_port", &self.relay_socks_port)
+            .field(
+                "relay_socks_username",
+                &self.relay_socks_username.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "relay_socks_password",
+                &self.relay_socks_password.as_ref().map(|_| REDACTED),
+            )
+            .finish()
+    }
+}
+
+impl RtcEngineConfig {
+    /// The core session config and TURN credentials. Secrets are moved, not
+    /// copied, into core types that wipe them on drop.
+    fn into_call_config(mut self) -> (RtcCallConfig, Option<TurnCredentials>) {
+        let mut socks_username = self.relay_socks_username.take();
+        let mut socks_password = self.relay_socks_password.take();
+        let relay_proxy = self.relay_socks_port.map(|port| RelayProxy {
+            socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            socks_username: socks_username.take(),
+            socks_password: socks_password.take(),
+        });
+        // Credentials without a port are unused: wipe them now.
+        socks_username.zeroize();
+        socks_password.zeroize();
+        let turn_credentials = self.turn_credentials.take().map(|mut c| TurnCredentials {
+            username: c.username.take(),
+            credential: c.credential.take(),
+            ttl_s: c.ttl_s,
+        });
+        let rtc_cfg = RtcCallConfig {
+            media_kind: if self.video {
+                RtcMediaKind::AudioVideo
+            } else {
+                RtcMediaKind::AudioOnly
+            },
+            ice_policy: self.ice_policy.into(),
+            ice_servers: self.ice_servers,
+            disable_direct_connection: self.disable_direct_connection,
+            relay_proxy,
+        };
+        (rtc_cfg, turn_credentials)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,24 +292,7 @@ pub struct CallEngine {
 
 impl CallEngine {
     pub fn new(config: RtcEngineConfig) -> Result<Self, RtcEngineError> {
-        let rtc_cfg = RtcCallConfig {
-            media_kind: if config.video {
-                RtcMediaKind::AudioVideo
-            } else {
-                RtcMediaKind::AudioOnly
-            },
-            ice_policy: config.ice_policy.into(),
-            ice_servers: config.ice_servers,
-            disable_direct_connection: config.disable_direct_connection,
-            relay_proxy: config.relay_socks_port.map(|port| RelayProxy {
-                socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            }),
-        };
-        let turn_creds = config.turn_credentials.map(|c| TurnCredentials {
-            username: c.username,
-            credential: c.credential,
-            ttl_s: c.ttl_s,
-        });
+        let (rtc_cfg, turn_creds) = config.into_call_config();
         let session = LiveCallSession::new(rtc_cfg, turn_creds)?;
         Ok(Self {
             inner: Mutex::new(session),
@@ -176,17 +301,8 @@ impl CallEngine {
 
     #[cfg(test)]
     pub(crate) fn new_loopback(config: RtcEngineConfig) -> Result<Self, RtcEngineError> {
-        let rtc_cfg = RtcCallConfig {
-            media_kind: if config.video {
-                RtcMediaKind::AudioVideo
-            } else {
-                RtcMediaKind::AudioOnly
-            },
-            ice_policy: config.ice_policy.into(),
-            ice_servers: config.ice_servers,
-            disable_direct_connection: config.disable_direct_connection,
-            relay_proxy: None,
-        };
+        let (mut rtc_cfg, _) = config.into_call_config();
+        rtc_cfg.relay_proxy = None;
         let session = LiveCallSession::new_with_bind_ip(
             rtc_cfg,
             None,
@@ -332,6 +448,8 @@ mod tests {
             disable_direct_connection: false,
             turn_credentials: None,
             relay_socks_port: None,
+            relay_socks_username: None,
+            relay_socks_password: None,
         };
         let engine = CallEngine::new(cfg).unwrap();
         let fp = engine.local_dtls_fingerprint_hex();
@@ -359,6 +477,8 @@ mod tests {
             disable_direct_connection: false,
             turn_credentials: None,
             relay_socks_port: None,
+            relay_socks_username: None,
+            relay_socks_password: None,
         };
         let caller = CallEngine::new_loopback(cfg.clone()).unwrap();
         let callee = CallEngine::new_loopback(cfg).unwrap();
@@ -436,5 +556,125 @@ mod tests {
         assert!(caller.poll(now_s + 2).media_linked);
         assert_eq!(caller.poll(now_s + 2).sas_code, initial_sas);
         assert!(caller.end(now_s).is_some());
+    }
+
+    fn relay_cfg(port: u16, user: Option<&str>, pass: Option<&str>) -> RtcEngineConfig {
+        RtcEngineConfig {
+            video: false,
+            ice_policy: RtcEngineIcePolicy::TurnRelayOnly,
+            ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
+            disable_direct_connection: false,
+            turn_credentials: Some(RtcTurnCredentials {
+                username: "1700003600:nhuser".into(),
+                credential: "c29tZS1obWFjLXNlY3JldA==".into(),
+                ttl_s: 600,
+            }),
+            relay_socks_port: Some(port),
+            relay_socks_username: user.map(str::to_owned),
+            relay_socks_password: pass.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn ffi_relay_socks_credentials_reach_the_relay_proxy() {
+        let cfg = relay_cfg(9150, Some("0123456789abcdef"), Some("socks-pass-0123"));
+        let (rtc_cfg, turn) = cfg.into_call_config();
+        assert_eq!(
+            rtc_cfg.relay_proxy,
+            Some(RelayProxy::with_auth(
+                "127.0.0.1:9150".parse().unwrap(),
+                "0123456789abcdef",
+                "socks-pass-0123",
+            ))
+        );
+        let turn = turn.unwrap();
+        assert_eq!(turn.username, "1700003600:nhuser");
+        assert_eq!(turn.credential, "c29tZS1obWFjLXNlY3JldA==");
+        assert_eq!(rtc_cfg.validate(), Ok(()));
+
+        // Without a port there is no proxy, whatever credentials were given.
+        let mut no_port = relay_cfg(9150, Some("u"), Some("p"));
+        no_port.relay_socks_port = None;
+        assert_eq!(no_port.into_call_config().0.relay_proxy, None);
+    }
+
+    #[test]
+    fn ffi_relay_engine_with_socks_credentials_constructs() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let engine = CallEngine::new(relay_cfg(port, Some("user"), Some("pass")));
+        assert!(engine.is_ok(), "{:?}", engine.err());
+    }
+
+    #[test]
+    fn ffi_half_or_oversized_socks_credentials_are_config_errors() {
+        for (user, pass) in [
+            (Some("user"), None),
+            (None, Some("pass")),
+            (Some(""), Some("pass")),
+        ] {
+            let res = CallEngine::new(relay_cfg(9, user, pass));
+            assert!(
+                matches!(res, Err(RtcEngineError::ConfigError(_))),
+                "{user:?}/{pass:?}"
+            );
+        }
+        let long = "p".repeat(256);
+        let res = CallEngine::new(relay_cfg(9, Some("u"), Some(&long)));
+        assert!(matches!(res, Err(RtcEngineError::ConfigError(_))));
+    }
+
+    #[test]
+    fn ffi_debug_output_never_contains_secrets() {
+        let mut cfg = relay_cfg(9150, Some("socks-user-77"), Some("socks-pass-88"));
+        cfg.ice_servers
+            .push("turn:uriuser:uripass@turn.test:3478".into());
+        let shown = format!("{cfg:?}");
+        for secret in [
+            "socks-user-77",
+            "socks-pass-88",
+            "nhuser",
+            "c29tZS1obWFjLXNlY3JldA",
+            "uriuser",
+            "uripass",
+        ] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(shown.contains("turn:<redacted>@turn.test:3478"));
+        assert!(shown.contains("9150"));
+        assert_eq!(format!("{:?}", SecretString::from("hunter2")), REDACTED);
+    }
+
+    #[test]
+    fn ffi_secret_string_and_config_cross_the_ffi_unchanged() {
+        use uniffi::{Lift, Lower};
+        let buf = <SecretString as Lower<crate::UniFfiTag>>::lower(SecretString::from("s3cr3t"));
+        let back = <SecretString as Lift<crate::UniFfiTag>>::try_lift(buf).unwrap();
+        assert_eq!(back.expose(), "s3cr3t");
+
+        let cfg = relay_cfg(9150, Some("user"), Some("pass"));
+        let buf = <RtcEngineConfig as Lower<crate::UniFfiTag>>::lower(cfg.clone());
+        let back = <RtcEngineConfig as Lift<crate::UniFfiTag>>::try_lift(buf).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn redact_uri_userinfo_keeps_the_host() {
+        assert_eq!(
+            redact_uri_userinfo("turns:a:b@turn.test:443?transport=tcp"),
+            "turns:<redacted>@turn.test:443?transport=tcp"
+        );
+        assert_eq!(
+            redact_uri_userinfo("turn://a@turn.test"),
+            "turn://<redacted>@turn.test"
+        );
+        assert_eq!(
+            redact_uri_userinfo("turn:turn.test:3478"),
+            "turn:turn.test:3478"
+        );
+        assert_eq!(
+            redact_uri_userinfo("turn:turn.test/path@x"),
+            "turn:turn.test/path@x"
+        );
     }
 }

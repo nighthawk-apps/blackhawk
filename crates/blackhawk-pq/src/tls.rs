@@ -240,6 +240,110 @@ mod tests {
         assert_eq!(handshake(server), (NamedGroup::X25519, 2));
     }
 
+    /// Points of small order on Curve25519 (the libsodium blocklist): 0, 1,
+    /// two points of order 8, and p-1, p, p+1. Any of them forces the X25519
+    /// shared secret to zero, so a peer could fix the key.
+    const LOW_ORDER_POINTS: [&str; 7] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+
+    /// Each low-order point, and the same point with the ignored top bit set.
+    fn low_order_points() -> Vec<[u8; X25519_LEN]> {
+        let mut out = Vec::new();
+        for hex in LOW_ORDER_POINTS {
+            let mut p = [0u8; X25519_LEN];
+            for (i, byte) in p.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            out.push(p);
+            p[31] |= 0x80;
+            out.push(p);
+        }
+        out
+    }
+
+    #[test]
+    fn x25519_rejects_low_order_points() {
+        let secret = StaticSecret::from([0x42u8; X25519_LEN]);
+        for point in low_order_points() {
+            assert!(
+                x25519_shared(&secret, &point).is_err(),
+                "low-order point {point:02x?} must be rejected"
+            );
+        }
+        let peer = PublicKey::from(&StaticSecret::from([0x24u8; X25519_LEN]));
+        assert!(x25519_shared(&secret, peer.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn x25519_share_must_be_exactly_32_bytes() {
+        let secret = StaticSecret::from([0x42u8; X25519_LEN]);
+        for len in [0, 1, 31, 33, 64] {
+            assert!(x25519_shared(&secret, &vec![9u8; len]).is_err(), "{len}");
+        }
+    }
+
+    /// The client side refuses server shares that are truncated, padded, or
+    /// carry a low-order X25519 half, both hybrid and classical fallback.
+    #[test]
+    fn client_rejects_malformed_or_low_order_server_shares() {
+        let full = CIPHERTEXT_LEN + X25519_LEN;
+        for len in [0, X25519_LEN, CIPHERTEXT_LEN, full - 1, full + 1, 2 * full] {
+            let active = X25519_MLKEM768.start().unwrap();
+            assert!(active.complete(&vec![0x42; len]).is_err(), "{len}");
+        }
+        for point in low_order_points() {
+            let mut share = vec![0x42u8; CIPHERTEXT_LEN];
+            share.extend_from_slice(&point);
+            let active = X25519_MLKEM768.start().unwrap();
+            assert!(active.complete(&share).is_err());
+
+            let active = X25519_MLKEM768.start().unwrap();
+            assert!(active.complete_hybrid_component(&point).is_err());
+        }
+        for len in [0, 31, 33] {
+            let active = X25519_MLKEM768.start().unwrap();
+            assert!(active.complete_hybrid_component(&vec![9u8; len]).is_err());
+        }
+    }
+
+    /// The server side refuses client shares that are truncated, padded,
+    /// carry an invalid ML-KEM key, or a low-order X25519 half.
+    #[test]
+    fn server_rejects_malformed_or_low_order_client_shares() {
+        let client = X25519_MLKEM768.start().unwrap();
+        let share = client.pub_key().to_vec();
+        assert_eq!(share.len(), PUBLIC_KEY_LEN + X25519_LEN);
+        assert!(X25519_MLKEM768.start_and_complete(&share).is_ok());
+
+        for len in [0, X25519_LEN, PUBLIC_KEY_LEN, share.len() - 1] {
+            assert!(
+                X25519_MLKEM768.start_and_complete(&share[..len]).is_err(),
+                "{len}"
+            );
+        }
+        let mut padded = share.clone();
+        padded.push(0);
+        assert!(X25519_MLKEM768.start_and_complete(&padded).is_err());
+
+        for point in low_order_points() {
+            let mut bad = share[..PUBLIC_KEY_LEN].to_vec();
+            bad.extend_from_slice(&point);
+            assert!(X25519_MLKEM768.start_and_complete(&bad).is_err());
+        }
+
+        // Coefficients of 0xFFF exceed q = 3329: FIPS 203 §7.2 key check fails.
+        let mut bad_kem = vec![0xFFu8; PUBLIC_KEY_LEN];
+        bad_kem.extend_from_slice(&share[PUBLIC_KEY_LEN..]);
+        assert!(X25519_MLKEM768.start_and_complete(&bad_kem).is_err());
+    }
+
     /// A server that insists on P-384 still connects, after one retry.
     #[test]
     fn p384_first_server_still_connects() {

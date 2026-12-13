@@ -495,6 +495,229 @@ mod tests {
         assert_eq!(decode_candidate(&v6_wire, 1_700_000_005), Ok(v6));
     }
 
+    const NOW: u64 = 1_700_000_010;
+    const FP: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn offer_with(field: usize, value: &str) -> String {
+        let mut parts = ["O", "aabbccddeeff0011", "1700000000", "1", "Ab12cd34", FP];
+        parts[field] = value;
+        format!("{PREFIX}{}", parts.join("|"))
+    }
+
+    fn candidate_with(field: usize, value: &str) -> String {
+        let mut parts = vec![
+            "C",
+            "aabbccddeeff0011",
+            "1700000000",
+            "r",
+            "u",
+            "203.0.113.10",
+            "3478",
+            "Ab12cd34",
+            "PwdToken1234567890abcd",
+        ];
+        parts[field] = value;
+        format!("{PREFIX}{}", parts.join("|"))
+    }
+
+    #[test]
+    fn malformed_call_frames_are_rejected() {
+        assert!(decode(&offer_with(0, "O"), NOW).is_ok());
+        assert_eq!(decode("", NOW), Err(SignalError::NotCall));
+        assert_eq!(decode("NHCALL2:O|x", NOW), Err(SignalError::NotCall));
+        assert_eq!(decode("nhcall1:O|x", NOW), Err(SignalError::NotCall));
+        assert_eq!(decode(PREFIX, NOW), Err(SignalError::Malformed));
+
+        let bad_fields: &[(usize, &str)] = &[
+            // kind
+            (0, ""),
+            (0, "Z"),
+            (0, "OO"),
+            (0, "o"),
+            (0, "C"),
+            // call id: 16 lowercase hex only
+            (1, ""),
+            (1, "aabbccddeeff001"),
+            (1, "aabbccddeeff00112"),
+            (1, "AABBCCDDEEFF0011"),
+            (1, "aabbccddeeff001g"),
+            (1, "aabbccddeeff00 1"),
+            // timestamp
+            (2, ""),
+            (2, "-1"),
+            (2, "17e8"),
+            (2, "99999999999999999999999"),
+            (2, " 1700000000"),
+            // video flag
+            (3, ""),
+            (3, "2"),
+            (3, "true"),
+            (3, "01"),
+            // ICE ufrag: 4..=16 alphanumerics, or "-"
+            (4, ""),
+            (4, "abc"),
+            (4, "abcdefghijklmnopq"),
+            (4, "Ab12cd3!"),
+            (4, "Ab12 cd34"),
+            (4, "--"),
+            // DTLS fingerprint: 64 lowercase hex, or "-"
+            (5, ""),
+            (5, &FP[..63]),
+            (
+                5,
+                "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+            ),
+            (
+                5,
+                "zbababababababababababababababababababababababababababababababab",
+            ),
+        ];
+        for &(field, value) in bad_fields {
+            let wire = offer_with(field, value);
+            assert_eq!(
+                decode(&wire, NOW),
+                Err(SignalError::Malformed),
+                "field {field} = {value:?} must be rejected: {wire}"
+            );
+        }
+
+        // Too few / too many fields, and a smuggled extra field.
+        let ok = offer_with(0, "O");
+        let (short, _) = ok.rsplit_once('|').unwrap();
+        assert_eq!(decode(short, NOW), Err(SignalError::Malformed));
+        assert_eq!(
+            decode(&format!("{ok}|extra"), NOW),
+            Err(SignalError::Malformed)
+        );
+        assert_eq!(
+            decode(&ok.replace('|', ";"), NOW),
+            Err(SignalError::Malformed)
+        );
+    }
+
+    #[test]
+    fn malformed_candidate_frames_are_rejected() {
+        assert!(decode_candidate(&candidate_with(0, "C"), NOW).is_ok());
+        let bad_fields: &[(usize, &str)] = &[
+            (0, "O"),
+            (0, "CC"),
+            (1, "AABBCCDDEEFF0011"),
+            (1, "short"),
+            (2, "x"),
+            (2, ""),
+            // candidate type
+            (3, ""),
+            (3, "x"),
+            (3, "R"),
+            (3, "rr"),
+            // transport
+            (4, ""),
+            (4, "q"),
+            (4, "U"),
+            (4, "ut"),
+            // address
+            (5, ""),
+            (5, "turn.example.org"),
+            (5, "203.0.113"),
+            (5, "203.0.113.256"),
+            (5, "[2001:db8::1]"),
+            // port: 1..=65535
+            (6, ""),
+            (6, "0"),
+            (6, "65536"),
+            (6, "-1"),
+            (6, "3478a"),
+            // ufrag
+            (7, "abc"),
+            (7, "Ab12cd3!"),
+            // ICE password: 16..=64 of [A-Za-z0-9+/], or "-"
+            (8, ""),
+            (8, "PwdToken12345"),
+            (8, "PwdToken1234567890abc-"),
+            (8, "PwdToken1234567890abc="),
+            (8, &"a".repeat(65)),
+        ];
+        for &(field, value) in bad_fields {
+            let wire = candidate_with(field, value);
+            assert_eq!(
+                decode_candidate(&wire, NOW),
+                Err(SignalError::Malformed),
+                "field {field} = {value:?} must be rejected: {wire}"
+            );
+            if field != 0 {
+                assert_eq!(
+                    decode_any(&wire, NOW),
+                    Err(SignalError::Malformed),
+                    "{wire}"
+                );
+            }
+        }
+        let ok = candidate_with(0, "C");
+        assert_eq!(
+            decode_candidate(&format!("{ok}|extra"), NOW),
+            Err(SignalError::Malformed)
+        );
+        let (short, _) = ok.rsplit_once('|').unwrap();
+        assert_eq!(decode_candidate(short, NOW), Err(SignalError::Malformed));
+        // A candidate wire is not a call frame, and vice versa.
+        assert_eq!(decode(&ok, NOW), Err(SignalError::Malformed));
+        assert_eq!(
+            decode_candidate(&offer_with(0, "O"), NOW),
+            Err(SignalError::Malformed)
+        );
+    }
+
+    #[test]
+    fn encode_refuses_malformed_fields() {
+        let mut frame = sample();
+        frame.call_id = "AABBCCDDEEFF0011".into();
+        assert_eq!(frame.encode(), Err(SignalError::Malformed));
+        let mut frame = sample();
+        frame.ice_ufrag = "a|b|c|d".into();
+        assert_eq!(frame.encode(), Err(SignalError::Malformed));
+        let mut frame = sample();
+        frame.dtls_fp_hex = "ab".repeat(31);
+        assert_eq!(frame.encode(), Err(SignalError::Malformed));
+
+        let cand = IceCandidateFrame {
+            call_id: "aabbccddeeff0011".into(),
+            unix_s: 1_700_000_000,
+            candidate_type: IceCandidateType::Relay,
+            transport: IceTransport::Udp,
+            address: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            port: 3478,
+            ice_ufrag: "Ab12cd34".into(),
+            ice_pwd: "PwdToken1234567890abcd".into(),
+        };
+        assert!(cand.encode().is_ok());
+        let zero_port = IceCandidateFrame {
+            port: 0,
+            ..cand.clone()
+        };
+        assert_eq!(zero_port.encode(), Err(SignalError::Malformed));
+        let bad_pwd = IceCandidateFrame {
+            ice_pwd: "short|pwd".into(),
+            ..cand.clone()
+        };
+        assert_eq!(bad_pwd.encode(), Err(SignalError::Malformed));
+        let bad_ufrag = IceCandidateFrame {
+            ice_ufrag: "x".into(),
+            ..cand
+        };
+        assert_eq!(bad_ufrag.encode(), Err(SignalError::Malformed));
+    }
+
+    #[test]
+    fn sas_rejects_malformed_inputs() {
+        let fp_b = "cd".repeat(32);
+        assert!(derive_call_sas("AABBCCDDEEFF0011", FP, &fp_b).is_none());
+        assert!(derive_call_sas("aabbccddeeff001", FP, &fp_b).is_none());
+        assert!(derive_call_sas("aabbccddeeff0011", &FP[..62], &fp_b).is_none());
+        assert!(derive_call_sas("aabbccddeeff0011", FP, &fp_b.to_uppercase()).is_none());
+        assert!(derive_call_sas("aabbccddeeff0011", "", "").is_none());
+        assert!(derive_call_sas("aabbccddeeff0011", FP, &fp_b).is_some());
+    }
+
     #[test]
     fn sas_is_symmetric_and_rejects_zero_placeholder() {
         let fp_a = "ab".repeat(32);
