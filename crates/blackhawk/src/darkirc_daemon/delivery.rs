@@ -56,6 +56,11 @@ pub(super) fn ack(id: &str) -> String {
     format!("{ACK_PREFIX}{id}")
 }
 
+/// True for an acknowledgement frame (`NHACK1:<id>`).
+pub(super) fn is_ack(plaintext: &str) -> bool {
+    matches!(parse(plaintext), Inner::Ack { .. })
+}
+
 pub(super) fn new_message_id() -> String {
     let mut bytes = [0u8; ID_HEX_LEN / 2];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -108,6 +113,9 @@ mod tests {
             }
         );
         assert_eq!(parse(&ack(&id)), Inner::Ack { id: &id });
+        assert!(is_ack(&ack(&id)));
+        assert!(!is_ack(&wrap(&id, "hi")));
+        assert!(!is_ack("NHACK1:0123"));
         assert_eq!(parse("NHMSG1:XYZ:hi"), Inner::Plain("NHMSG1:XYZ:hi"));
         assert_eq!(parse("NHACK1:0123"), Inner::Plain("NHACK1:0123"));
         assert_eq!(parse("hello"), Inner::Plain("hello"));

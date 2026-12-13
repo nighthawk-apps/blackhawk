@@ -423,12 +423,16 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
             )?;
         }
         *sess = next_sess;
-        crate::ratchet::store_outgoing_echo(
-            &contact.my_secret,
-            &contact.their_public,
-            &nhdr_wire,
-            &privmsg.msg,
-        );
+        // Our own acknowledgements are never shown, so they stay out of the
+        // bounded echo cache, where a burst of them would evict sent texts.
+        if !super::delivery::is_ack(&privmsg.msg) {
+            crate::ratchet::store_outgoing_echo(
+                &contact.my_secret,
+                &contact.their_public,
+                &nhdr_wire,
+                &privmsg.msg,
+            );
+        }
         nhdr_wire
     } else {
         privmsg.msg.clone()

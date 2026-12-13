@@ -1,0 +1,2 @@
+- Fuzz targets for TURN packet handling (`turn_handle_packet`), H.264 RTP depacketizing (`h264_depacketizer`) and Round-2 PIR entries (`pir_message_decode`). `blackhawk-rtc` gains a `fuzzing` feature that exposes the drivers.
+- `scripts/fuzz.sh` sets `-max_len` per target (32 MiB for `unifomr_detection_key`, 4 MiB for `h264_depacketizer`), with a `FUZZ_MAX_LEN` override. `nhdr_decrypt` takes arbitrary binary input and builds its session once.

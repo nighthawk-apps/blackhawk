@@ -59,15 +59,20 @@ fn pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(out)
 }
 
-/// Inverse of [`pad`]. Rejects a wrong block size, a length past the end, or
-/// non-zero padding, so one ciphertext has exactly one valid plaintext.
+/// Inverse of [`pad`]. Rejects a wrong block size, a length past the end, a
+/// spare block of padding, or non-zero padding, so one plaintext has exactly
+/// one valid padded form.
 fn unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if padded.is_empty() || !padded.len().is_multiple_of(PAD_BLOCK) {
         return Err("NHDR padding has the wrong size".into());
     }
     let len = usize::from(u16::from_be_bytes([padded[0], padded[1]]));
     let end = 2 + len;
-    if end > padded.len() || padded[end..].iter().any(|&b| b != 0) {
+    // `pad` uses the fewest whole blocks that hold the length and text.
+    if end.div_ceil(PAD_BLOCK) * PAD_BLOCK != padded.len() {
+        return Err("non-canonical NHDR padding length".into());
+    }
+    if padded[end..].iter().any(|&b| b != 0) {
         return Err("malformed NHDR padding".into());
     }
     Ok(Zeroizing::new(padded[2..end].to_vec()))
@@ -789,6 +794,8 @@ fn state_file_key(my_secret: &[u8; 32], their_public: &[u8; 32]) -> Zeroizing<[u
     Zeroizing::new(*h.finalize().as_bytes())
 }
 
+/// Where a contact's session is saved. The name carries [`HEADER_VERSION`], so
+/// a file left by an earlier protocol version is never read as this one.
 pub fn ratchet_state_path(dir: &Path, my_secret: &[u8; 32], their_public: &[u8; 32]) -> PathBuf {
     let my_pub = SecretKey::from(*my_secret).public_key().to_bytes();
     let mut h = blake3::Hasher::new();
@@ -799,7 +806,7 @@ pub fn ratchet_state_path(dir: &Path, my_secret: &[u8; 32], their_public: &[u8; 
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    dir.join(format!("nh_ratchet_{hex_id}.enc"))
+    dir.join(format!("nh_ratchet_v{HEADER_VERSION}_{hex_id}.enc"))
 }
 
 pub fn load_or_init_ratchet_session(
@@ -995,6 +1002,70 @@ mod tests {
         assert!(unpad(&too_long).is_err());
         assert!(unpad(&padded[..PAD_BLOCK - 1]).is_err());
         assert!(unpad(&[]).is_err());
+    }
+
+    #[test]
+    fn unpad_rejects_a_spare_padding_block() {
+        // One block holds up to PAD_BLOCK - 2 bytes of text; a longer text needs two.
+        let full_block = pad(&[b'x'; PAD_BLOCK - 2]).unwrap();
+        assert_eq!(full_block.len(), PAD_BLOCK);
+        assert_eq!(unpad(&full_block).unwrap().len(), PAD_BLOCK - 2);
+        let two_blocks = pad(&[b'x'; PAD_BLOCK - 1]).unwrap();
+        assert_eq!(unpad(&two_blocks).unwrap().len(), PAD_BLOCK - 1);
+
+        // The same text followed by a whole extra block of zeros is refused,
+        // for a short text, an empty one, and a text that needed two blocks.
+        for padded in [pad(b"hello").unwrap(), pad(b"").unwrap(), two_blocks] {
+            let mut over = padded.to_vec();
+            over.resize(padded.len() + PAD_BLOCK, 0);
+            assert!(unpad(&over).is_err(), "{} bytes over-padded", padded.len());
+        }
+    }
+
+    #[test]
+    fn state_file_name_carries_the_protocol_version() {
+        let dir =
+            std::env::temp_dir().join(format!("nh_ratchet_v3_path_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a_sk, a_pk, b_sk, b_pk) = mk_pair();
+        let path = ratchet_state_path(&dir, &a_sk, &b_pk);
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let hex_id = name
+            .strip_prefix("nh_ratchet_v3_")
+            .and_then(|rest| rest.strip_suffix(".enc"))
+            .expect("v3 state file name");
+        assert_eq!(hex_id.len(), 32);
+        assert!(hex_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(path, ratchet_state_path(&dir, &a_sk, &b_pk));
+        assert_ne!(path, ratchet_state_path(&dir, &b_sk, &a_pk));
+
+        // A file from before v3 at the unversioned name is not read: a fresh
+        // session starts instead of failing on the old state.
+        let pre_v3 = dir.join(format!("nh_ratchet_{hex_id}.enc"));
+        std::fs::write(&pre_v3, b"pre-v3 ratchet state").unwrap();
+        let mut alice = load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let mut bob = RatchetSession::init(&b_sk, &a_pk, &pq(&a_sk)).unwrap();
+        let w0 = alice.encrypt(b"m0").unwrap();
+        assert_eq!(&*bob.decrypt(&w0).unwrap(), b"m0");
+
+        // The session persists at the v3 name and resumes from it.
+        save_ratchet_session(&dir, &a_sk, &b_pk, &alice).unwrap();
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&pre_v3).unwrap(), b"pre-v3 ratchet state");
+        let mut alice2 =
+            load_or_init_ratchet_session(Some(&dir), &a_sk, &b_pk, &pq(&b_sk)).unwrap();
+        let w1 = alice2.encrypt(b"m1").unwrap();
+        assert_eq!(&*bob.decrypt(&w1).unwrap(), b"m1");
+        let r0 = bob.encrypt(b"reply").unwrap();
+        assert_eq!(&*alice2.decrypt(&r0).unwrap(), b"reply");
+
+        // The state is bound to its file name: moved to the old name it fails.
+        std::fs::copy(&path, &pre_v3).unwrap();
+        let key = state_file_key(&a_sk, &b_pk);
+        let sealed = std::fs::read(&pre_v3).unwrap();
+        let old_name = pre_v3.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(aead_open(&key, &sealed, old_name.as_bytes()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

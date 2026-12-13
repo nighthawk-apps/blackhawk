@@ -587,6 +587,137 @@ fn dm_ratchet_is_post_quantum_and_stock_contacts_stay_plain() {
 }
 
 #[test]
+fn plain_saltbox_acks_are_refused_and_sent_acks_skip_the_echo_cache() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    crate::ratchet::clear_outgoing_echo_cache();
+
+    let alice = crate::generate_dm_keypair();
+    let bob = crate::generate_dm_keypair();
+    let alice_sk = bs58::decode(&alice.secret_b58).into_vec().unwrap();
+    let alice_pk = bs58::decode(&alice.public_b58).into_vec().unwrap();
+    let bob_sk = bs58::decode(&bob.secret_b58).into_vec().unwrap();
+    let bob_pk = bs58::decode(&bob.public_b58).into_vec().unwrap();
+    let a_secret: [u8; 32] = alice_sk.clone().try_into().unwrap();
+    let b_public: [u8; 32] = bob_pk.clone().try_into().unwrap();
+    // The `NHDR1:` frame inside Alice's outer saltbox to Bob.
+    let nhdr_wire = |msg: &Privmsg| {
+        let saltbox = crypto_box::ChaChaBox::new(
+            &crypto_box::PublicKey::from(b_public),
+            &crypto_box::SecretKey::from(a_secret),
+        );
+        let raw = irc2::crypto::saltbox::try_decrypt(
+            &saltbox,
+            &bs58::decode(&msg.msg).into_vec().unwrap(),
+        )
+        .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
+    let id = delivery::new_message_id();
+    let ack = delivery::ack(&id);
+
+    // 1. `NHACK1:` in a plain saltbox DM from a stock contact is shown as
+    //    text, never taken as a delivery acknowledgement.
+    register_dm_contact("bob".into(), alice_sk.clone(), bob_pk.clone(), None).unwrap();
+    let mut spoof = new_privmsg("bob".into(), "alice_nick".into(), ack.clone());
+    try_encrypt_privmsg(&mut spoof).unwrap();
+    clear_dm_contacts();
+    register_dm_contact("alice".into(), bob_sk.clone(), alice_pk.clone(), None).unwrap();
+    let shown = present_privmsg(spoof.clone()).expect("stock DM reads as plain saltbox");
+    assert_eq!(shown.ack_for, None);
+    assert_eq!(shown.message_id, None);
+    assert_eq!(shown.msg, ack);
+
+    // 2. The same frame from a Nighthawk contact is a downgrade: dropped.
+    clear_dm_contacts();
+    register_dm_contact(
+        "alice".into(),
+        bob_sk.clone(),
+        alice_pk.clone(),
+        Some(pq_of(&alice_sk)),
+    )
+    .unwrap();
+    assert!(present_privmsg(spoof).is_none());
+
+    // 3. Ratchet acknowledgements are not cached as sent-message echoes, so
+    //    a burst of them cannot evict a sent text from the bounded cache.
+    clear_dm_contacts();
+    register_dm_contact(
+        "bob".into(),
+        alice_sk.clone(),
+        bob_pk.clone(),
+        Some(pq_of(&bob_sk)),
+    )
+    .unwrap();
+    let text = delivery::wrap(&id, "sent text");
+    let mut sent_text = new_privmsg("bob".into(), "alice_nick".into(), text.clone());
+    try_encrypt_privmsg(&mut sent_text).unwrap();
+    let mut sent_acks = Vec::new();
+    for _ in 0..300 {
+        let mut sent_ack = new_privmsg("bob".into(), "alice_nick".into(), ack.clone());
+        try_encrypt_privmsg(&mut sent_ack).unwrap();
+        sent_acks.push(sent_ack);
+    }
+    let echo = |msg: &Privmsg| {
+        crate::ratchet::lookup_outgoing_echo(None, &a_secret, &b_public, &nhdr_wire(msg))
+    };
+    assert_eq!(echo(&sent_text).as_deref(), Some(text.as_str()));
+    assert!(sent_acks.iter().all(|a| echo(a).is_none()));
+    // Our own acknowledgement echoed back from the DAG shows nothing.
+    assert!(present_privmsg(sent_acks[0].clone()).is_none());
+    let own_text = present_privmsg(sent_text.clone()).expect("sent text echo");
+    assert!(own_text.is_outgoing);
+    assert_eq!(own_text.msg, "sent text");
+
+    // Bob still reads each ratchet acknowledgement as one.
+    clear_dm_contacts();
+    register_dm_contact(
+        "alice".into(),
+        bob_sk.clone(),
+        alice_pk.clone(),
+        Some(pq_of(&alice_sk)),
+    )
+    .unwrap();
+    let got_text = present_privmsg(sent_text).expect("bob reads the text");
+    assert_eq!(got_text.message_id.as_deref(), Some(id.as_str()));
+    let got_ack = present_privmsg(sent_acks.pop().unwrap()).expect("bob reads the ack");
+    assert_eq!(got_ack.ack_for.as_deref(), Some(id.as_str()));
+    assert!(!got_ack.is_outgoing);
+    clear_dm_contacts();
+    crate::ratchet::clear_outgoing_echo_cache();
+}
+
+#[test]
+fn acks_wait_for_a_synced_dag_with_peers() {
+    let _lifecycle = lock_daemon_lifecycle();
+    let prev = DAG_SYNCED.swap(0, Ordering::SeqCst);
+    assert!(smol::block_on(P2P.read()).is_none(), "no daemon session");
+    assert!(!smol::block_on(ack_peers_ready()));
+    DAG_SYNCED.store(1, Ordering::SeqCst);
+    assert!(!smol::block_on(ack_peers_ready()), "synced but no peers");
+    DAG_SYNCED.store(0, Ordering::SeqCst);
+
+    // Before peers, the sender holds a queued ack instead of publishing it:
+    // with nothing to wait for it would fail to publish and exit at once.
+    let (tx, rx): AckQueue = smol::channel::bounded(1);
+    tx.try_send(("bob".into(), delivery::new_message_id()))
+        .unwrap();
+    drop(tx);
+    let finished = smol::block_on(smol::future::or(
+        async {
+            run_ack_sender(rx).await;
+            true
+        },
+        async {
+            smol::Timer::after(std::time::Duration::from_millis(300)).await;
+            false
+        },
+    ));
+    DAG_SYNCED.store(prev, Ordering::SeqCst);
+    assert!(!finished, "the ack must wait for a synced DAG with peers");
+}
+
+#[test]
 fn start_darkirc_refuses_direct_when_disabled() {
     let _lifecycle = lock_daemon_lifecycle();
     let prev = crate::transport_manager::direct_disabled();

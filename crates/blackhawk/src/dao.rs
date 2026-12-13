@@ -10,8 +10,8 @@ use drk::Drk;
 
 use crate::lightwallet_client::LightwalletClient;
 use crate::transactions::{
-    network_byte, parse_recipient, resolve_outgoing_omr_clue, resolve_token,
-    send_reserved_and_confirm,
+    network_byte, parse_recipient, resolve_outgoing_omr_clue, resolve_token, send_may_have_landed,
+    send_reserved_and_confirm, MEMPOOL_UNCONFIRMED,
 };
 use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary};
 
@@ -329,14 +329,24 @@ pub async fn propose_transfer(
     .await;
     if let Err(e) = sent {
         // Never broadcast: drop the local record so no ghost proposal waits
-        // for the network.
-        if let Err(remove) = remove_unsent_proposal(drk, &proposal_bulla).await {
+        // for the network. A send that may have landed keeps it, so the
+        // proposal is still tracked if it confirms.
+        if proposal_send_may_have_landed(&e) {
+            tracing::warn!(target: "wallet-dao", "proposal send outcome unknown; keeping the local record");
+        } else if let Err(remove) = remove_unsent_proposal(drk, &proposal_bulla).await {
             tracing::warn!(target: "wallet-dao", "remove unsent proposal failed: {remove}");
         }
         return Err(e);
     }
 
     Ok(base_to_b58(proposal_bulla.inner()))
+}
+
+/// Whether a failed propose broadcast may still put the proposal on chain:
+/// a timeout or dropped connection on SendTransaction, or a transaction
+/// lightwalletd accepted but did not show in its mempool.
+fn proposal_send_may_have_landed(err: &str) -> bool {
+    send_may_have_landed(err) || err.contains(MEMPOOL_UNCONFIRMED)
 }
 
 /// Vote on a DAO proposal (yes/no with full governance token weight).
@@ -961,4 +971,30 @@ pub async fn list_mint_authorities(drk: &Drk) -> Result<Vec<crate::DrkMintAuthor
             frozen,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proposal_whose_send_may_have_landed_is_kept() {
+        // Possibly admitted by lightwalletd: keep the local record.
+        for err in [
+            "SendTransaction via lightwalletd failed (request timed out). No darkfid fallback",
+            "SendTransaction via lightwalletd failed (SendTransaction RPC: status: Unavailable)",
+            "SendTransaction via lightwalletd failed (connection reset by peer)",
+            "Transaction was not confirmed in lightwalletd mempool (transaction not present \
+             in lightwalletd mempool). Inputs stay reserved as PendingBroadcast",
+        ] {
+            assert!(proposal_send_may_have_landed(err), "{err}");
+        }
+        // Refused before broadcast, or never sent: remove it.
+        for err in [
+            "SendTransaction via lightwalletd failed (SendTransaction pre-broadcast server busy)",
+            "dao_transfer_proposal_tx: insufficient funds for fee",
+        ] {
+            assert!(!proposal_send_may_have_landed(err), "{err}");
+        }
+    }
 }

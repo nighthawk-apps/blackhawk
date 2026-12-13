@@ -689,9 +689,30 @@ pub(super) async fn publish_dm(
     })
 }
 
+/// How often a queued acknowledgement rechecks for a synced DAG with peers.
+const ACK_PEER_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// True once the DAG is synced and at least one peer is connected.
+pub(super) async fn ack_peers_ready() -> bool {
+    if DAG_SYNCED.load(Ordering::Relaxed) != 1 {
+        return false;
+    }
+    P2P.read()
+        .await
+        .as_ref()
+        .is_some_and(|p2p| p2p.is_connected())
+}
+
 /// Publish queued delivery acknowledgements until the daemon stops.
+///
+/// Each one waits for [`ack_peers_ready`]: publishing advances the ratchet, and
+/// the cached history replayed before peer connect would otherwise spend those
+/// message keys on events no peer receives.
 pub(super) async fn run_ack_sender(acks: smol::channel::Receiver<(String, String)>) {
     while let Ok((contact, id)) = acks.recv().await {
+        while !ack_peers_ready().await {
+            smol::Timer::after(ACK_PEER_POLL).await;
+        }
         let nick = LAST_SELF_NICK.lock().map(|g| g.clone()).unwrap_or_default();
         if let Err(e) = publish_dm(&contact, &nick, super::delivery::ack(&id)).await {
             tracing::warn!(target: "darkirc", "delivery ack not sent: {e:?}");

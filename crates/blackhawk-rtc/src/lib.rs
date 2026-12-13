@@ -24,6 +24,15 @@ pub use signaling::{
 };
 pub use turn_stream::RelayProxy;
 
+/// libFuzzer entry points for the `fuzz/` targets: crate-private parsers that
+/// take network input. Only with the `fuzzing` feature; not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::turn::fuzz_handle_packets as turn_handle_packets;
+    pub use crate::video_rtp::fuzz_depacketize as h264_depacketize;
+}
+
 use std::collections::{HashSet, VecDeque};
 
 use thiserror::Error;

@@ -6,7 +6,9 @@ on:
   pull_request:
 
 jobs:
-  unifomr:
+  workspace:
+    # Format, lint and test all six workspace crates, then blackhawk again with
+    # the chat and Nym features the apps ship with.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,12 +17,53 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install system packages
+        # protoc builds blackhawk's lightwallet.proto client; ALSA headers are
+        # needed by drk's audio dependency (rodio -> cpal).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libasound2-dev pkg-config
       - name: Check formatting
-        run: cargo fmt -p blackhawk-unifomr -p blackhawk-scan -p blackhawk -- --check
-      - name: Clippy blackhawk-unifomr
-        run: cargo clippy -p blackhawk-unifomr --all-targets --no-deps -- -D warnings
-      - name: Test blackhawk-unifomr
-        run: cargo test -p blackhawk-unifomr
+        run: >-
+          cargo fmt -p blackhawk-pq -p blackhawk-unifomr -p blackhawk-scan
+          -p blackhawk-rtc -p blackhawk-rtc-ffi -p blackhawk -- --check
+      - name: Compile DarkFi zkas proofs
+        # darkfi's event graph embeds the RLN circuits with include_bytes!, and
+        # the .zk.bin files are build outputs, not committed.
+        working-directory: third_party/darkfi
+        run: |
+          cargo build --release --locked -p zkas
+          for zk in src/event_graph/proof/*.zk; do
+            ./target/release/zkas "$zk" -o "$zk.bin"
+          done
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+      - name: Clippy blackhawk (darkirc, nym)
+        run: cargo clippy -p blackhawk --features darkirc,nym --all-targets --locked --no-deps -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Test blackhawk (darkirc, nym)
+        run: cargo test -p blackhawk --features darkirc,nym --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked --all-features
+          command-arguments: advisories sources
+
+  unifomr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
       - name: Package blackhawk-unifomr
         run: cargo package -p blackhawk-unifomr --allow-dirty
 

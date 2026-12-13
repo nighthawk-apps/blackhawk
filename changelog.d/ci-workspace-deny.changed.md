@@ -1,0 +1,2 @@
+- CI formats, lints (`clippy -D warnings`) and tests all six workspace crates, and blackhawk again with `darkirc,nym`, after compiling DarkFi's RLN zkas proofs. It also runs `cargo deny --locked --all-features check advisories sources`.
+- `deny.toml` drops ten advisory ignores that no longer match the dependency tree and states the real source of `RUSTSEC-2026-0459`: blackhawk's own `rusqlite 0.37` (`libsqlite3-sys 0.35.0`).

@@ -22,6 +22,10 @@ thiserror = "2"
 # Wipe TURN/SOCKS credentials from memory on drop.
 zeroize = { version = "1", features = ["derive"] }
 
+[features]
+# `fuzzing::*` drivers for the libFuzzer targets in `fuzz/`. Not for app builds.
+fuzzing = []
+
 [dev-dependencies]
 # Self-signed certificate for the `turns:` loopback handshake test.
 rcgen = "0.14"

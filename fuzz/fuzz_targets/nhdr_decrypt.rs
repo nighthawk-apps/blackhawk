@@ -3,26 +3,33 @@
 //! ML-KEM ciphertext and the body.
 #![no_main]
 
+use std::sync::OnceLock;
+
 use blackhawk::ratchet::RatchetSession;
 use libfuzzer_sys::fuzz_target;
 
-fn keys() -> ([u8; 32], [u8; 32], [u8; blackhawk_pq::dm::PUBLIC_KEY_LEN]) {
-    let mine = crypto_box::SecretKey::from([7u8; 32]);
-    let theirs = crypto_box::SecretKey::from([9u8; 32]);
-    let their_pq = blackhawk_pq::dm::DmKem::from_dm_secret(&theirs.to_bytes()).public_key();
-    (mine.to_bytes(), theirs.public_key().to_bytes(), their_pq)
+/// Built once: deriving the contact's ML-KEM key and encapsulating to it
+/// would otherwise dominate every run. Each input decrypts with a clone.
+static SESSION: OnceLock<RatchetSession> = OnceLock::new();
+
+fn session() -> RatchetSession {
+    SESSION
+        .get_or_init(|| {
+            let mine = crypto_box::SecretKey::from([7u8; 32]);
+            let theirs = crypto_box::SecretKey::from([9u8; 32]);
+            let their_pq = blackhawk_pq::dm::DmKem::from_dm_secret(&theirs.to_bytes()).public_key();
+            RatchetSession::init(&mine.to_bytes(), &theirs.public_key().to_bytes(), &their_pq)
+                .expect("fuzz ratchet session")
+        })
+        .clone()
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(text) = std::str::from_utf8(data) else {
-        return;
-    };
-    let (mine, theirs, their_pq) = keys();
-    let Ok(mut session) = RatchetSession::init(&mine, &theirs, &their_pq) else {
-        return;
-    };
-    // Raw input, and the same bytes behind the prefix so the header parser runs.
-    let _ = session.decrypt(text);
+    // Any bytes behind the prefix, so the header parser sees binary input.
     let wire = format!("NHDR1:{}", bs58::encode(data).into_string());
-    let _ = session.decrypt(&wire);
+    let _ = session().decrypt(&wire);
+    // Text input also reaches the prefix and base58 checks.
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = session().decrypt(text);
+    }
 });

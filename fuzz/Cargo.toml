@@ -12,7 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 blackhawk = { path = "../crates/blackhawk" }
 blackhawk-pq = { path = "../crates/blackhawk-pq" }
-blackhawk-rtc = { path = "../crates/blackhawk-rtc" }
+blackhawk-rtc = { path = "../crates/blackhawk-rtc", features = ["fuzzing"] }
 blackhawk-unifomr = { path = "../crates/blackhawk-unifomr" }
 bs58 = "0.5.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
@@ -52,8 +52,29 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h264_depacketizer"
+path = "fuzz_targets/h264_depacketizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nhdr_decrypt"
 path = "fuzz_targets/nhdr_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pir_message_decode"
+path = "fuzz_targets/pir_message_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "turn_handle_packet"
+path = "fuzz_targets/turn_handle_packet.rs"
 test = false
 doc = false
 bench = false

@@ -241,6 +241,25 @@ impl H264Depacketizer {
     }
 }
 
+/// libFuzzer driver ([`crate::fuzzing`]): `data` is a run of RTP payloads
+/// from the peer, each `ts (1) || marker (top bit) + len (u16 BE) || payload`,
+/// fed to one depacketizer. Every frame it emits is bounded Annex-B.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_depacketize(data: &[u8]) {
+    let mut depkt = H264Depacketizer::default();
+    let mut rest = data;
+    while let [ts, hi, lo, tail @ ..] = rest {
+        let word = u16::from_be_bytes([*hi, *lo]);
+        let len = usize::from(word & 0x7FFF).min(tail.len());
+        let (payload, next) = tail.split_at(len);
+        rest = next;
+        if let Some(frame) = depkt.push_rtp(u32::from(*ts), word & 0x8000 != 0, payload) {
+            assert!(frame.payload.len() <= MAX_FRAME_BYTES);
+            assert!(frame.payload.starts_with(&ANNEX_B_START_CODE));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

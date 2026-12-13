@@ -653,6 +653,71 @@ fn error_code(attrs: &[(u16, &[u8])]) -> Option<u16> {
         .and_then(|(_, v)| decode_error_code(v))
 }
 
+/// libFuzzer driver ([`crate::fuzzing`]): `data` is a run of packets from the
+/// TURN server, each `flags (1) || len (u16 BE) || bytes`, fed to one client.
+/// The flags reach what the fuzzer cannot guess. Bit 0 stamps the id of an
+/// outstanding transaction: Allocate, Refresh or CreatePermission by
+/// `(flags >> 1) & 3`. Bit 3 rebuilds the packet signed with the client's
+/// long-term key, taking its type from the first two bytes and its attributes
+/// from the rest (bit 5 adds a FINGERPRINT). Bit 4 asks for a permission and
+/// bit 6 regathers. Each record advances the clock by a minute.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_handle_packets(data: &[u8]) {
+    let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
+    let Some(parsed) = ParsedTurnUri::parse("turn:127.0.0.1:3478") else {
+        return;
+    };
+    let creds = TurnCredentials {
+        username: "fuzz".into(),
+        credential: "fuzz".into(),
+        ttl_s: 600,
+    };
+    let mut client = TurnClient::new(parsed, server, Some(&creds), None);
+    let start = Instant::now();
+    let mut rest = data;
+    let mut minutes = 0u64;
+    while let [flags, hi, lo, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo])).min(tail.len());
+        let (body, next) = tail.split_at(len);
+        rest = next;
+        minutes += 1;
+        let _ = client.poll_control(start + Duration::from_secs(60 * minutes));
+        let txn = match (flags & 1, (flags >> 1) & 3) {
+            (0, _) => None,
+            (_, 0) => Some(client.txn_id),
+            (_, 1) => client.refresh_txn.map(|(t, _)| t),
+            _ => client.permission_txns.back().map(|(t, ..)| *t),
+        };
+        let packet = match body {
+            [t0, t1, attrs @ ..] if flags & 0x08 != 0 => {
+                let key = client.auth_key();
+                build_stun_packet(
+                    u16::from_be_bytes([*t0, *t1]),
+                    txn.unwrap_or_default(),
+                    attrs,
+                    key.as_deref(),
+                    flags & 0x20 != 0,
+                )
+            }
+            _ => {
+                let mut packet = body.to_vec();
+                if let (Some(t), Some(id)) = (txn, packet.get_mut(8..STUN_HEADER_LEN)) {
+                    id.copy_from_slice(&t);
+                }
+                packet
+            }
+        };
+        let _ = client.handle_packet(server, &packet);
+        if flags & 0x10 != 0 {
+            let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, *hi)), u16::from(*lo));
+            let _ = client.build_create_permission(peer);
+        }
+        if flags & 0x40 != 0 {
+            client.trigger_regather();
+        }
+    }
+}
+
 pub(crate) fn is_stun_packet(packet: &[u8]) -> bool {
     packet.len() >= STUN_HEADER_LEN
         && (packet[0] & 0xC0) == 0

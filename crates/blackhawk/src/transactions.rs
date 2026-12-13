@@ -297,11 +297,15 @@ where
         .await
         .map_err(|e| {
             format!(
-                "Transaction was not confirmed in lightwalletd mempool ({e}). \
+                "Transaction {MEMPOOL_UNCONFIRMED} ({e}). \
                  Inputs stay reserved as PendingBroadcast and are not spendable."
             )
         })
 }
+
+/// Error text for a transaction lightwalletd accepted but whose mempool check
+/// failed: it may still be mined.
+pub(crate) const MEMPOOL_UNCONFIRMED: &str = "was not confirmed in lightwalletd mempool";
 
 fn derive_omr_memo_key(secret_bytes: &[u8; 32], recipient_pk: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
