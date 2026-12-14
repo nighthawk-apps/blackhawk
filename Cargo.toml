@@ -24,6 +24,15 @@ nym-smolmix = { git = "https://github.com/nymtech/nym.git", rev = "5f0dba82d7a4c
 # Self-contained vendored sysinfo 0.38.4 (open_files + RTM_IFINFO2 iOS/macOS build fix).
 sysinfo = { path = "vendor/sysinfo-0.38.4" }
 
+# Upstream DarkFi breaking-darkfid requires crates.io blake3 ^1.8.5 (digest 0.11).
+# Nym 5f0dba82 caps blake3 <1.8.4 because nym-crypto/nym-lthash implement digest
+# 0.10 traits. These three vendored Nym crates take blake3 1.8.3 from the BLAKE3
+# git tag instead, so both versions coexist. Drop when Nym moves to digest 0.11.
+[patch."https://github.com/nymtech/nym.git"]
+nym-crypto = { path = "vendor/nym-crypto" }
+nym-lthash = { path = "vendor/nym-lthash" }
+nym-contract-attestation = { path = "vendor/nym-contract-attestation" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

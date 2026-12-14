@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "android_log-sys",
  "android_logger",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-rtc"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blackhawk-pq",
  "opus-pure",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-scan"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blake2b_simd",
  "chacha20poly1305 0.10.1",

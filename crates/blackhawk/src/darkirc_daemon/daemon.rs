@@ -14,6 +14,10 @@ pub(super) async fn mesh_gossip_event(event: &darkfi::event_graph::Event, blob: 
     let _ = crate::mesh::mesh_publish_event(mesh_event_id16(event), payload);
 }
 
+/// Largest event blob accepted from Nighthawk Mesh (BLE reassembly cap), so
+/// Bluetooth cannot become a compact-block dump.
+pub(super) const MAX_MESH_EVENT_BLOB: usize = 1024 * 1024 - 512;
+
 pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
     while let Some((_id, payload)) = crate::mesh::mesh_pop_inbound_event() {
         let Ok((ev_bytes, blob)) = crate::mesh::decode_mesh_event(&payload) else {
@@ -22,7 +26,7 @@ pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
         let Ok(event) = deserialize_async::<darkfi::event_graph::Event>(&ev_bytes).await else {
             continue;
         };
-        if blob.len() > darkfi::event_graph::EventGraph::MAX_MESH_EVENT_BLOB {
+        if blob.len() > MAX_MESH_EVENT_BLOB {
             continue;
         }
         if !event.validate_new() {
@@ -33,7 +37,8 @@ pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
         let _ = eg
             .header_dag_insert(vec![event.header.clone()], &dag_name)
             .await;
-        match eg.ingest_mesh_event(event, blob, &dag_name).await {
+        // Same admission path as P2P sync: RLN and structural checks still run.
+        match eg.dag_insert_with_blobs(&[event], &[blob], &dag_name).await {
             Ok(ids) => {
                 if !ids.is_empty() {
                     mark_mesh_sourced(id16);

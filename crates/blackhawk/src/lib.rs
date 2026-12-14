@@ -1,7 +1,7 @@
 #![allow(clippy::large_const_arrays)]
 //! Blackhawk: Nighthawk's UniFFI and C-ABI core to DarkFi (`libblackhawk`).
 //!
-//! Links vendored `third_party/darkfi` (`b87318e80`).
+//! Links vendored `third_party/darkfi` at upstream `breaking-darkfid` `96b4cad89`.
 
 #[cfg(all(feature = "nym-android", target_os = "android"))]
 mod android_tls;
@@ -14,6 +14,7 @@ mod dao;
 mod dao_compact;
 #[cfg(feature = "darkirc")]
 mod darkirc_daemon;
+mod drk_compat;
 mod memo;
 pub mod mnemonic;
 pub mod nhid;
@@ -35,6 +36,7 @@ pub mod batch_pir;
 pub mod checkpoint;
 pub mod lightwallet_client;
 pub mod lightwallet_sync;
+pub mod lwd_rpc_shim;
 pub mod mesh;
 pub mod omr;
 pub mod sync_pipeline;
