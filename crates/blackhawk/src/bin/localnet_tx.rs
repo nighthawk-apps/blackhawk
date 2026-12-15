@@ -297,6 +297,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .parse()
                 .map_err(|e: std::num::ParseIntError| e.to_string())?;
             let amount = arg("--amount").unwrap_or_else(|| "0.01".into());
+            let client = blackhawk::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
+                &lwd(),
+                None,
+            );
             let mut ok = 0u32;
             let mut fail = 0u32;
             for i in 0..count {
@@ -314,8 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &amount,
                             Some(&token),
                             Some(&format!("localnet-{i}")),
-                            Some(&lwd()),
-                            None,
+                            &client,
                             use_unifomr,
                         )
                         .await;
@@ -326,8 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &bytes,
                                     Some(&format!("localnet-{i}")),
                                     Some(&to),
-                                    Some(&lwd()),
-                                    None,
+                                    &client,
                                 )
                                 .await
                             }
