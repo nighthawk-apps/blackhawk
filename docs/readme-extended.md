@@ -4,7 +4,11 @@ Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, 
 
 ## Workspace layout
 
-`crates/blackhawk` bundles upstream DarkFi at `third_party/darkfi` (`ad255f5f847e2968ab62e772310e739516bc1614`) as a git submodule.
+`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule: [`nighthawk24/darkfi`](https://github.com/nighthawk24/darkfi) branch `nighthawk-testnet` at `679d20f54`.
+
+### DarkFi upstream policy
+
+`nighthawk-testnet` follows upstream [git.dark.fi](https://git.dark.fi/darkrenaissance/darkfi) `master`: upstream changes come in by merge, and the branch carries only Nighthawk's patches on top (Arti 0.49, iOS build fixes, the light-wallet `drk` fallbacks, payment memos, batched Sapling key agreement, dependency mirrors). Every consumer (this repo, Android `third_party/darkfi` and `third_party/blackhawk`, iOS, Desktop, Moonshine and `darkfi-lightwalletd` via `darkfi-nighthawk-testnet`) pins the same commit. Do not pin upstream `breaking-darkfid`: it has a different genesis and does not sync the live testnet.
 
 Sibling Nighthawk workspace layout:
 
@@ -22,7 +26,7 @@ parent/
 
 UnifOMR v2 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2`. Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Trial decryption is the default compact-block scan, not a second OMR scheme.
 
-Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items tracked for the upcoming DarkFi `breaking-darkfid` merge are in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md); that merge will replace `third_party/darkfi` in one update without vendoring a second DarkFi tree ahead of it.
+Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items are tracked in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md). `third_party/darkfi` is the only DarkFi tree; do not vendor a second one.
 
 ## Faster trial decryption
 
@@ -78,7 +82,7 @@ cargo test -p blackhawk-unifomr
 cargo package -p blackhawk-unifomr
 ```
 
-`cargo publish -p blackhawk-unifomr` is deferred until after the `breaking-darkfid` client update confirms `WIRE.md` stability. Until then, consume via git or path dependency:
+`cargo publish -p blackhawk-unifomr` is deferred until `WIRE.md` is stable. Until then, consume via git or path dependency:
 
 ```toml
 [dependencies]
@@ -87,7 +91,7 @@ blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag =
 
 ### 2. `blackhawk` Rust FFI crate
 
-`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`ad255f5f847e2968ab62e772310e739516bc1614`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
+`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`nighthawk-testnet`, `679d20f54`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 
