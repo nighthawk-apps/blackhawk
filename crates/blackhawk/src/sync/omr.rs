@@ -508,6 +508,77 @@ pub(super) fn clue_secret_for_address(
     }
 }
 
+/// One `Drk::addresses()` row: (id, payment public key, secret key, is_default).
+type AddressRow = (
+    u64,
+    darkfi_sdk::crypto::PublicKey,
+    darkfi_sdk::crypto::SecretKey,
+    u64,
+);
+
+/// Register a distinct per-address UnifOMR clue PK for every wallet payment
+/// address (sharing sk_clue for wallet-level addresses). Each registration is
+/// Schnorr-signed under the payment key. Registered keys are cached per
+/// server, so calling this on every strict sync sends no repeat request.
+async fn register_strict_clue_keys(
+    client: &crate::lightwallet_client::LightwalletClient,
+    sync_engine: &SyncEngine,
+    network_byte: u8,
+    recipient_pubkeys: &[[u8; 32]],
+    addr_rows: &[AddressRow],
+    default_secret: &darkfi_sdk::crypto::SecretKey,
+    hd_secrets: &[darkfi_sdk::crypto::SecretKey],
+) -> Result<(), String> {
+    let mut registered = 0usize;
+    let mut last_err: Option<String> = None;
+    for pay_pk in recipient_pubkeys {
+        let Some((_, _, pay_sk, _)) = addr_rows
+            .iter()
+            .find(|(_, pubkey, _, _)| &pubkey.to_bytes() == pay_pk)
+        else {
+            last_err = Some("missing SecretKey for payment pubkey".into());
+            continue;
+        };
+        let clue_secret = clue_secret_for_address(default_secret, pay_sk, hd_secrets);
+        match register_address_clue_pk(
+            client,
+            &sync_engine.server_url(),
+            network_byte,
+            pay_pk,
+            pay_sk,
+            &clue_secret[..],
+        )
+        .await
+        {
+            Ok(()) => registered += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if registered > 0 {
+        sync_engine.set_status_message(&format!(
+            "UnifOMR clue public key registered ({registered} addresses)"
+        ));
+        tracing::debug!(
+            target: "wallet-sync",
+            "Registered UnifOMR clue public key for {registered} payment pubkeys"
+        );
+    } else {
+        let detail = last_err.unwrap_or_else(|| "unknown error".into());
+        return Err(format!(
+            "RegisterCluePublicKey failed for all payment addresses ({detail}). \
+             Sender GetCluePublicKey would return a decoy PK — ensure lightwalletd \
+             supports UnifOMR and retry sync."
+        ));
+    }
+    if let Some(e) = last_err {
+        tracing::warn!(
+            target: "wallet-sync",
+            "RegisterCluePublicKey failed for some addresses: {e}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn try_omr_sync(
     drk: &DrkPtr,
     sync_engine: &SyncEngine,
@@ -566,6 +637,21 @@ pub(super) async fn try_omr_sync(
     let tip = sync_engine.chain_tip();
 
     if scanned >= tip {
+        if sync_engine.strict_omr_only() {
+            let caps = client.get_omr_capabilities().await?;
+            if caps.enabled && caps.scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+                register_strict_clue_keys(
+                    client,
+                    sync_engine,
+                    omr_network.to_byte(),
+                    &recipient_pubkeys,
+                    &addr_rows,
+                    &default_secret,
+                    &hd_secrets,
+                )
+                .await?;
+            }
+        }
         ensure_merkle_caught_up(drk, client, scanned, tip.saturating_add(1), tip).await?;
         {
             let wallet = drk.read().await;
@@ -599,6 +685,21 @@ pub(super) async fn try_omr_sync(
         recipient_pubkeys.truncate(crate::omr::MAX_OMR_DETECT_PUBKEYS);
     }
 
+    // Register before any "already caught up" return, so a wallet that is at
+    // the tip still publishes its clue key.
+    if sync_engine.strict_omr_only() && scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+        register_strict_clue_keys(
+            client,
+            sync_engine,
+            omr_network.to_byte(),
+            &recipient_pubkeys,
+            &addr_rows,
+            &default_secret,
+            &hd_secrets,
+        )
+        .await?;
+    }
+
     // PRIVACY: Pad the block range for OMR request to hide exact birthday / scan position.
     // Cap each cycle's window so power-of-2 padding stays within LWD max_range (10_000).
     let max_range = if caps.max_range_per_request == 0 {
@@ -623,59 +724,6 @@ pub(super) async fn try_omr_sync(
         );
         return Ok(());
     }
-    // Register a distinct per-address UnifOMR clue PK for every wallet payment
-    // address (sharing sk_clue for wallet-level addresses). Each registration is
-    // Schnorr-signed under the payment key.
-    if sync_engine.strict_omr_only() && scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
-        let mut registered = 0usize;
-        let mut last_err: Option<String> = None;
-        for pay_pk in &recipient_pubkeys {
-            let Some((_, _, pay_sk, _)) = addr_rows
-                .iter()
-                .find(|(_, pubkey, _, _)| &pubkey.to_bytes() == pay_pk)
-            else {
-                last_err = Some("missing SecretKey for payment pubkey".into());
-                continue;
-            };
-            let clue_secret = clue_secret_for_address(&default_secret, pay_sk, &hd_secrets);
-            match register_address_clue_pk(
-                client,
-                &sync_engine.server_url(),
-                omr_network.to_byte(),
-                pay_pk,
-                pay_sk,
-                &clue_secret[..],
-            )
-            .await
-            {
-                Ok(()) => registered += 1,
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if registered > 0 {
-            sync_engine.set_status_message(&format!(
-                "UnifOMR clue public key registered ({registered} addresses)"
-            ));
-            tracing::debug!(
-                target: "wallet-sync",
-                "Registered UnifOMR clue public key for {registered} payment pubkeys"
-            );
-        } else {
-            let detail = last_err.unwrap_or_else(|| "unknown error".into());
-            return Err(format!(
-                "RegisterCluePublicKey failed for all payment addresses ({detail}). \
-                 Sender GetCluePublicKey would return a decoy PK — ensure lightwalletd \
-                 supports UnifOMR and retry sync."
-            ));
-        }
-        if let Some(e) = last_err {
-            tracing::warn!(
-                target: "wallet-sync",
-                "RegisterCluePublicKey failed for some addresses: {e}"
-            );
-        }
-    }
-
     if scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
         return Err(format!(
             "Unsupported OMR scheme from server: {scheme} (expected {})",

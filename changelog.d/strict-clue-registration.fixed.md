@@ -1,0 +1,1 @@
+- Strict UnifOMR sync registers the wallet's clue keys even when the wallet is already at the chain tip. It used to return early first, so a caught-up wallet stayed unregistered until the next block and UnifOMR senders could not find its clue key.
