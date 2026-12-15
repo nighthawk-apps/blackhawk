@@ -1,0 +1,1 @@
+- Bump `ecdsa` 0.17.0 -> 0.17.1 (RUSTSEC-2026-0675, P-521 prehash nonce reuse; pulled in by `str0m` for blackhawk-rtc) and `serde` 1.0.229 -> 1.0.230 (yanked).
