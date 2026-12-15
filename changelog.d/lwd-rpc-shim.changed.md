@@ -1,3 +1,0 @@
-- Without a configured darkfid, `drk` now talks to an in-process loopback JSON-RPC shim (`lwd_rpc_shim`) for zkas lookups, the fee overestimate, simulation and lightwalletd chain context. This replaces the fork-only `drk::rpc` fallback hooks. `tx.broadcast` and all other darkfid methods still fail closed.
-- Payment memos and SMT-filtered coin selection move from the DarkFi fork into `drk_compat`: transfers re-encrypt the recipient notes with the memo before signing, and coins whose nullifier is already recorded are marked spent before selection.
-- The DarkIRC BLE mesh ingest cap and admission now live in blackhawk on top of upstream `EventGraph::dag_insert_with_blobs`.

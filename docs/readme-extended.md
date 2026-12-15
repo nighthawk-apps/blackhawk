@@ -4,20 +4,7 @@ Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, 
 
 ## Workspace layout
 
-`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule (see README headline for the current pin SHA).
-
-### DarkFi upstream policy
-
-Nighthawk requires every consumer (this repo, Android `third_party/blackhawk` → nested darkfi, iOS/desktop FFI, moonshine `darkfi-nighthawk-testnet`, `darkfi-lightwalletd`) to agree on **one commit that is on upstream [git.dark.fi/darkrenaissance/darkfi](https://git.dark.fi/darkrenaissance/darkfi) branch `breaking-darkfid`**. Every future pin must stay on that branch: maintainer releases must not advance the submodule until the merge-base check passes (`nighthawk-dev-tooling`). Do not pin `master`, the `nighthawk24/darkfi` `nighthawk-testnet` fork, or other fork-only commits without an explicit exception in the release notes.
-
-**Current pin:** `third_party/darkfi` is at **`96b4cad896c506d2f4a75a58fbfe3d0647e68774`** (`96b4cad89`), the `breaking-darkfid` tip on 2026-12-14 ("darkfid,runtime: Align header P2P limits, backfill VK checksums, bound reorg walk and RPC height range"). Verify with `git -C third_party/darkfi rev-parse HEAD`. The submodule URL is git.dark.fi; neither `nighthawk24/darkfi` nor the GitHub mirror carries this commit. Tag `v0.4.5` and earlier shipped the fork pin `8d2a24c48` (`nighthawk-testnet`), which is not on `breaking-darkfid`.
-
-Moving to upstream dropped the fork's `drk` and SDK patches. Blackhawk now covers them itself:
-
-- **Light-wallet `drk` RPC:** `lwd_rpc_shim` serves the darkfid methods `drk` calls while building transactions (`blockchain.lookup_zkas`, `tx.calculate_fee`, `tx.simulate`, `blockchain.best_fork_next_block_height`, `blockchain.block_target`) on a loopback socket from lightwalletd data. Bootstrap hands that endpoint to `Drk::new` when no darkfid URL is configured. `tx.broadcast` and every other method return "method not found", so darkfid-only paths still fail closed.
-- **Payment memos and coin selection:** `drk_compat::transfer` re-encrypts the recipient notes with the memo before signing. `drk_compat::spendable_token_coins` skips coins whose nullifier is already in the Money SMT.
-- **Dependencies:** Arti is `0.42` (DarkFi's version), `kvdb-overlay` comes from git.dark.fi like DarkFi's, and the vendored `nym-crypto`, `nym-lthash` and `nym-contract-attestation` keep Nym on blake3 1.8.3 while DarkFi uses crates.io blake3 1.8.5+ (see [`vendor/README.md`](../vendor/README.md)). Workspaces that path-depend on `crates/blackhawk` (Desktop `src-tauri`) must copy that `[patch]` section.
-- **DarkIRC mesh:** the BLE mesh ingest cap and admission call live in `darkirc_daemon` on top of `EventGraph::dag_insert_with_blobs`.
+`crates/blackhawk` bundles upstream DarkFi at `third_party/darkfi` (`ad255f5f847e2968ab62e772310e739516bc1614`) as a git submodule.
 
 Sibling Nighthawk workspace layout:
 
@@ -35,7 +22,7 @@ parent/
 
 UnifOMR v2 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2`. Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Trial decryption is the default compact-block scan, not a second OMR scheme.
 
-Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items from the DarkFi `breaking-darkfid` move are tracked in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md). `third_party/darkfi` is the only DarkFi tree; do not vendor a second one.
+Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items tracked for the upcoming DarkFi `breaking-darkfid` merge are in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md); that merge will replace `third_party/darkfi` in one update without vendoring a second DarkFi tree ahead of it.
 
 ## Faster trial decryption
 
@@ -76,13 +63,13 @@ On all eight cores, one 4,096-note window takes 129 ms with the previous batch a
 
 ### DarkFi SDK
 
-The old `nighthawk-testnet` fork pin switched `sapling_ka_agree` to `pasta_curves` GLV, which sped up a single-note `AeadEncryptedNote::decrypt` from 117 µs to 89 µs on the A78. Upstream `breaking-darkfid` does not have that change, so the current pin uses DarkFi's plain `sapling_ka_agree` for single-note decryption. Batched trial decryption above uses `blackhawk-scan` and does not depend on it.
+The pinned DarkFi branch `nighthawk-testnet` also switches `sapling_ka_agree` to `pasta_curves` GLV. That speeds up a single-note `AeadEncryptedNote::decrypt` from 117 µs to 89 µs on the A78. The change is proposed upstream; once DarkFi merges it, the branch carries no cryptography changes.
 
 Run the tests with `cargo test -p blackhawk-scan`.
 
 ## Publishing & consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.6`; light-wallet proto is `2.2.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
+Crate version, `bridge_version()`, and git tag are `v0.4.5`; light-wallet proto is `2.2.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (pure Rust, MIT)
 
@@ -95,12 +82,12 @@ cargo package -p blackhawk-unifomr
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.6" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.5" }
 ```
 
 ### 2. `blackhawk` Rust FFI crate
 
-`publish = false`. The submodule tracks upstream `https://git.dark.fi/darkrenaissance/darkfi.git` branch **`breaking-darkfid`**. Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall`, `sysinfo` and three Nym crates via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
+`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`ad255f5f847e2968ab62e772310e739516bc1614`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 

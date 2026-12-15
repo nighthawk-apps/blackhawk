@@ -36,11 +36,9 @@ pub async fn open_local_drk(
     config: &DrkBootstrapConfig,
     ex: &Arc<Executor<'static>>,
 ) -> Result<(Drk, LwdSeedPlan), String> {
-    // LWD-first: do not bind a hardcoded darkfid RPC. Without a configured
-    // darkfid, drk talks to the in-process lightwalletd shim
-    // (`crate::lwd_rpc_shim`), which serves zkas, fee, simulate and chain
-    // context and refuses `tx.broadcast`, so that path fails closed and never
-    // hits the wrong network (e.g. :18345).
+    // LWD-first: do not bind a hardcoded darkfid RPC. Broadcast falls back to
+    // `drk.broadcast_tx` only when `rpc_client` is Some; leaving it None makes
+    // that path fail closed so we never hit the wrong network (e.g. :18345).
     let darkfid_endpoint = config
         .darkfid_rpc_url
         .as_ref()
@@ -49,17 +47,13 @@ pub async fn open_local_drk(
         .map(|s| url::Url::parse(s).map_err(|e| format!("darkfid_rpc_url: {e}")))
         .transpose()?;
     let has_darkfid = darkfid_endpoint.is_some();
-    let drk_endpoint = match darkfid_endpoint {
-        Some(url) => url,
-        None => crate::lwd_rpc_shim::endpoint().await?,
-    };
 
     let drk = Drk::new(
         parse_network(&config.network),
         config.cache_path.clone(),
         config.wallet_db_path.clone(),
         config.wallet_pass.clone(),
-        Some(drk_endpoint),
+        darkfid_endpoint,
         ex,
         false,
     )

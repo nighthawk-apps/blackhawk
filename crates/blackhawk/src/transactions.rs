@@ -9,6 +9,7 @@ use darkfi::tx::Transaction;
 use darkfi_money_contract::{client::MoneyNote, model::MoneyTransferParamsV1, MoneyFunction};
 use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
 use darkfi_sdk::crypto::keypair::Address;
+use darkfi_sdk::crypto::ContractId;
 use darkfi_sdk::pasta::group::ff::PrimeField;
 use darkfi_serial::{deserialize_async, serialize_async};
 use drk::Drk;
@@ -123,6 +124,17 @@ impl Drop for InFlightBroadcastGuard {
 
 const MAX_SENT_CACHE_ENTRIES: usize = 10_000;
 
+fn zkas_lookup_fallback(contract_id: &ContractId) -> darkfi::Result<Vec<(String, Vec<u8>)>> {
+    let entries =
+        crate::zkas_cache::global_zkas_cache().entries_for_contract(&contract_id.to_string());
+    if entries.is_empty() {
+        return Err(darkfi::Error::Custom(format!(
+            "zkas cache empty for {contract_id}; LookupZkas prefetch required"
+        )));
+    }
+    Ok(entries)
+}
+
 async fn prefetch_money_zkas(lwd: &LightwalletClient) -> Result<(), String> {
     let money_id = MONEY_CONTRACT_ID.to_string();
     prefetch_contract_zkas(lwd, &[&money_id]).await
@@ -134,6 +146,7 @@ pub async fn prefetch_contract_zkas(
     lwd: &LightwalletClient,
     contract_ids: &[&str],
 ) -> Result<(), String> {
+    drk::rpc::set_zkas_lookup_fallback(Some(zkas_lookup_fallback));
     let warmed = crate::zkas_cache::warm_zkas_cache(lwd, contract_ids).await?;
     if warmed == 0 {
         let missing = contract_ids.iter().any(|id| {
@@ -153,8 +166,7 @@ pub async fn prefetch_contract_zkas(
 
 /// Conservative TransferV1+FeeV1 schedule used by estimate (no Halo2 / darkfid).
 /// Matches `drk::money::append_fee_call`: `compute_fee(&FEE_CALL_GAS)` (420_000)
-/// plus `tx.calculate_fee` from [`crate::lwd_rpc_shim`], which returns
-/// `LIGHTWALLET_FEE_OVERESTIMATE_ATOMIC` (5_000_000), so 5_420_000 atomic (0.0542 DRK).
+/// + `LIGHTWALLET_FEE_OVERESTIMATE_ATOMIC` (5_000_000) = 5_420_000 atomic (0.0542 DRK).
 pub const SCHEDULE_TRANSFER_FEE_ATOMIC: i64 = 5_420_000;
 
 /// Clear session caches (call on wallet close / re-bootstrap).
@@ -344,18 +356,18 @@ pub async fn build_transfer(
         .map_err(|e| format!("merkle rebuild for spend: {e}"))?;
     prefetch_money_zkas(lwd).await?;
 
-    let tx = crate::drk_compat::transfer(
-        drk,
-        amount,
-        token,
-        *recipient.public_key(),
-        None,
-        None,
-        false,
-        memo_bytes,
-    )
-    .await
-    .map_err(|e| format!("transfer: {e}"))?;
+    let tx = drk
+        .transfer(
+            amount,
+            token,
+            *recipient.public_key(),
+            None,
+            None,
+            false,
+            memo_bytes,
+        )
+        .await
+        .map_err(|e| format!("transfer: {e}"))?;
     let tx_bytes = serialize_async(&tx).await;
     match omr {
         Some((clue, metadata_enc)) => wrap_envelope(&metadata_enc, &clue, &tx_bytes),
@@ -1125,11 +1137,8 @@ mod tests {
     #[test]
     fn schedule_transfer_fee_matches_append_fee_call() {
         // drk::money::append_fee_call uses compute_fee(&FEE_CALL_GAS) (420_000)
-        // + the lightwalletd RPC shim's fee overestimate (5_000_000) = 5_420_000.
-        assert_eq!(
-            SCHEDULE_TRANSFER_FEE_ATOMIC as u64,
-            420_000 + crate::lwd_rpc_shim::LIGHTWALLET_FEE_OVERESTIMATE_ATOMIC
-        );
+        // + LIGHTWALLET_FEE_OVERESTIMATE_ATOMIC (5_000_000) = 5_420_000.
+        assert_eq!(SCHEDULE_TRANSFER_FEE_ATOMIC, 5_420_000);
     }
 
     #[test]

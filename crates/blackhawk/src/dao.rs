@@ -268,14 +268,14 @@ async fn install_lightwallet_chain_context(
 ) -> Option<crate::lightwallet_client::LightServerInfo> {
     match lwd.get_light_info().await {
         Ok(info) if info.chain_tip_height > 0 && info.block_target > 0 => {
-            crate::lwd_rpc_shim::set_chain_context(
+            drk::rpc::set_chain_context_fallback(
                 Some(info.chain_tip_height.saturating_add(1)),
                 Some(info.block_target),
             );
             Some(info)
         }
         _ => {
-            crate::lwd_rpc_shim::set_chain_context(None, None);
+            drk::rpc::set_chain_context_fallback(None, None);
             None
         }
     }
@@ -440,7 +440,8 @@ async fn check_propose_witnesses(drk: &Drk, dao_name: &str) -> Result<(), String
         .get_money_tree()
         .await
         .map_err(|e| format!("load Money tree: {e}"))?;
-    let coins = crate::drk_compat::spendable_token_coins(drk, &dao.params.dao.gov_token_id)
+    let coins = drk
+        .spendable_token_coins(&dao.params.dao.gov_token_id)
         .await
         .map_err(|e| format!("load governance coins: {e}"))?;
     for coin in coins {
@@ -737,18 +738,18 @@ pub async fn fund_dao(
         .map_err(|e| e.to_string())?;
     let token = resolve_token(drk, token_id_str).await?;
     prepare_dao_spend(drk, lwd).await?;
-    let tx = crate::drk_compat::transfer(
-        drk,
-        amount,
-        token,
-        dao.params.dao.notes_public_key,
-        Some(dao_exec_spend_hook()),
-        Some(dao.bulla().inner()),
-        false,
-        Vec::new(),
-    )
-    .await
-    .map_err(|e| format!("fund dao: {e}"))?;
+    let tx = drk
+        .transfer(
+            amount,
+            token,
+            dao.params.dao.notes_public_key,
+            Some(dao_exec_spend_hook()),
+            Some(dao.bulla().inner()),
+            false,
+            Vec::new(),
+        )
+        .await
+        .map_err(|e| format!("fund dao: {e}"))?;
     broadcast_wallet_tx(drk, &tx, None, lwd).await?;
     Ok(tx.hash().to_string())
 }

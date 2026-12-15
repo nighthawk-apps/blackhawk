@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk"
-version = "0.4.6"
+version = "0.4.5"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT"
@@ -39,10 +39,10 @@ required-features = ["localnet"]
 # X25519MLKEM768 TLS and ML-KEM-768 DM keys, pure Rust (keeps F-Droid builds reproducible).
 blackhawk-pq = { path = "../blackhawk-pq" }
 blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.4" }
-blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.6" }
+blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.5" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
-darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor", "rpc"] }
+darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }
 darkfi-sdk = { path = "../../third_party/darkfi/src/sdk", features = ["async"] }
 darkfi-serial = { path = "../../third_party/darkfi/src/serial" }
 darkfi_money_contract = { path = "../../third_party/darkfi/src/contract/money", features = ["no-entrypoint", "client"] }
@@ -52,10 +52,10 @@ darkirc = { path = "../../third_party/darkfi/bin/darkirc", optional = true }
 
 easy-parallel = "3.3.1"
 semver = "1.0.28"
-kvdb-overlay = { git = "https://git.dark.fi/darkrenaissance/kvdb-overlay", version = "0.1.0" }
+kvdb-overlay = { git = "https://gitlab.com/nighthawk24/kvdb-overlay", rev = "accd2689f42e17d8db05294fbe9c3dac1ef307f4", version = "0.1.0" }
 tracing = "0.1.44"
-arti-client = { version = "0.42.0", default-features = false, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
-tor-rtcompat = { version = "0.42.0", features = ["async-std", "rustls"] }
+arti-client = { version = "0.49.0", default-features = false, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
+tor-rtcompat = { version = "0.49.0", features = ["async-std", "rustls"] }
 bip39 = "2.2.2"
 blake3 = "1.8.3"
 bech32 = "0.11"
@@ -73,7 +73,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
 smol = "2.0.2"
-async-trait = "0.1"
 unicode-normalization = "0.1.24"
 url = "2.5.8"
 zeroize = "1.9"

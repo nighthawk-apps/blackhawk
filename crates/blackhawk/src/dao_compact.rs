@@ -841,7 +841,8 @@ mod tests {
             let mut smt = CacheSmt::new(store, PoseidonFp::new(), &EMPTY_NODES_FP);
             let nf = Nullifier::from(pallas::Base::from(42u64));
             drk.smt_insert(&mut smt, &[nf]).unwrap();
-            smt.store.overlay.0.apply().unwrap();
+            let diff = smt.store.overlay.0.diff(&[]).unwrap();
+            smt.store.overlay.0.apply_diff(&diff).unwrap();
         }
 
         let notes = Keypair::random(&mut OsRng);

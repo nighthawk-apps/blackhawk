@@ -228,7 +228,6 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
     let bootstrap = async {
         TorClient::create_bootstrapped(config)
             .await
-            .map(Arc::new)
             .map_err(|e| format!("Tor bootstrap failed: {e}"))
     };
     futures::pin_mut!(bootstrap);
@@ -277,7 +276,7 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
             None => continue,
         };
 
-        let client = Arc::new(tor_client.isolated_client());
+        let client = tor_client.isolated_client();
         smol::spawn(async move {
             if let Err(e) = handle_socks_conn(stream, client).await {
                 tracing::debug!("arti SOCKS connection closed: {e}");

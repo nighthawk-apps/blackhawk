@@ -242,10 +242,16 @@ pub async fn download_and_apply_checkpoint(
             );
             drk.smt_insert(&mut smt, &nfs)
                 .map_err(|e| format!("Checkpoint SMT insert: {e}"))?;
+            let diff = smt
+                .store
+                .overlay
+                .0
+                .diff(&[])
+                .map_err(|e| format!("Checkpoint SMT diff: {e}"))?;
             smt.store
                 .overlay
                 .0
-                .apply()
+                .apply_diff(&diff)
                 .map_err(|e| format!("Checkpoint SMT apply: {e}"))?;
         }
     }

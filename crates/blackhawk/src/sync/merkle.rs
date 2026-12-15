@@ -59,7 +59,7 @@ pub fn merkle_from_genesis(drk: &drk::Drk) -> bool {
     let Ok(tree) = drk.cache.kvdb.open_tree_default(WALLET_MERKLE_META_TREE) else {
         return false;
     };
-    matches!(tree.get(KEY_MERKLE_FROM_GENESIS), Ok(Some(v)) if v.as_ref() == b"1")
+    matches!(tree.get(KEY_MERKLE_FROM_GENESIS), Ok(Some(v)) if v.as_slice() == b"1")
 }
 
 pub(super) const KEY_MERKLE_TREE_HEIGHT: &[u8] = b"merkle_tree_height";
@@ -75,7 +75,7 @@ pub(crate) fn merkle_tree_height(drk: &drk::Drk) -> Option<u32> {
         .open_tree_default(WALLET_MERKLE_META_TREE)
         .ok()?;
     let raw = tree.get(KEY_MERKLE_TREE_HEIGHT).ok()??;
-    let bytes: [u8; 4] = raw.as_ref().try_into().ok()?;
+    let bytes: [u8; 4] = raw.as_slice().try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
 }
 
@@ -98,7 +98,7 @@ pub(super) fn merkle_rebuild_height(drk: &drk::Drk) -> Option<u32> {
         .open_tree_default(WALLET_MERKLE_META_TREE)
         .ok()?;
     let raw = tree.get(KEY_MERKLE_REBUILD_HEIGHT).ok()??;
-    let bytes: [u8; 4] = raw.as_ref().try_into().ok()?;
+    let bytes: [u8; 4] = raw.as_slice().try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
 }
 
@@ -471,7 +471,7 @@ pub(super) fn persist_received_memo_from_tx_hash(
 pub(crate) fn load_received_memo(drk: &drk::Drk, tx_hash: &str) -> Option<String> {
     let tree = drk.cache.kvdb.open_tree_default(PAYMENT_MEMOS_TREE).ok()?;
     let v = tree.get(tx_hash.as_bytes()).ok()??;
-    let plain = unwrap_payment_meta(v.as_ref()).ok()?;
+    let plain = unwrap_payment_meta(&v).ok()?;
     String::from_utf8(plain)
         .ok()
         .map(|s| s.trim().to_string())
@@ -510,7 +510,7 @@ pub(crate) fn load_sent_recipient(drk: &drk::Drk, tx_hash: &str) -> Option<Strin
         .open_tree_default(PAYMENT_RECIPIENTS_TREE)
         .ok()?;
     let v = tree.get(tx_hash.as_bytes()).ok()??;
-    let plain = unwrap_payment_meta(v.as_ref()).ok()?;
+    let plain = unwrap_payment_meta(&v).ok()?;
     String::from_utf8(plain)
         .ok()
         .map(|s| s.trim().to_string())

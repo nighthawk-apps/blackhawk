@@ -1,1 +1,0 @@
-- Single-note `AeadEncryptedNote::decrypt` uses upstream DarkFi's `sapling_ka_agree` again (the fork's GLV variant is not on `breaking-darkfid`). Batched trial decryption in `blackhawk-scan` is unchanged.

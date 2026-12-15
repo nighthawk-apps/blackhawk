@@ -845,11 +845,17 @@ pub(super) fn open_money_smt(drk: &drk::Drk) -> Result<drk::cache::CacheSmt, Str
 }
 
 pub(super) fn commit_money_smt(money_smt: &mut drk::cache::CacheSmt) -> Result<(), String> {
+    let diff = money_smt
+        .store
+        .overlay
+        .0
+        .diff(&[])
+        .map_err(|e| format!("Failed to diff Money SMT: {e}"))?;
     money_smt
         .store
         .overlay
         .0
-        .apply()
+        .apply_diff(&diff)
         .map_err(|e| format!("Failed to persist Money SMT: {e}"))?;
     Ok(())
 }
