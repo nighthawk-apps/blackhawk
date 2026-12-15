@@ -1,1 +1,2 @@
 - Strict UnifOMR sync registers the wallet's clue keys even when the wallet is already at the chain tip. It used to return early first, so a caught-up wallet stayed unregistered until the next block and UnifOMR senders could not find its clue key.
+- Strict sync now fails closed on the caught-up path too: a server with OMR disabled or a scheme other than `unifomr-v2` is an error, and so is any payment address whose clue key did not register (before, one success was enough). Addresses that did register stay cached, so a retry only re-sends the rest.

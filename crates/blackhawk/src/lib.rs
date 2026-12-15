@@ -1,7 +1,7 @@
 #![allow(clippy::large_const_arrays)]
 //! Blackhawk: Nighthawk's UniFFI and C-ABI core to DarkFi (`libblackhawk`).
 //!
-//! Links vendored `third_party/darkfi` (`b87318e80`).
+//! Links vendored `third_party/darkfi` (`679d20f54`).
 
 #[cfg(all(feature = "nym-android", target_os = "android"))]
 mod android_tls;

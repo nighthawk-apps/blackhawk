@@ -554,6 +554,18 @@ async fn register_strict_clue_keys(
             Err(e) => last_err = Some(e),
         }
     }
+    // Fail on any miss, like Moonshine: a sender paying an unregistered
+    // address gets a decoy clue key and strict sync never sees the payment.
+    // Addresses that did register stay cached, so a retry only re-sends the rest.
+    if let Some(detail) = last_err {
+        return Err(format!(
+            "RegisterCluePublicKey failed for {} of {} payment addresses ({detail}). \
+             Sender GetCluePublicKey would return a decoy PK for them — ensure \
+             lightwalletd supports UnifOMR and retry sync.",
+            recipient_pubkeys.len() - registered,
+            recipient_pubkeys.len()
+        ));
+    }
     if registered > 0 {
         sync_engine.set_status_message(&format!(
             "UnifOMR clue public key registered ({registered} addresses)"
@@ -561,19 +573,6 @@ async fn register_strict_clue_keys(
         tracing::debug!(
             target: "wallet-sync",
             "Registered UnifOMR clue public key for {registered} payment pubkeys"
-        );
-    } else {
-        let detail = last_err.unwrap_or_else(|| "unknown error".into());
-        return Err(format!(
-            "RegisterCluePublicKey failed for all payment addresses ({detail}). \
-             Sender GetCluePublicKey would return a decoy PK — ensure lightwalletd \
-             supports UnifOMR and retry sync."
-        ));
-    }
-    if let Some(e) = last_err {
-        tracing::warn!(
-            target: "wallet-sync",
-            "RegisterCluePublicKey failed for some addresses: {e}"
         );
     }
     Ok(())
@@ -638,19 +637,32 @@ pub(super) async fn try_omr_sync(
 
     if scanned >= tip {
         if sync_engine.strict_omr_only() {
+            // Fail closed exactly like the scanning path below: strict mode
+            // with no usable UnifOMR server is an error, not "caught up".
             let caps = client.get_omr_capabilities().await?;
-            if caps.enabled && caps.scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
-                register_strict_clue_keys(
-                    client,
-                    sync_engine,
-                    omr_network.to_byte(),
-                    &recipient_pubkeys,
-                    &addr_rows,
-                    &default_secret,
-                    &hd_secrets,
-                )
-                .await?;
+            if !caps.enabled {
+                return Err("OMR reported as disabled by server".to_string());
             }
+            if caps.scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+                return Err(format!(
+                    "Unsupported OMR scheme from server: {} (expected {})",
+                    caps.scheme,
+                    blackhawk_unifomr::UNIFOMR_SCHEME_NAME
+                ));
+            }
+            let limit = recipient_pubkeys
+                .len()
+                .min(crate::omr::MAX_OMR_DETECT_PUBKEYS);
+            register_strict_clue_keys(
+                client,
+                sync_engine,
+                omr_network.to_byte(),
+                &recipient_pubkeys[..limit],
+                &addr_rows,
+                &default_secret,
+                &hd_secrets,
+            )
+            .await?;
         }
         ensure_merkle_caught_up(drk, client, scanned, tip.saturating_add(1), tip).await?;
         {
