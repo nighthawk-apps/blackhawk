@@ -1,1 +1,0 @@
-- A DAO transfer proposal whose broadcast timed out, lost its connection, or was accepted but not seen in the lightwalletd mempool keeps its local record, so it is still tracked if it lands on chain.

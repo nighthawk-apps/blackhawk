@@ -4,7 +4,7 @@ Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, 
 
 ## Workspace layout
 
-`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule: [`nighthawk24/darkfi`](https://github.com/nighthawk24/darkfi) branch `nighthawk-testnet` at `679d20f54`.
+`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule: [`nighthawk24/darkfi`](https://github.com/nighthawk24/darkfi) branch `nighthawk-testnet` at `4567ceb9b`.
 
 ### DarkFi upstream policy
 
@@ -91,7 +91,7 @@ blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag =
 
 ### 2. `blackhawk` Rust FFI crate
 
-`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`nighthawk-testnet`, `679d20f54`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
+`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`nighthawk-testnet`, `4567ceb9b`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 

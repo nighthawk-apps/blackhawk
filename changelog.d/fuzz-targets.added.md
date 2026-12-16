@@ -1,1 +1,0 @@
-- `fuzz/` holds libFuzzer targets for call-signaling frames, contact cards and NHIDs, `NHDR1:` ratchet frames, UnifOMR clues and detection keys. Run them with `scripts/fuzz.sh`.

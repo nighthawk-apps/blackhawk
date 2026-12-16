@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.4.6 (2026-12-16)
+
+### Security
+
+- Bump `ecdsa` 0.17.0 -> 0.17.1 (RUSTSEC-2026-0675, P-521 prehash nonce reuse; pulled in by `str0m` for blackhawk-rtc) and `serde` 1.0.229 -> 1.0.230 (yanked).
+- `NHDR1:` plaintexts with a spare block of padding are rejected: every plaintext now has exactly one valid padded form.
+- UnifOMR Round 2 no longer pads a transaction's outputs with empty placeholders, which made block validation reject every match whose `output_index` was above 0. Rebuilt blocks hold only the retrieved outputs, and the client refuses a repeated output or coin, two block or parent hashes for one height, or an entry whose height is not its digest slot's height.
+- `PirMessage` caps `output_index` at `MAX_PIR_OUTPUT_INDEX` (4096), and `decode_messages` returns an error instead of panicking on a slot outside the window. `FetchPirMessages` streams are capped per chunk (one ciphertext per query stripe, at most `MAX_PIR_RESPONSE_CIPHERTEXT_BYTES` each) before anything is decoded.
+- Proto: `OmrDigestResponse.window_end_hash` and `PirMessagesRequest.expected_end_hash` bind Round 2 to the chain Round 1 read; lightwalletd answers `ABORTED` after a reorg between the rounds. Multi-key digests must agree on `slot_heights`, `complete` and `window_end_hash`, or the window is refused.
+- `GetClueKeyBucket` responses are refused above `MAX_CLUE_BUCKET_ENTRIES` (1024) entries, or with a duplicate payment key, `key_version` 0, a misfiled entry, or a malformed clue key. `GetClueKeyBucket` and `RegisterCluePublicKey` are removed from the Bluetooth mesh allow-list.
+
+### Added
+
+- Fuzz targets for TURN packet handling (`turn_handle_packet`), H.264 RTP depacketizing (`h264_depacketizer`) and Round-2 PIR entries (`pir_message_decode`). `blackhawk-rtc` gains a `fuzzing` feature that exposes the drivers.
+- `scripts/fuzz.sh` sets `-max_len` per target (32 MiB for `unifomr_detection_key`, 4 MiB for `h264_depacketizer`), with a `FUZZ_MAX_LEN` override. `nhdr_decrypt` takes arbitrary binary input and builds its session once.
+
+### Changed
+
+- CI formats, lints (`clippy -D warnings`) and tests all six workspace crates, and blackhawk again with `darkirc,nym`, after compiling DarkFi's RLN zkas proofs. It also runs `cargo deny --locked --all-features check advisories sources`.
+- `deny.toml` drops ten advisory ignores that no longer match the dependency tree and states the real source of `RUSTSEC-2026-0459`: blackhawk's own `rusqlite 0.37` (`libsqlite3-sys 0.35.0`).
+- Pin DarkFi back to the `nighthawk24/darkfi` `nighthawk-testnet` fork, now at `4567ceb9b`: upstream `master` `0cd5c5d66` merged on top of the Nighthawk patches, with `serde` 1.0.230 in DarkFi's lockfile (1.0.229 is yanked). This reverts the move to upstream `breaking-darkfid` `96b4cad89`, which uses a different genesis, does not sync the live testnet, and lacks the iOS build fixes (no jemalloc, no `proc_pid_rusage` on iOS). The `lwd_rpc_shim` and `drk_compat` workarounds and the vendored Nym blake3 split go away with it.
+
+### Fixed
+
+- A DAO transfer proposal whose broadcast timed out, lost its connection, or was accepted but not seen in the lightwalletd mempool keeps its local record, so it is still tracked if it lands on chain.
+- Delivery acknowledgements wait until the DAG is synced and a peer is connected. Acks for DMs replayed from the local cache before peer connect no longer advance the ratchet on events no peer receives.
+- Outgoing `NHACK1:` acknowledgements are no longer kept in the 256-entry sent-message echo cache, where a burst of them could evict the plaintexts of sent DMs.
+- Double Ratchet session files are now named `nh_ratchet_v3_<id>.enc`, so a state file left by an earlier header version can no longer wedge a contact's DMs at the same `dm_epoch`.
+- Strict UnifOMR sync registers the wallet's clue keys even when the wallet is already at the chain tip. It used to return early first, so a caught-up wallet stayed unregistered until the next block and UnifOMR senders could not find its clue key.
+- Strict sync now fails closed on the caught-up path too: a server with OMR disabled or a scheme other than `unifomr-v2` is an error, and so is any payment address whose clue key did not register (before, one success was enough). Addresses that did register stay cached, so a retry only re-sends the rest.
+
+### Dependencies
+
+- Refresh the lockfile to the newest semver-compatible crates (76 packages), including `ml-kem` 0.3.8, `ml-dsa` 0.1.3, `hyper` 1.13.1, `aws-lc-rs` 1.20.0, and `chrono` 0.4.46. No major-version upgrades.
+- Move `blackhawk-unifomr`, `blackhawk-scan`, `blackhawk-rtc`, and `blackhawk-rtc-ffi` to 0.4.6 with `blackhawk`, and `blackhawk-pq` to 0.1.1.
+- `rustls` 0.23.49: a rustls server now ranks P-384 above X25519 whatever its configured order. Blackhawk is a TLS client only, so the X25519MLKEM768 + X25519 shares it sends are unchanged; the `blackhawk-pq` test that stands in for an X25519-first server now gives that rustls server groups of equal rank.
+
+## 0.4.5 (2026-12-11)
+
+### Security
+
+- UnifOMR (proto `3.0.0`): senders look the recipient up by directory bucket (`clue_key_bucket`) and verify the recipient's own ownership proof, instead of trusting a server attestation that decoys also passed. Round 2 is fixed-shape message PIR (`message_queries` / `decode_messages`, `PIR_MESSAGE_LIMBS` = 568): one request of the same size whether or not anything matched. The directory attestation pin store, decoy keys and height-indexed PIR are removed.
+
+### Added
+
+- Add `blackhawk-scan`, batched trial decryption of DarkFi `AeadEncryptedNote`s. One wallet secret meets a whole window of ephemeral keys through Zakura's same-scalar GLV ladder, with a one-time self-check that falls back to upstream `pasta_curves` GLV. Key derivation and ChaCha20-Poly1305 match DarkFi byte for byte. Moonshine depends on it too.
+- DMs to Nighthawk contacts are acknowledged end to end. `send_chat_message` returns a delivery id, or `""` for channels, stock darkirc contacts and call frames. The new `on_delivered(channel, message_id)` callback fires when the contact has the message. `resend_chat_message` resends a queued message under its original id, and `dm_retry_delay_secs(attempt)` is the shared retry schedule: 30 s backing off to hourly, then failed after a week. Every copy reaches the app as event id `nhmsg:<id>`, so resends and replays show as one message.
+- `fuzz/` holds libFuzzer targets for call-signaling frames, contact cards and NHIDs, `NHDR1:` ratchet frames, UnifOMR clues and detection keys. Run them with `scripts/fuzz.sh`.
+- TLS to lightwalletd and to TURN servers (`turns:`) offers the post-quantum hybrid `X25519MLKEM768` first, and falls back to X25519 with no extra round trip when the server lacks it. The new `blackhawk-pq` crate builds it in pure Rust on `*ring*` (RustCrypto `ml-kem`), so builds stay reproducible for F-Droid: no `aws-lc-rs`. For the server side, enable it in nginx with `ssl_ecdh_curve X25519MLKEM768:X25519;` on OpenSSL 3.5 or newer. The Tor and Nym TLS stacks keep their standard ClientHello.
+- Extended `blackhawk-rtc` README, an API guide (`docs/blackhawk-rtc-api.md`) for identity, DarkIRC DMs and calls, and a plan for a Communications SDK and daemon that third-party apps and AI agents can use without the Nighthawk app (`docs/comm-sdk-plan.md`).
+- Calls can reach the TURN relay over TCP or TLS through the local Tor or Nym SOCKS5 proxy (`RtcEngineConfig.relay_socks_port`), so the relay operator sees the proxy's exit instead of the device's IP. The TURN hostname is resolved by the proxy, each call gets its own Arti circuit, and a dropped stream is redialled. The mode requires relay-only calls and a `turns:` or `?transport=tcp` server. It is optional because it adds latency, most on Nym.
+- CI runs `cargo fmt`, `clippy -D warnings` and the tests for `blackhawk-scan`, with and without the `aarch64-asm` feature, on x86_64 and ARM64 runners. The build scripts no longer pass the old-style `uniffi.toml` as `--config`; uniffi reads it from the crate root.
+
+### Changed
+
+- Wallet, DAO and token operations take one pooled, pinned `LightwalletClient` from the sync engine instead of a lightwalletd URL plus a single TLS pin, so pin rotation now covers transaction and DAO traffic.
+- Transfers and DAO or token transactions share one broadcast path: reserve inputs, send, check the hash, and confirm in the mempool.
+- `DarkfiWalletHandle` FFI methods share read and write lock helpers instead of repeating their own `block_on` wrappers.
+- `LightwalletClient` constructors share one builder, and the client exposes its normalized `endpoint()`. Directory attestation pins are keyed by that endpoint on both the sync and send paths.
+- Trial decryption prepares each window's ephemeral keys once and reuses them for every wallet secret. On a Volla Phone Quintus Cortex-A78 core a note now costs 37 us instead of 107 us, and a 4096-note window on all eight cores takes about 50 ms instead of 129 ms.
+- Nighthawk Double Ratchet DMs (`NHDR1:`) now use header version 2. Every plaintext is zero-filled to 546 bytes: a 2-byte length, the 512-byte DarkIRC message cap and room for the delivery envelope. Text messages and call frames therefore all have the same size on the wire, and observers can no longer tell message length or spot call setup by size. Version 1 frames are rejected, so peers must upgrade together.
+- Decode notes in parallel when a window holds more than one 48-note chunk; decoding decompresses each ephemeral key and was the slowest sequential step left. The Zakura self-check now covers batch sizes 1, 16 and 40, one in each of its three internal paths.
+- DMs between Nighthawk contacts are post-quantum. Contact cards carry a signed ML-KEM-768 public key (`q`, capability `pq`, signature domain `nighthawk-card-v2`), derived from the DM secret. The `NHDR1` ratchet (version 3) starts from a hybrid ML-KEM-768 + X25519 secret: each side's encapsulation keys its first send chain, and the initiator's keys the root. The ML-KEM ciphertext rides on early messages until the contact has it. `register_dm_contact` now takes the contact's ML-KEM key, `None` meaning a stock DarkIRC contact with plain saltbox DMs; `register_dm_contact_ex` and the `ratchet_capable` auto-upgrade are gone.
+- `LiveCallSession` (`CallEngine`) holds up to 32 ICE candidates that arrive before their offer and applies them when it lands. Apps no longer need their own early-candidate buffer.
+
+### Removed
+
+- Dead code the compiler flagged once its `allow(dead_code)` markers were removed: the single-block compact-block apply path, `update_coin_leaf`, `append_note_commitments`, `json_escape`, unused mesh constants and `new_corr_id`. In-progress mesh bulk-transfer and lightwalletd-splice code is marked with `expect(dead_code)` and a reason, so the marker fails the build once the code is used. `sync/block_apply.rs` is now `sync/pir_fetch.rs`, which is all it still holds.
+- `DarkfiWalletHandle::refresh_now` (FFI). Use `sync_snapshot`, which it only forwarded to.
+- The unreachable darkfid broadcast fallback for DAO and token transactions. Broadcasts always go through lightwalletd.
+- The unused lightwalletd URL and pin parameters of `estimate_transfer_fee`. It now checks that the token resolves.
+- Remove pre-release compatibility paths: the plaintext DarkIRC DM contact bundle loader, the outgoing-echo file purge, and plaintext rows in the compact-block cache and payment metadata. The cache key is now required, and a plaintext row is an error.
+- The `Vp8` video codec variant in `blackhawk-rtc` and `RtcVideoCodec` (FFI). The engine rejected every VP8 frame; H.264 is the only negotiated codec.
+- The duplicate `SIGNALING_PREFIX` constant; it is now a re-export of `signaling::PREFIX`.
+
+### Fixed
+
+- Importing a DAO that is already on chain now confirms it right away. Before, its card waited for the network until the next DAO action. A proposal whose transaction fails to build or broadcast is removed again, so no ghost proposal is left waiting for the network.
+- Proposing from a DAO no longer panics with `PositionNotMarked` after a full-scan restore. Sync never kept the DAO trees whole, so DAO propose, vote and exec now rebuild the DAO and proposal trees from lightwalletd first. Proposing now returns an error, not a panic, if a DAO or governance-coin witness is missing.
+- Voting on a DAO proposal now proves against the Money tree and nullifier snapshot the chain recorded. That snapshot is taken when the propose call runs, not at the end of its block, and a full-scan restore did not keep it at all. Before voting, blackhawk rebuilds it from lightwalletd. It fetches the proposal's block through a padded range, so the server can't tell which block holds the proposal.
+- Send the standard `application/grpc` content type again. Cloudflare now ends `application/grpc; charset=utf-8` streams without trailers, so every call to `testnet.lightwalletd.com` failed with "missing grpc-status trailer": iOS wallet creation waited on the chain tip until it timed out, and Android sync failed.
+
+### Dependencies
+
+- Move Tor to Arti 0.49 and pin DarkFi to `nighthawk-testnet` `8d2a24c48`. That fork commit ports DarkFi to Arti 0.49: stream ports are now `NonZero<u16>`.
+- Add `zakura-pasta-curves` `=5.4.0` (MIT OR Apache-2.0) for key agreement only, with its AArch64 field assembly, and enable the `glv` feature of `pasta_curves` `0.5.2`. The `blackhawk` MSRV rises to 1.97.
+- Pin DarkFi to `nighthawk-testnet` `ad255f5f8`: `sapling_ka_agree` uses GLV, and the fork's batched key agreement patch is gone.
+
 ## 0.4.3 (2026-12-05)
 
 ### Added

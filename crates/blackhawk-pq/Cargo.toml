@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk-pq"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Post-quantum building blocks for Nighthawk: ML-KEM-768 DM keys and an X25519MLKEM768 rustls key exchange on ring, all pure Rust."

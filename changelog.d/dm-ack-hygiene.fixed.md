@@ -1,2 +1,0 @@
-- Delivery acknowledgements wait until the DAG is synced and a peer is connected. Acks for DMs replayed from the local cache before peer connect no longer advance the ratchet on events no peer receives.
-- Outgoing `NHACK1:` acknowledgements are no longer kept in the 256-entry sent-message echo cache, where a burst of them could evict the plaintexts of sent DMs.

@@ -1,1 +1,0 @@
-- `NHDR1:` plaintexts with a spare block of padding are rejected: every plaintext now has exactly one valid padded form.

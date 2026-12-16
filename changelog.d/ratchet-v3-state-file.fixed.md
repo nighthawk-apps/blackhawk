@@ -1,1 +1,0 @@
-- Double Ratchet session files are now named `nh_ratchet_v3_<id>.enc`, so a state file left by an earlier header version can no longer wedge a contact's DMs at the same `dm_epoch`.
