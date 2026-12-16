@@ -231,12 +231,16 @@ mod tests {
         );
     }
 
-    /// nginx/OpenSSL-style preference: X25519 first. The free X25519 share means
-    /// no HelloRetryRequest.
+    /// A classical server whose best shared group is X25519 (nginx/OpenSSL list
+    /// it first). The free X25519 share means no HelloRetryRequest.
+    ///
+    /// The stand-in server is rustls, which since 0.23.49 ranks P-384 above
+    /// X25519 whatever order it is configured with, so it is given only groups
+    /// of equal rank to keep X25519 as its choice.
     #[test]
     fn classical_server_falls_back_to_x25519_without_a_retry() {
-        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
-        let server = classical(vec![X25519, SECP256R1, SECP384R1]);
+        use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+        let server = classical(vec![X25519, SECP256R1]);
         assert_eq!(handshake(server), (NamedGroup::X25519, 2));
     }
 
