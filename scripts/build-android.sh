@@ -270,10 +270,11 @@ if [[ "${SKIP_UNIFFI_BINDGEN:-0}" != "1" && "${FDROID_BUILD:-0}" != "1" ]]; then
       --no-format
   )
 
-  # UniFFI 0.32 can fuse `}` with the next top-level `fun` (e.g. `} fun bridgePing`).
+  # UniFFI 0.32 can fuse `}` or a `typealias` with the next top-level `fun`
+  # (e.g. `} fun bridgePing`, `public typealias FfiConverterTypeSecretString = FfiConverterString fun ...`).
   KT_GEN="$ROOT/darkfi-android-sdk/src/main/java/com/nighthawkapps/lib/uniffi/blackhawk/blackhawk.kt"
   if [[ -f "$KT_GEN" ]]; then
-    perl -i -pe 's/^\} fun `/}\n\nfun `/g' "$KT_GEN"
+    perl -i -pe 's/^(\}|public typealias \S+ = \S+) fun `/$1\n\nfun `/g' "$KT_GEN"
   fi
 else
   echo "Skipping UniFFI Kotlin bindgen (FDROID_BUILD/SKIP_UNIFFI_BINDGEN set; using committed bindings)."

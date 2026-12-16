@@ -178,6 +178,16 @@ impl DigestWindow {
     ) -> Result<Self, String> {
         let slot_heights = crate::unifomr::unpack_slot_heights(&digest.slot_heights)?;
         crate::unifomr::validate_slot_heights(&slot_heights, padded_start, padded_end)?;
+        // lightwalletd sends the 32-byte end hash for every window that has messages. Without
+        // it Round 2 would send an empty `expected_end_hash`, which the server reads as "skip
+        // the reorg check", so a stripped hash is refused. An empty window binds nothing.
+        if !slot_heights.is_empty() && digest.window_end_hash.is_none() {
+            return Err(format!(
+                "UnifOMR digest lists {} messages but has no window_end_hash; \
+                 refusing an unbound Round 2",
+                slot_heights.len()
+            ));
+        }
         Ok(Self {
             slot_heights,
             complete: digest.complete,

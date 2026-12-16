@@ -1,0 +1,1 @@
+- The Android bindgen scripts also split a `typealias` that UniFFI fuses with the next top-level `fun` onto its own line.

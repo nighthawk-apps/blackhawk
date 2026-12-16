@@ -225,7 +225,7 @@ if [[ "${SKIP_UNIFFI_BINDGEN:-0}" != "1" && "${FDROID_BUILD:-0}" != "1" ]]; then
   )
   KT_GEN="$ROOT/darkfi-android-sdk/src/main/java/com/nighthawkapps/lib/uniffi/blackhawk_rtc/blackhawk_rtc.kt"
   if [[ -f "$KT_GEN" ]]; then
-    perl -i -pe 's/^\} fun `/}\n\nfun `/g' "$KT_GEN"
+    perl -i -pe 's/^(\}|public typealias \S+ = \S+) fun `/$1\n\nfun `/g' "$KT_GEN"
   fi
 fi
 

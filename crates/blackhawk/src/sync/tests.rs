@@ -1066,6 +1066,30 @@ fn digest_window(slot_heights: &[u32], complete: bool, end_hash: Option<[u8; 32]
 }
 
 #[test]
+fn digest_with_messages_must_carry_window_end_hash() {
+    let packed: Vec<u8> = [100u32, 100, 103]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let digest = |slot_heights: Vec<u8>, window_end_hash| crate::lightwallet_client::OmrDigest {
+        encrypted_digest: Vec::new(),
+        slot_heights,
+        complete: true,
+        window_end_hash,
+    };
+
+    let err = DigestWindow::from_digest(&digest(packed.clone(), None), 100, 110).unwrap_err();
+    assert!(err.contains("no window_end_hash"), "{err}");
+
+    let bound = DigestWindow::from_digest(&digest(packed, Some([1; 32])), 100, 110).unwrap();
+    assert_eq!(bound.end_hash, Some([1; 32]));
+
+    // An empty window has nothing for Round 2 to bind.
+    let empty = DigestWindow::from_digest(&digest(Vec::new(), None), 100, 110).unwrap();
+    assert_eq!(empty.end_hash, None);
+}
+
+#[test]
 fn multi_key_digests_must_share_one_window() {
     let base = digest_window(&[100, 100, 103], true, Some([1; 32]));
     let mut seen = None;
