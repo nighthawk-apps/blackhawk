@@ -37,6 +37,8 @@ if [ ! -f "$DARKFI_PROOF_DIR/rlnv2-diff-register.zk.bin" ]; then
   elif [ -d "$BLACKHAWK_ROOT/third_party/darkfi" ]; then
     (
       cd "$BLACKHAWK_ROOT/third_party/darkfi"
+      # CARGO_TARGET_DIR points at the iOS tree; zkas must land in ./target.
+      unset CARGO_TARGET_DIR
       cargo build --release -p zkas
       for zk in src/event_graph/proof/*.zk; do
         ./target/release/zkas "$zk" -o "${zk}.bin"
