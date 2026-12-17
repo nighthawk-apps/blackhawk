@@ -1,1 +1,0 @@
-- `scripts/build-ios.sh` builds `zkas` in DarkFi's own `target/` when it has to compile the event-graph proofs. It used to build into the iOS tree's `CARGO_TARGET_DIR` and then fail to find `./target/release/zkas`.

@@ -1,1 +1,0 @@
-- UnifOMR sync refuses a Round-1 digest that lists messages but has no `window_end_hash`. Without the hash, Round 2 sent an empty `expected_end_hash`, which lightwalletd reads as "skip the reorg check". Moonshine already refused this.

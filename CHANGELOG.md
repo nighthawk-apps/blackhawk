@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.7 (2026-12-17)
+
+### Security
+
+- UnifOMR sync refuses a Round-1 digest that lists messages but has no `window_end_hash`. Without the hash, Round 2 sent an empty `expected_end_hash`, which lightwalletd reads as "skip the reorg check". Moonshine already refused this.
+
+### Fixed
+
+- The Android bindgen scripts also split a `typealias` that UniFFI fuses with the next top-level `fun` onto its own line.
+- `scripts/build-ios.sh` builds `zkas` in DarkFi's own `target/` when it has to compile the event-graph proofs. It used to build into the iOS tree's `CARGO_TARGET_DIR` and then fail to find `./target/release/zkas`.
+
 ## 0.4.6 (2026-12-16)
 
 ### Security
