@@ -2,7 +2,7 @@
 
 **Nighthawk's FFI and cryptography core for DarkFi** — standalone Rust workspace providing UniFFI bindings (Kotlin / Swift), C ABI, and pure-Rust UnifOMR v2 shared across Nighthawk Android, iOS, Desktop, Moonshine, and `darkfi-lightwalletd`.
 
-**v0.4.7** · Light-wallet proto `3.0.0` · DarkFi pin `4567ceb9b` (`nighthawk24/darkfi` `nighthawk-testnet` = upstream `master` + Nighthawk patches) · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
+**v0.4.8** · Light-wallet proto `3.0.0` · DarkFi pin `4567ceb9b` (`nighthawk24/darkfi` `nighthawk-testnet` = upstream `master` + Nighthawk patches) · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
 
 ## Crates
 
@@ -15,7 +15,7 @@
 
 ## Faster trial decryption
 
-Sync trial-decrypts every note in a window with one viewing key. `blackhawk-scan` does that key agreement with Zakura's curve library, [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) 5.4.0 ([write-up](https://zakura.com/engineering/key-agreement/)). It multiplies many points by the same scalar in one shared ladder and uses AArch64 assembly on Android, iOS, macOS and Linux arm64.
+Sync trial-decrypts every note in a window with one viewing key. `blackhawk-scan` does that key agreement with Zakura's curve library, [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) 7.0.0 ([write-up](https://zakura.com/engineering/key-agreement/)). It multiplies many points by the same scalar in one shared ladder and uses AArch64 assembly on Android, iOS, macOS and Linux arm64.
 
 On a Volla Phone Quintus, one Cortex-A78 core opens a note in 37 µs instead of 107 µs. A 4,096-note window on all eight cores takes 50 ms instead of 129 ms. On first use, a self-check compares Zakura with upstream `pasta_curves`; if they ever disagree, the crate switches to upstream GLV. The results are byte-identical either way. Android, iOS, desktop and Moonshine all use it. See the [extended README](docs/readme-extended.md#faster-trial-decryption) for details.
 
@@ -47,6 +47,7 @@ cargo test -p blackhawk --lib --features darkirc,nym
 ## Documentation
 
 - [Extended README](docs/readme-extended.md) — workspace layout, faster trial decryption with Zakura, publishing/consuming details, UnifOMR v2 policy, and security highlights
+- [Agent transact guide](docs/agent-transact.md) — connect, sync, receive, send, and confirm DarkFi transactions via `blackhawk` and public lightwalletd
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 - [UnifOMR v2 wire format](crates/blackhawk-unifomr/WIRE.md)

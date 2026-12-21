@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk-scan"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT"
@@ -23,7 +23,7 @@ pasta_curves = { version = "0.5.2", features = ["glv"] }
 # The Eisenstein batch-affine ladder from Zakura's pasta_curves fork. It is a
 # separate package, used only for key agreement and bridged through canonical
 # encodings; consensus code keeps upstream pasta_curves.
-zpasta = { package = "zakura-pasta-curves", version = "=5.4.0", default-features = false, features = ["glv"] }
+zpasta = { package = "zakura-pasta-curves", version = "=7.0.0", default-features = false, features = ["glv"] }
 
 [dev-dependencies]
 darkfi-sdk = { path = "../../third_party/darkfi/src/sdk" }

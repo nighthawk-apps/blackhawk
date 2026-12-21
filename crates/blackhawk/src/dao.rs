@@ -11,7 +11,7 @@ use drk::Drk;
 use crate::lightwallet_client::LightwalletClient;
 use crate::transactions::{
     network_byte, parse_recipient, resolve_outgoing_omr_clue, resolve_token, send_may_have_landed,
-    send_reserved_and_confirm, MEMPOOL_UNCONFIRMED,
+    send_reserved_and_confirm, HASH_MISMATCH, MEMPOOL_UNCONFIRMED,
 };
 use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary};
 
@@ -252,9 +252,12 @@ async fn broadcast_wallet_tx(
         ),
     )
     .await?;
-    drk.put_tx_history_record(tx, "Broadcasted", None)
-        .await
-        .map_err(|e| format!("put_tx_history_record: {e}"))?;
+    // The network has the transaction now. A failed local write must not be
+    // reported as a failed send: the caller would retry it, or delete the
+    // proposal it just put on chain.
+    if let Err(e) = drk.put_tx_history_record(tx, "Broadcasted", None).await {
+        tracing::warn!(target: "wallet-tx", "broadcast not recorded in history: {e}");
+    }
     if let Err(e) = crate::sync::remember_own_outputs_from_tx(drk, tx).await {
         tracing::warn!(target: "wallet-tx", "own fee notes not recorded yet: {e}");
     }
@@ -331,7 +334,7 @@ pub async fn propose_transfer(
         // Never broadcast: drop the local record so no ghost proposal waits
         // for the network. A send that may have landed keeps it, so the
         // proposal is still tracked if it confirms.
-        if proposal_send_may_have_landed(&e) {
+        if dao_send_may_have_landed(&e) {
             tracing::warn!(target: "wallet-dao", "proposal send outcome unknown; keeping the local record");
         } else if let Err(remove) = remove_unsent_proposal(drk, &proposal_bulla).await {
             tracing::warn!(target: "wallet-dao", "remove unsent proposal failed: {remove}");
@@ -342,11 +345,12 @@ pub async fn propose_transfer(
     Ok(base_to_b58(proposal_bulla.inner()))
 }
 
-/// Whether a failed propose broadcast may still put the proposal on chain:
+/// Whether a failed DAO mint or propose broadcast may still land on chain:
 /// a timeout or dropped connection on SendTransaction, or a transaction
-/// lightwalletd accepted but did not show in its mempool.
-fn proposal_send_may_have_landed(err: &str) -> bool {
-    send_may_have_landed(err) || err.contains(MEMPOOL_UNCONFIRMED)
+/// lightwalletd accepted but answered with another hash for, or did not show
+/// in its mempool.
+fn dao_send_may_have_landed(err: &str) -> bool {
+    send_may_have_landed(err) || err.contains(MEMPOOL_UNCONFIRMED) || err.contains(HASH_MISMATCH)
 }
 
 /// Vote on a DAO proposal (yes/no with full governance token weight).
@@ -724,9 +728,12 @@ pub async fn create_dao(
     }
     .await;
     if let Err(e) = minted {
-        // Not on chain: drop the record so the name can be used again.
+        // Never broadcast: drop the record so the name can be used again. A mint
+        // that may have landed keeps it: the record holds the DAO's only keys.
         let mut output = Vec::new();
-        if let Err(_remove) = drk.remove_dao(name, &mut output).await {
+        if dao_send_may_have_landed(&e) {
+            tracing::warn!(target: "wallet-dao", "DAO mint outcome unknown; keeping the local record");
+        } else if let Err(_remove) = drk.remove_dao(name, &mut output).await {
             tracing::warn!(target: "wallet-dao", "remove unminted DAO failed");
         }
         return Err(e);
@@ -987,14 +994,53 @@ mod tests {
             "Transaction was not confirmed in lightwalletd mempool (transaction not present \
              in lightwalletd mempool). Inputs stay reserved as PendingBroadcast",
         ] {
-            assert!(proposal_send_may_have_landed(err), "{err}");
+            assert!(dao_send_may_have_landed(err), "{err}");
         }
         // Refused before broadcast, or never sent: remove it.
         for err in [
             "SendTransaction via lightwalletd failed (SendTransaction pre-broadcast server busy)",
             "dao_transfer_proposal_tx: insufficient funds for fee",
         ] {
-            assert!(!proposal_send_may_have_landed(err), "{err}");
+            assert!(!dao_send_may_have_landed(err), "{err}");
         }
+    }
+
+    /// lightwalletd took the transaction but answered with another hash. The
+    /// inputs stay reserved, and the caller must not treat it as never sent.
+    #[test]
+    fn a_mismatched_send_hash_counts_as_possibly_landed() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-hash-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        let (err, history) = smol::block_on(async {
+            let drk = Drk::new(
+                darkfi_sdk::crypto::keypair::Network::Testnet,
+                dir.join("cache").to_string_lossy().into_owned(),
+                dir.join("wallet.db").to_string_lossy().into_owned(),
+                "test-pass".to_string(),
+                None,
+                &ex,
+                false,
+            )
+            .await
+            .unwrap();
+            drk.initialize_wallet().await.unwrap();
+            drk.initialize_money(&mut Vec::new()).await.unwrap();
+            let lwd = LightwalletClient::new("http://127.0.0.1:1");
+            let tx = darkfi::tx::Transaction::default();
+            let err = send_reserved_and_confirm(&drk, &lwd, &tx, async { Ok(vec![0u8; 32]) })
+                .await
+                .unwrap_err();
+            let history = drk.get_txs_history().await.unwrap();
+            (err, (tx.hash().to_string(), history))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dao_send_may_have_landed(&err), "{err}");
+        let (tx_hash, rows) = history;
+        assert!(
+            rows.iter()
+                .any(|(h, status, _)| h == &tx_hash && status == "PendingBroadcast"),
+            "expected PendingBroadcast history row for {tx_hash}, got {rows:?}"
+        );
     }
 }

@@ -285,14 +285,12 @@ where
             ));
         }
     };
-    if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
-        return Err(
-            "lightwalletd returned a mismatched transaction hash on SendTransaction".to_string(),
-        );
-    }
     let _ = drk
         .put_tx_history_record(tx, "PendingBroadcast", None)
         .await;
+    if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
+        return Err(format!("lightwalletd {HASH_MISMATCH} on SendTransaction"));
+    }
     lwd.confirm_transaction_in_mempool(&tx_hash_bytes)
         .await
         .map_err(|e| {
@@ -302,6 +300,10 @@ where
             )
         })
 }
+
+/// Error text for a SendTransaction that succeeded but returned a hash other than
+/// the transaction's own: it may still be mined.
+pub(crate) const HASH_MISMATCH: &str = "returned a mismatched transaction hash";
 
 /// Error text for a transaction lightwalletd accepted but whose mempool check
 /// failed: it may still be mined.
@@ -607,9 +609,11 @@ pub async fn broadcast_transfer(
         .map(str::to_string);
     cache_and_persist_payment_meta(drk, &tx_hash, memo, recipient);
 
-    drk.put_tx_history_record(&tx, "Broadcasted", None)
-        .await
-        .map_err(|e| format!("put_tx_history_record: {e}"))?;
+    // The network has the transaction: an error here would read as a failed
+    // send and invite a second payment.
+    if let Err(e) = drk.put_tx_history_record(&tx, "Broadcasted", None).await {
+        tracing::warn!(target: "wallet-tx", "broadcast not recorded in history: {e}");
+    }
 
     if let Err(e) = crate::sync::remember_own_outputs_from_tx(drk, &tx).await {
         tracing::warn!(

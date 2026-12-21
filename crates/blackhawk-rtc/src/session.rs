@@ -526,7 +526,34 @@ impl LiveCallSession {
         };
         self.turn_stream = Some(TurnStream::connect(proxy, target));
         self.turn_stream_redial_at = Some(now);
-        turn.trigger_regather();
+        // The new relayed address must be advertised again once allocated.
+        self.local_relay_candidate_emitted = false;
+        turn.reset_allocation();
+    }
+
+    /// Send CreatePermission for every remote candidate the call knows. Run
+    /// when an allocation appears (candidates that arrived earlier could not
+    /// be permitted yet) and after a regather cleared the permissions.
+    fn permit_remote_candidates(&mut self) {
+        let Some(turn) = self.turn_client.as_mut() else {
+            return;
+        };
+        let peer_addrs: Vec<SocketAddr> = self
+            .handle
+            .remote_candidates()
+            .iter()
+            .map(|c| SocketAddr::new(c.address, c.port))
+            .collect();
+        for addr in peer_addrs {
+            if let Some(perm) = turn.build_create_permission(addr) {
+                send_turn(
+                    self.socket.as_ref(),
+                    self.turn_stream.as_ref(),
+                    turn.server_addr(),
+                    &perm,
+                );
+            }
+        }
     }
 
     /// Feed one packet from the TURN server to the TURN client and, for relayed
@@ -560,6 +587,7 @@ impl LiveCallSession {
             }
             Some(Err(new_relay)) => {
                 if new_relay {
+                    self.local_relay_candidate_emitted = false;
                     if let Some(relayed) = turn.relayed_addr() {
                         if let Ok(cand) = Candidate::relayed(relayed, self.local_addr, "udp") {
                             self.rtc.add_local_candidate(cand);
@@ -567,6 +595,7 @@ impl LiveCallSession {
                         }
                         self.queue_local_candidates(now_unix_s);
                     }
+                    self.permit_remote_candidates();
                 }
                 true
             }
@@ -692,23 +721,8 @@ impl LiveCallSession {
         }
         if let Some(turn) = self.turn_client.as_mut() {
             turn.trigger_regather();
-            let peer_addrs: Vec<SocketAddr> = self
-                .handle
-                .remote_candidates()
-                .iter()
-                .map(|c| SocketAddr::new(c.address, c.port))
-                .collect();
-            for addr in peer_addrs {
-                if let Some(perm) = turn.build_create_permission(addr) {
-                    send_turn(
-                        self.socket.as_ref(),
-                        self.turn_stream.as_ref(),
-                        turn.server_addr(),
-                        &perm,
-                    );
-                }
-            }
         }
+        self.permit_remote_candidates();
         self.local_host_candidate_emitted = false;
         self.local_relay_candidate_emitted = false;
         self.queue_local_candidates(now_unix_s);
@@ -1636,5 +1650,215 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(got_audio);
+    }
+
+    /// H2: Remote candidates arriving before TURN Allocate completes must be
+    /// remembered and receive CreatePermission as soon as Allocate succeeds.
+    #[test]
+    fn remote_candidate_before_allocate_gets_create_permission_on_allocate() {
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
+        turn.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let turn_addr = turn.local_addr().unwrap();
+        let mut session = LiveCallSession::new_with_bind_ip(
+            udp_relay_cfg(turn_addr),
+            Some(turn_creds()),
+            localhost,
+        )
+        .unwrap();
+        let now = now_s();
+        let call_id = "1122334455667788";
+        session.start_outgoing(call_id.into(), now, false).unwrap();
+        let answer_wire = CallFrame {
+            kind: CallKind::Answer,
+            call_id: call_id.into(),
+            unix_s: now,
+            video: false,
+            ice_ufrag: "Ab12cd34".into(),
+            dtls_fp_hex: "cd".repeat(32),
+        }
+        .encode()
+        .unwrap();
+        let remote_cand = candidate_wire(call_id, now, IceCandidateType::Relay, 77, 51000);
+        let _ = session.apply_signal(&answer_wire, now).unwrap();
+        let _ = session.apply_signal(&remote_cand, now).unwrap();
+
+        // Drain the pending candidate before answering Allocate.
+        let _ = session.poll(now);
+        assert!(session.pending_remote_candidates.is_empty());
+        assert_eq!(session.turn_client.as_ref().unwrap().relayed_addr(), None);
+
+        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let mut saw_create_perm = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 2048];
+        while !saw_create_perm && Instant::now() < deadline {
+            let _ = session.poll(now);
+            if let Ok((n, from)) = turn.recv_from(&mut buf) {
+                if n >= 20 {
+                    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+                    if msg_type == 0x0008 {
+                        saw_create_perm = true;
+                        break;
+                    }
+                }
+                if let Some(reply) = answer_allocate(&buf[..n], relayed, "u", "p") {
+                    turn.send_to(&reply, from).unwrap();
+                }
+            }
+        }
+        assert!(
+            saw_create_perm,
+            "expected CreatePermission (0x0008) after Allocate completed"
+        );
+    }
+
+    /// Complete the 401 -> signed Allocate exchange through the session.
+    fn allocate_through_session(session: &mut LiveCallSession, relayed: SocketAddr, now_s: u64) {
+        let server = session.turn_client.as_ref().unwrap().server_addr();
+        let t0 = Instant::now();
+        for step in 0..2u64 {
+            let at = t0 + Duration::from_secs(step);
+            let ctrl = session.turn_client.as_mut().unwrap().poll_control(at);
+            assert_eq!(ctrl.len(), 1);
+            assert_eq!(u16::from_be_bytes([ctrl[0][0], ctrl[0][1]]), 0x0003);
+            let reply = answer_allocate(&ctrl[0], relayed, "u", "p").unwrap();
+            assert!(session.handle_turn_packet(server, &reply, at, now_s));
+        }
+        assert_eq!(
+            session.turn_client.as_ref().unwrap().relayed_addr(),
+            Some(relayed)
+        );
+    }
+
+    /// H1: when the Tor/Nym stream to the TURN server drops, the redial must
+    /// Allocate again on the new stream (the old allocation died with the old
+    /// connection), advertise the new relay candidate and re-permit peers.
+    #[test]
+    fn turn_stream_redial_allocates_again_and_repermits_peers() {
+        // Nothing listens: every stream to this "proxy" closes at once.
+        let proxy_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let cfg = RtcCallConfig {
+            media_kind: RtcMediaKind::AudioOnly,
+            ice_policy: RtcIcePolicy::TurnRelayOnly,
+            ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
+            disable_direct_connection: false,
+            relay_proxy: Some(RelayProxy::with_auth(
+                proxy_addr,
+                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef",
+            )),
+        };
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut session = LiveCallSession::new_with_bind_ip(cfg, Some(turn_creds()), localhost)
+            .expect("relay-proxy session");
+        let now = now_s();
+        let call_id = "deadbeefcafebabe";
+        session.start_outgoing(call_id.into(), now, false).unwrap();
+        let answer_wire = CallFrame {
+            kind: CallKind::Answer,
+            call_id: call_id.into(),
+            unix_s: now,
+            video: false,
+            ice_ufrag: "Ab12cd34".into(),
+            dtls_fp_hex: "ef".repeat(32),
+        }
+        .encode()
+        .unwrap();
+        let remote_cand = candidate_wire(call_id, now, IceCandidateType::Relay, 88, 52000);
+        let _ = session.apply_signal(&answer_wire, now).unwrap();
+        let _ = session.apply_signal(&remote_cand, now).unwrap();
+        let remote_addr: SocketAddr = "198.51.100.88:52000".parse().unwrap();
+
+        let old_relay: SocketAddr = "198.51.100.1:41000".parse().unwrap();
+        allocate_through_session(&mut session, old_relay, now);
+        assert!(session.local_relay_candidate_emitted);
+        let _ = session.take_outgoing_signals();
+        // The candidate that came before the allocation is permitted now.
+        assert!(session
+            .turn_client
+            .as_mut()
+            .unwrap()
+            .build_create_permission(remote_addr)
+            .is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.turn_stream.as_ref().unwrap().is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.turn_stream.as_ref().unwrap().is_closed());
+        session.turn_stream_redial_at = None;
+        session.redial_dropped_turn_stream(Instant::now());
+
+        assert_eq!(session.turn_client.as_ref().unwrap().relayed_addr(), None);
+        assert!(!session.local_relay_candidate_emitted);
+        let new_relay: SocketAddr = "198.51.100.1:41002".parse().unwrap();
+        allocate_through_session(&mut session, new_relay, now);
+        assert!(session.local_relay_candidate_emitted);
+        assert!(
+            session
+                .pending_outgoing_signals
+                .iter()
+                .any(|s| s.starts_with("NHCALL1:C|") && s.contains("|198.51.100.1|41002|")),
+            "expected the new relay candidate after re-Allocate"
+        );
+        assert!(
+            session
+                .turn_client
+                .as_mut()
+                .unwrap()
+                .build_create_permission(remote_addr)
+                .is_none(),
+            "remote candidate should be permitted on the new allocation"
+        );
+    }
+
+    /// An ICE regather over plain UDP TURN keeps the allocation (same
+    /// 5-tuple: Refresh, not Allocate) and re-permits known peers at once.
+    #[test]
+    fn regather_ice_keeps_udp_turn_allocation_and_repermits() {
+        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut session = LiveCallSession::new_with_bind_ip(
+            udp_relay_cfg(turn.local_addr().unwrap()),
+            Some(turn_creds()),
+            localhost,
+        )
+        .unwrap();
+        let now = now_s();
+        let call_id = "a1b2c3d4e5f60718";
+        session.start_outgoing(call_id.into(), now, false).unwrap();
+        let answer_wire = CallFrame {
+            kind: CallKind::Answer,
+            call_id: call_id.into(),
+            unix_s: now,
+            video: false,
+            ice_ufrag: "Ab12cd34".into(),
+            dtls_fp_hex: "ab".repeat(32),
+        }
+        .encode()
+        .unwrap();
+        let _ = session.apply_signal(&answer_wire, now).unwrap();
+        let cand = candidate_wire(call_id, now, IceCandidateType::Relay, 66, 53000);
+        let _ = session.apply_signal(&cand, now).unwrap();
+        let relayed: SocketAddr = "198.51.100.2:42000".parse().unwrap();
+        allocate_through_session(&mut session, relayed, now);
+
+        let _ = session.regather_ice(now + 5);
+        let client = session.turn_client.as_mut().unwrap();
+        assert_eq!(client.relayed_addr(), Some(relayed));
+        let remote_addr: SocketAddr = "198.51.100.66:53000".parse().unwrap();
+        assert!(
+            client.build_create_permission(remote_addr).is_none(),
+            "regather must re-permit known peers itself"
+        );
+        let ctrl = client.poll_control(Instant::now());
+        assert!(ctrl
+            .iter()
+            .all(|p| u16::from_be_bytes([p[0], p[1]]) != 0x0003));
     }
 }

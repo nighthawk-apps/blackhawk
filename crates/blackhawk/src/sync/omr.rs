@@ -632,6 +632,35 @@ async fn register_strict_clue_keys(
     Ok(())
 }
 
+/// A server that reports UnifOMR disabled, or a scheme other than
+/// [`blackhawk_unifomr::UNIFOMR_SCHEME_NAME`], is an error.
+pub(super) fn validate_omr_capabilities(
+    caps: &crate::lightwallet_client::OmrServerCapabilities,
+) -> Result<(), String> {
+    if !caps.enabled {
+        return Err("OMR reported as disabled by server".to_string());
+    }
+    if caps.scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+        return Err(format!(
+            "Unsupported OMR scheme from server: {} (expected {})",
+            caps.scheme,
+            blackhawk_unifomr::UNIFOMR_SCHEME_NAME
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed when the server does not advertise the expected UnifOMR scheme,
+/// even if `scan_start > tip` (e.g. wallet birthday past tip).
+pub(super) fn check_omr_capabilities_for_sync(
+    caps: &crate::lightwallet_client::OmrServerCapabilities,
+    scan_start: u32,
+    tip: u32,
+) -> Result<bool, String> {
+    validate_omr_capabilities(caps)?;
+    Ok(scan_start <= tip)
+}
+
 /// UnifOMR sparse sync, one window at a time:
 ///
 /// 1. Round 1: `GetUnifOmrDigestFromPool` with each detection secret's pooled
@@ -709,16 +738,7 @@ pub(super) async fn try_omr_sync(
             // Fail closed exactly like the scanning path below: strict mode
             // with no usable UnifOMR server is an error, not "caught up".
             let caps = client.get_omr_capabilities().await?;
-            if !caps.enabled {
-                return Err("OMR reported as disabled by server".to_string());
-            }
-            if caps.scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
-                return Err(format!(
-                    "Unsupported OMR scheme from server: {} (expected {})",
-                    caps.scheme,
-                    blackhawk_unifomr::UNIFOMR_SCHEME_NAME
-                ));
-            }
+            validate_omr_capabilities(&caps)?;
             let limit = recipient_pubkeys
                 .len()
                 .min(crate::omr::MAX_OMR_DETECT_PUBKEYS);
@@ -752,9 +772,7 @@ pub(super) async fn try_omr_sync(
         scheme, caps.enabled,
     );
 
-    if !caps.enabled {
-        return Err("OMR reported as disabled by server".to_string());
-    }
+    validate_omr_capabilities(&caps)?;
 
     if recipient_pubkeys.len() > crate::omr::MAX_OMR_DETECT_PUBKEYS {
         tracing::warn!(
@@ -768,7 +786,7 @@ pub(super) async fn try_omr_sync(
 
     // Register before any "already caught up" return, so a wallet that is at
     // the tip still publishes its clue key.
-    if sync_engine.strict_omr_only() && scheme == blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
+    if sync_engine.strict_omr_only() {
         register_strict_clue_keys(
             client,
             sync_engine,
@@ -798,18 +816,12 @@ pub(super) async fn try_omr_sync(
     }
     sync_engine.set_scanned_height(scanned);
     let scan_start = crate::birthday::clamp_scan_start(scanned, birthday);
-    if scan_start > tip {
+    if !check_omr_capabilities_for_sync(&caps, scan_start, tip)? {
         tracing::debug!(
             target: "wallet-sync",
             "scan_start {scan_start} > tip {tip}; already caught up to tip"
         );
         return Ok(());
-    }
-    if scheme != blackhawk_unifomr::UNIFOMR_SCHEME_NAME {
-        return Err(format!(
-            "Unsupported OMR scheme from server: {scheme} (expected {})",
-            blackhawk_unifomr::UNIFOMR_SCHEME_NAME
-        ));
     }
     let trial_decrypt_all = !sync_engine.strict_omr_only();
     if trial_decrypt_all {

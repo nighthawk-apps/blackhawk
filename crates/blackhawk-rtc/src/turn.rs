@@ -311,6 +311,20 @@ impl TurnClient {
         self.relayed_addr
     }
 
+    /// The transport to the TURN server was replaced (a new TCP/TLS stream
+    /// after a Tor circuit or Nym route dropped). The old allocation died with
+    /// the old connection (RFC 5766 §5), so Allocate again from scratch; a
+    /// Refresh on the new 5-tuple would only earn `437 Allocation Mismatch`.
+    pub(crate) fn reset_allocation(&mut self) {
+        self.relayed_addr = None;
+        self.nonce = None;
+        self.realm = None;
+        self.trigger_regather();
+    }
+
+    /// Refresh the existing allocation now and forget permissions so the
+    /// caller re-permits every remote candidate. The allocation is kept: on
+    /// the same 5-tuple a new Allocate would get `437 Allocation Mismatch`.
     pub(crate) fn trigger_regather(&mut self) {
         self.last_allocate_tx = None;
         self.last_refresh_tx = None;
@@ -474,6 +488,12 @@ impl TurnClient {
                     // Retry promptly on next poll with realm+nonce.
                     self.last_allocate_tx = None;
                 }
+                Some(Err(false))
+            }
+            // A success must be signed like the request it answers (RFC 5389
+            // §10.2.3). Until a signed one arrives, the request stays open. Errors
+            // are read unsigned: servers send 438 without MESSAGE-INTEGRITY.
+            MSG_REFRESH_RES | MSG_CREATE_PERM_RES if !self.verify_integrity(packet) => {
                 Some(Err(false))
             }
             MSG_REFRESH_RES | MSG_REFRESH_ERR => {
@@ -1420,13 +1440,40 @@ mod tests {
 
         // Success responses retire the transactions; nothing more to resend.
         for pkt in &retries {
-            let mut ok = build_stun_packet(MSG_CREATE_PERM_RES, txn_of(pkt), &[], None, true);
+            let mut ok =
+                build_stun_packet(MSG_CREATE_PERM_RES, txn_of(pkt), &[], Some(&key()), true);
             assert_eq!(client.handle_packet(server(), &ok), Some(Err(false)));
             ok[8] ^= 0xff;
             assert_eq!(client.handle_packet(server(), &ok), Some(Err(false)));
         }
         assert!(client.permission_txns.is_empty());
         assert!(client.poll_control(now).is_empty());
+    }
+
+    /// An unsigned or wrongly keyed success proves nothing: the request stays
+    /// open, so the server's own answer (or its 438) still counts.
+    #[test]
+    fn unsigned_refresh_and_permission_successes_are_ignored() {
+        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let perm = txn_of(&client.build_create_permission(peer).unwrap());
+        let refresh = txn_of(&client.build_refresh_packet(600));
+        let wrong = long_term_key("u", TEST_REALM, "guess");
+        for (res, txn) in [(MSG_CREATE_PERM_RES, perm), (MSG_REFRESH_RES, refresh)] {
+            for signer in [None, Some(&*wrong)] {
+                let forged = build_stun_packet(res, txn, &[], signer, true);
+                assert_eq!(client.handle_packet(server(), &forged), Some(Err(false)));
+            }
+        }
+        assert_eq!(client.permission_txns.len(), 1);
+        assert!(client.refresh_txn.is_some());
+
+        for (res, txn) in [(MSG_CREATE_PERM_RES, perm), (MSG_REFRESH_RES, refresh)] {
+            let signed = build_stun_packet(res, txn, &[], Some(&key()), true);
+            assert_eq!(client.handle_packet(server(), &signed), Some(Err(false)));
+        }
+        assert!(client.permission_txns.is_empty());
+        assert!(client.refresh_txn.is_none());
     }
 
     #[test]
@@ -1448,19 +1495,56 @@ mod tests {
     }
 
     #[test]
-    fn turn_trigger_regather_resets_timers_and_permissions() {
+    fn turn_trigger_regather_keeps_allocation_and_resets_permissions() {
         let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let relayed: SocketAddr = "203.0.113.10:60000".parse().unwrap();
         let now = Instant::now();
-        let mut client = authed_client(Some("203.0.113.10:60000".parse().unwrap()));
+        let mut client = authed_client(Some(relayed));
         client.last_allocate_tx = Some(now);
         client.last_refresh_tx = Some(now);
         assert!(client.build_create_permission(peer).is_some());
         assert!(client.build_create_permission(peer).is_none());
         assert!(client.poll_control(now).is_empty());
 
+        // Same 5-tuple: keep the allocation, Refresh now, re-permit peers.
         client.trigger_regather();
+        assert_eq!(client.relayed_addr(), Some(relayed));
+        assert!(client.nonce.is_some());
+        let pkts = client.poll_control(now);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(msg_type_of(&pkts[0]), MSG_REFRESH_REQ);
         assert!(client.build_create_permission(peer).is_some());
-        assert!(!client.poll_control(now).is_empty());
+    }
+
+    #[test]
+    fn turn_reset_allocation_allocates_again_on_a_new_stream() {
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let old: SocketAddr = "203.0.113.10:60000".parse().unwrap();
+        let fresh: SocketAddr = "203.0.113.10:60002".parse().unwrap();
+        let now = Instant::now();
+        let mut client = authed_client(Some(old));
+        assert!(client.build_create_permission(peer).is_some());
+
+        client.reset_allocation();
+        assert_eq!(client.relayed_addr(), None);
+        assert!(client.nonce.is_none());
+        assert!(client.realm.is_none());
+        // No permission until the new allocation exists.
+        assert!(client.build_create_permission(peer).is_none());
+        let pkts = client.poll_control(now);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(msg_type_of(&pkts[0]), MSG_ALLOCATE_REQ);
+
+        // 401 challenge, then a signed Allocate on the new stream.
+        let challenge = answer_allocate(&pkts[0], fresh, "u", "p").unwrap();
+        assert_eq!(client.handle_packet(server(), &challenge), Some(Err(false)));
+        let auth_alloc = client.poll_control(now + Duration::from_secs(1));
+        assert_eq!(auth_alloc.len(), 1);
+        assert_eq!(msg_type_of(&auth_alloc[0]), MSG_ALLOCATE_REQ);
+        let ok = answer_allocate(&auth_alloc[0], fresh, "u", "p").unwrap();
+        assert_eq!(client.handle_packet(server(), &ok), Some(Err(true)));
+        assert_eq!(client.relayed_addr(), Some(fresh));
+        assert!(client.build_create_permission(peer).is_some());
     }
 
     #[test]

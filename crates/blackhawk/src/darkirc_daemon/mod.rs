@@ -110,15 +110,75 @@ fn handle_presented(
     );
 }
 
+/// Hard cap on queued delivery acknowledgements waiting for peer sync.
+pub(super) const MAX_ACK_QUEUE: usize = MAX_RELAYED_IDS;
+
+/// Sender half of the bounded, deduplicated acknowledgement queue.
+#[derive(Clone)]
+pub(super) struct AckSender {
+    tx: smol::channel::Sender<(String, String)>,
+    pending: Arc<Mutex<HashSet<(String, String)>>>,
+}
+
+impl AckSender {
+    pub(super) fn try_send(&self, item: (String, String)) -> bool {
+        let inserted = match self.pending.lock() {
+            Ok(mut set) => set.insert(item.clone()),
+            Err(_) => return false,
+        };
+        if !inserted {
+            return false;
+        }
+        if self.tx.try_send(item.clone()).is_ok() {
+            return true;
+        }
+        if let Ok(mut set) = self.pending.lock() {
+            set.remove(&item);
+        }
+        false
+    }
+}
+
+/// Receiver half of the bounded, deduplicated acknowledgement queue.
+pub(super) struct AckReceiver {
+    rx: smol::channel::Receiver<(String, String)>,
+    pending: Arc<Mutex<HashSet<(String, String)>>>,
+}
+
+impl AckReceiver {
+    pub(super) async fn recv(&self) -> Result<(String, String), smol::channel::RecvError> {
+        let item = self.rx.recv().await?;
+        if let Ok(mut set) = self.pending.lock() {
+            set.remove(&item);
+        }
+        Ok(item)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.rx.len()
+    }
+}
+
 /// Acknowledgements waiting to be published: `(contact, message id)`.
-pub(super) type AckQueue = (
-    smol::channel::Sender<(String, String)>,
-    smol::channel::Receiver<(String, String)>,
-);
+pub(super) type AckQueue = (AckSender, AckReceiver);
+
+/// Bounded and deduplicated by `(contact, id)` so offline/mesh-only bursts
+/// cannot grow memory without bound while still holding long cached replays.
+pub(super) fn ack_queue() -> AckQueue {
+    let (tx, rx) = smol::channel::bounded(MAX_ACK_QUEUE);
+    let pending = Arc::new(Mutex::new(HashSet::new()));
+    (
+        AckSender {
+            tx,
+            pending: Arc::clone(&pending),
+        },
+        AckReceiver { rx, pending },
+    )
+}
 
 /// Installed by the running daemon, which drains it into DMs.
-pub(super) static ACK_QUEUE: Mutex<Option<smol::channel::Sender<(String, String)>>> =
-    Mutex::new(None);
+pub(super) static ACK_QUEUE: Mutex<Option<AckSender>> = Mutex::new(None);
 
 fn queue_ack(contact: &str, id: &str) {
     let sender = ACK_QUEUE.lock().ok().and_then(|slot| slot.clone());

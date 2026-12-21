@@ -708,7 +708,7 @@ pub(super) async fn ack_peers_ready() -> bool {
 /// Each one waits for [`ack_peers_ready`]: publishing advances the ratchet, and
 /// the cached history replayed before peer connect would otherwise spend those
 /// message keys on events no peer receives.
-pub(super) async fn run_ack_sender(acks: smol::channel::Receiver<(String, String)>) {
+pub(super) async fn run_ack_sender(acks: AckReceiver) {
     while let Ok((contact, id)) = acks.recv().await {
         while !ack_peers_ready().await {
             smol::Timer::after(ACK_PEER_POLL).await;
@@ -1009,7 +1009,7 @@ pub(super) async fn run_darkirc_daemon(
     let relayed_ids: Arc<smol::lock::Mutex<BoundedIdSet>> =
         Arc::new(smol::lock::Mutex::new(BoundedIdSet::new(MAX_RELAYED_IDS)));
     // Delivery acknowledgements are published off the relay task.
-    let (ack_tx, ack_rx): AckQueue = smol::channel::bounded(256);
+    let (ack_tx, ack_rx) = ack_queue();
     if let Ok(mut slot) = ACK_QUEUE.lock() {
         *slot = Some(ack_tx);
     }

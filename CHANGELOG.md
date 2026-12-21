@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.8 (2026-12-21)
+
+### Added
+
+- `docs/agent-transact.md` documents how an automated agent connects to `testnet.lightwalletd.com`, syncs, builds transfers, and broadcasts over gRPC with pinned TLS.
+
+### Changed
+
+- `blackhawk-scan` uses `zakura-pasta-curves` `=7.0.0` (was `=5.4.0`) for batched trial decryption. Self-check against upstream `pasta_curves` is unchanged.
+- RTC call setup hardens TURN session allocation and ICE handling (`blackhawk-rtc`).
+- DarkIRC daemon lifecycle and headless ownership behave correctly when chat restarts in the background.
+- DAO and money transfer paths carry additional validation and test coverage.
+
+### Dependencies
+
+- Lockfile refresh for compatible crates.io updates, including `tokio` 1.55.0.
+
 ## 0.4.7 (2026-12-17)
 
 ### Security

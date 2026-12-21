@@ -10,6 +10,45 @@ fn clue_registration_id_binds_server_and_keys() {
 }
 
 #[test]
+fn strict_omr_rejects_disabled_or_unsupported_scheme_even_when_scan_start_exceeds_tip() {
+    use crate::lightwallet_client::OmrServerCapabilities;
+    let disabled = OmrServerCapabilities {
+        enabled: false,
+        scheme: blackhawk_unifomr::UNIFOMR_SCHEME_NAME.to_string(),
+        false_positive_rate: 0.0,
+        max_range_per_request: 10_000,
+    };
+    assert!(omr::check_omr_capabilities_for_sync(&disabled, 100, 50)
+        .unwrap_err()
+        .contains("disabled"));
+
+    let unsupported = OmrServerCapabilities {
+        enabled: true,
+        scheme: "legacy-omr-v1".to_string(),
+        false_positive_rate: 0.0,
+        max_range_per_request: 10_000,
+    };
+    assert!(omr::check_omr_capabilities_for_sync(&unsupported, 100, 50)
+        .unwrap_err()
+        .contains("Unsupported OMR scheme"));
+
+    let valid = OmrServerCapabilities {
+        enabled: true,
+        scheme: blackhawk_unifomr::UNIFOMR_SCHEME_NAME.to_string(),
+        false_positive_rate: 0.0,
+        max_range_per_request: 10_000,
+    };
+    assert_eq!(
+        omr::check_omr_capabilities_for_sync(&valid, 100, 50),
+        Ok(false)
+    );
+    assert_eq!(
+        omr::check_omr_capabilities_for_sync(&valid, 50, 100),
+        Ok(true)
+    );
+}
+
+#[test]
 fn empty_money_tree_root_matches_zero_leaf_only() {
     use darkfi_sdk::crypto::{MerkleNode, MerkleTree};
     use darkfi_sdk::pasta::group::ff::Field;

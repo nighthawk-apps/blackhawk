@@ -699,9 +699,8 @@ fn acks_wait_for_a_synced_dag_with_peers() {
 
     // Before peers, the sender holds a queued ack instead of publishing it:
     // with nothing to wait for it would fail to publish and exit at once.
-    let (tx, rx): AckQueue = smol::channel::bounded(1);
-    tx.try_send(("bob".into(), delivery::new_message_id()))
-        .unwrap();
+    let (tx, rx) = ack_queue();
+    assert!(tx.try_send(("bob".into(), delivery::new_message_id())));
     drop(tx);
     let finished = smol::block_on(smol::future::or(
         async {
@@ -715,6 +714,50 @@ fn acks_wait_for_a_synced_dag_with_peers() {
     ));
     DAG_SYNCED.store(prev, Ordering::SeqCst);
     assert!(!finished, "the ack must wait for a synced DAG with peers");
+}
+
+/// The cached history is replayed before peer connect, while the ack sender waits
+/// for a synced DAG, and its messages are marked seen: none of their acks may be
+/// dropped.
+#[test]
+fn acks_for_a_long_cached_history_are_all_kept() {
+    let _lifecycle = lock_daemon_lifecycle();
+    let (tx, rx) = ack_queue();
+    let prev = ACK_QUEUE.lock().unwrap().replace(tx);
+    for n in 0..1000 {
+        queue_ack("bob", &format!("id-{n}"));
+    }
+    *ACK_QUEUE.lock().unwrap() = prev;
+    assert_eq!(rx.len(), 1000);
+    assert_eq!(smol::block_on(rx.recv()).unwrap().1, "id-0");
+}
+
+#[test]
+fn ack_queue_dedups_pending_and_allows_reenqueue_after_recv() {
+    let (tx, rx) = ack_queue();
+    assert!(tx.try_send(("bob".into(), "id-1".into())));
+    assert!(!tx.try_send(("bob".into(), "id-1".into())));
+    assert!(tx.try_send(("alice".into(), "id-1".into())));
+    assert!(tx.try_send(("bob".into(), "id-2".into())));
+    assert_eq!(rx.len(), 3);
+
+    let first = smol::block_on(rx.recv()).unwrap();
+    assert_eq!(first, ("bob".into(), "id-1".into()));
+    assert!(tx.try_send(("bob".into(), "id-1".into())));
+    assert_eq!(rx.len(), 3);
+}
+
+#[test]
+fn ack_queue_is_bounded_at_max_ack_queue() {
+    let (tx, rx) = ack_queue();
+    for n in 0..(MAX_ACK_QUEUE + 50) {
+        let accepted = tx.try_send(("bob".into(), format!("id-{n}")));
+        assert_eq!(accepted, n < MAX_ACK_QUEUE, "index {n}");
+    }
+    assert_eq!(rx.len(), MAX_ACK_QUEUE);
+    let _ = smol::block_on(rx.recv()).unwrap();
+    assert!(tx.try_send(("bob".into(), "after-drain".into())));
+    assert_eq!(rx.len(), MAX_ACK_QUEUE);
 }
 
 #[test]
