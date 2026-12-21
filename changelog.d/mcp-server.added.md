@@ -1,0 +1,1 @@
+- Add `blackhawk-mcp` stdio MCP server crate exposing 30 tools across pinned `LightwalletClient` network queries and opt-in, capability-gated `DarkfiWalletHandle` wallet, custom token admin, and DAO governance operations.

@@ -26,7 +26,7 @@ jobs:
       - name: Check formatting
         run: >-
           cargo fmt -p blackhawk-pq -p blackhawk-unifomr -p blackhawk-scan
-          -p blackhawk-rtc -p blackhawk-rtc-ffi -p blackhawk -- --check
+          -p blackhawk-rtc -p blackhawk-rtc-ffi -p blackhawk -p blackhawk-mcp -- --check
       - name: Compile DarkFi zkas proofs
         # darkfi's event graph embeds the RLN circuits with include_bytes!, and
         # the .zk.bin files are build outputs, not committed.

@@ -11,6 +11,7 @@
 | **`blackhawk`** | [`crates/blackhawk`](crates/blackhawk) | DarkFi wallet, gRPC sync (compact-block default + opt-in UnifOMR v2 / streaming Batch PIR), Nym + Arti Tor transport, DarkIRC + Double Ratchet DMs, and BLE mesh (`lib`, `cdylib`, `staticlib`, UniFFI + C ABI) |
 | **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clues, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), and streaming Batch PIR (zero DarkFi / AGPL deps) |
 | **`blackhawk-scan`** | [`crates/blackhawk-scan`](crates/blackhawk-scan) | Batched trial decryption of DarkFi notes: Zakura's same-scalar GLV ladder (`zakura-pasta-curves`) with a self-checked fallback to upstream `pasta_curves` GLV, then DarkFi's note KDF and ChaCha20-Poly1305. No DarkFi dependency, so moonshine shares it |
+| **`blackhawk-mcp`** | [`crates/blackhawk-mcp`](crates/blackhawk-mcp) | Local stdio MCP server wrapping `LightwalletClient` and `DarkfiWalletHandle` for agent network queries and opt-in, spend-capped wallet transfers |
 | **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL1` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
 
 ## Faster trial decryption
@@ -48,6 +49,7 @@ cargo test -p blackhawk --lib --features darkirc,nym
 
 - [Extended README](docs/readme-extended.md) — workspace layout, faster trial decryption with Zakura, publishing/consuming details, UnifOMR v2 policy, and security highlights
 - [Agent transact guide](docs/agent-transact.md) — connect, sync, receive, send, and confirm DarkFi transactions via `blackhawk` and public lightwalletd
+- [MCP server (`blackhawk-mcp`)](crates/blackhawk-mcp/README.md) — local stdio MCP tools and connector config for AI agents
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 - [UnifOMR v2 wire format](crates/blackhawk-unifomr/WIRE.md)

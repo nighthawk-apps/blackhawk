@@ -6,6 +6,7 @@ members = [
     "crates/blackhawk-rtc",
     "crates/blackhawk-rtc-ffi",
     "crates/blackhawk",
+    "crates/blackhawk-mcp",
 ]
 exclude = ["vendor/fjall", "third_party/darkfi"]
 resolver = "2"

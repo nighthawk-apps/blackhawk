@@ -1,6 +1,23 @@
 # Transacting on DarkFi with `blackhawk` (Agent Guide)
 
-This guide gives a Rust-capable AI agent everything needed to open a DarkFi wallet, sync against the public lightwalletd, receive testnet DRK, and send a verified transaction using `blackhawk` — without reading the Nighthawk apps.
+For MCP-capable agents (Claude, Cursor, Antigravity, or any stdio MCP host), prefer the workspace MCP server [`blackhawk-mcp`](../crates/blackhawk-mcp/README.md) so the agent can query `darkfi-lightwalletd` and operate a capped local wallet directly over JSON-RPC without writing or compiling custom Rust glue:
+
+```json
+{
+  "mcpServers": {
+    "darkfi": {
+      "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
+      "args": [
+        "--network", "testnet",
+        "--lightwallet-url", "https://testnet.lightwalletd.com:443",
+        "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+      ]
+    }
+  }
+}
+```
+
+The rest of this guide gives a Rust-capable AI agent everything needed to open a DarkFi wallet, sync against the public lightwalletd, receive testnet DRK, and send a verified transaction directly in Rust using `blackhawk` — without reading the Nighthawk apps.
 
 ## Prerequisites
 
