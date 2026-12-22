@@ -1386,7 +1386,7 @@ dependencies = [
  "nym-smolmix",
  "pbkdf2 0.12.2",
  "prost 0.14.6",
- "rand 0.8.8",
+ "rand 0.10.5",
  "rayon",
  "regex-lite",
  "rusqlite",
@@ -1435,7 +1435,7 @@ version = "0.1.1"
 dependencies = [
  "blake3",
  "ml-kem",
- "rand 0.8.8",
+ "rand 0.10.5",
  "rcgen",
  "rustls 0.23.49",
  "x25519-dalek",
@@ -1448,7 +1448,7 @@ version = "0.4.8"
 dependencies = [
  "blackhawk-pq",
  "opus-pure",
- "rand 0.8.8",
+ "rand 0.10.5",
  "rcgen",
  "rustls 0.23.49",
  "sha2 0.10.9",
@@ -1478,7 +1478,7 @@ dependencies = [
  "darkfi-sdk",
  "darkfi-serial",
  "pasta_curves",
- "rand 0.8.8",
+ "rand 0.10.5",
  "zakura-pasta-curves",
 ]
 
@@ -1490,7 +1490,7 @@ dependencies = [
  "fhe",
  "fhe-math",
  "fhe-traits",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rayon",
  "thiserror 2.0.21",
  "zeroize",
