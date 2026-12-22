@@ -50,6 +50,7 @@ cargo test -p blackhawk --lib --features darkirc,nym
 ## Documentation
 
 - [Extended README](docs/readme-extended.md) — workspace layout, faster trial decryption with Zakura, publishing/consuming details, UnifOMR v3 policy, and security highlights
+- [How a DarkFi transaction works](docs/darkfi-transactions.md) — coins, fees and DAO votes, compared with Ethereum
 - [Agent transact guide](docs/agent-transact.md) — connect, sync, receive, send, and confirm DarkFi transactions via `blackhawk` and public lightwalletd
 - [MCP server (`blackhawk-mcp`)](crates/blackhawk-mcp/README.md) — local stdio MCP tools and connector config for AI agents
 - [Threat model](docs/security-threat-model.md) and [incident response](docs/INCIDENT_RESPONSE.md)
