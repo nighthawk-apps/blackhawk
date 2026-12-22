@@ -29,6 +29,7 @@ pub use sync::{apply_full_block, redact_sync_error};
 mod tokens;
 mod tor;
 pub mod transactions;
+mod transfer;
 pub mod transport_manager;
 mod tx_inspect;
 

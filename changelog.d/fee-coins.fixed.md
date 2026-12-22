@@ -1,0 +1,1 @@
+- A DRK payment picks coins for the amount and the network fee together, so "send everything" works for any mix of coins. It failed with "Not enough native tokens to pay for fees" when the change and every other coin were each smaller than the fee. A payment that would need more than 100 coins is refused with a way out, instead of being rejected by the network.

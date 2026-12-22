@@ -794,24 +794,22 @@ pub async fn fund_dao(
     token_id_str: Option<&str>,
     lwd: &LightwalletClient,
 ) -> Result<String, String> {
-    let amount = amount.trim();
-    parse_positive_amount("amount", amount)?;
+    let amount = parse_positive_amount("amount", amount)?;
     let dao = drk
         .get_dao_by_name(dao_name)
         .await
         .map_err(|e| e.to_string())?;
     let token = resolve_token(drk, token_id_str).await?;
     prepare_dao_spend(drk, lwd).await?;
-    let tx = drk
-        .transfer(
-            amount,
-            token,
-            dao.params.dao.notes_public_key,
-            Some(dao_exec_spend_hook()),
-            Some(dao.bulla().inner()),
-            false,
-            Vec::new(),
-        )
+    let payment = crate::transfer::Payment {
+        recipient: dao.params.dao.notes_public_key,
+        amount,
+        token,
+        spend_hook: Some(dao_exec_spend_hook()),
+        user_data: Some(dao.bulla().inner()),
+        memo: Vec::new(),
+    };
+    let tx = crate::transfer::build(drk, payment)
         .await
         .map_err(|e| format!("fund dao: {e}"))?;
     broadcast_wallet_tx(drk, &tx, None, lwd).await?;

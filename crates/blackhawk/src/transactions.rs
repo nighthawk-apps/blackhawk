@@ -124,7 +124,9 @@ impl Drop for InFlightBroadcastGuard {
 
 const MAX_SENT_CACHE_ENTRIES: usize = 10_000;
 
-fn zkas_lookup_fallback(contract_id: &ContractId) -> darkfi::Result<Vec<(String, Vec<u8>)>> {
+pub(crate) fn zkas_lookup_fallback(
+    contract_id: &ContractId,
+) -> darkfi::Result<Vec<(String, Vec<u8>)>> {
     let entries =
         crate::zkas_cache::global_zkas_cache().entries_for_contract(&contract_id.to_string());
     if entries.is_empty() {
@@ -346,8 +348,7 @@ pub async fn build_transfer(
     experimental_unifomr: bool,
 ) -> Result<Vec<u8>, String> {
     let recipient = parse_recipient(drk, recipient_address)?;
-    let amount = amount.trim();
-    parse_positive_amount("amount", amount)?;
+    let amount = parse_positive_amount("amount", amount)?;
     let token = resolve_token(drk, token_id).await?;
 
     let memo_bytes = crate::memo::parse_payment_memo(payment_memo)?.unwrap_or_default();
@@ -380,16 +381,15 @@ pub async fn build_transfer(
         .map_err(|e| format!("merkle rebuild for spend: {e}"))?;
     prefetch_money_zkas(lwd).await?;
 
-    let tx = drk
-        .transfer(
-            amount,
-            token,
-            *recipient.public_key(),
-            None,
-            None,
-            false,
-            memo_bytes,
-        )
+    let payment = crate::transfer::Payment {
+        recipient: *recipient.public_key(),
+        amount,
+        token,
+        spend_hook: None,
+        user_data: None,
+        memo: memo_bytes,
+    };
+    let tx = crate::transfer::build(drk, payment)
         .await
         .map_err(|e| format!("transfer: {e}"))?;
     let tx_bytes = serialize_async(&tx).await;
