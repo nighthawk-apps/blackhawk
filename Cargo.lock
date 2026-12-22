@@ -1376,7 +1376,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hickory-proto",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "hyper-util",
  "jni",
  "kvdb-overlay",
