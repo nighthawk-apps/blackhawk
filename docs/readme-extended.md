@@ -1,6 +1,6 @@
 # Blackhawk — Extended Documentation
 
-Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, and security guarantees moved out of the root [`README.md`](../README.md).
+Workspace layout, trial decryption, how to consume the crates, the UnifOMR rules and the security properties behind the root [`README.md`](../README.md).
 
 ## Workspace layout
 
@@ -8,7 +8,7 @@ Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, 
 
 ### DarkFi upstream policy
 
-`nighthawk-testnet` follows upstream [git.dark.fi](https://git.dark.fi/darkrenaissance/darkfi) `master`: upstream changes come in by merge, and the branch carries only Nighthawk's patches on top (iOS build fixes, the light-wallet `drk` fallbacks, payment memos, blake3 1.8.3 for Nym, SOCKS5 authentication, dependency mirrors). Every consumer (this repo, Android `third_party/darkfi` and `third_party/blackhawk`, iOS, Desktop, Moonshine and `darkfi-lightwalletd` via `darkfi-nighthawk-testnet`) pins the same commit. Do not pin upstream `breaking-darkfid`: it has a different genesis and does not sync the live testnet.
+`nighthawk-testnet` follows upstream [git.dark.fi](https://git.dark.fi/darkrenaissance/darkfi) `master`: upstream changes come in by merge, and the branch carries only Nighthawk's patches on top (iOS build fixes, the light-wallet `drk` fallbacks, payment memos, blake3 1.8.3 for Nym, SOCKS5 authentication, dependency mirrors). Every consumer (this repo, Android `third_party/darkfi` and `third_party/blackhawk`, iOS, Desktop, Moonshine and `darkfi-lightwalletd` via `darkfi-nighthawk-testnet`) pins the same commit. Do not pin upstream `breaking-darkfid`: it has a different genesis and does not sync the live testnet. When the pin moves, change `third_party/darkfi`, [`NOTICE`](../NOTICE) and every consumer in the same update.
 
 Sibling Nighthawk workspace layout:
 
@@ -24,9 +24,12 @@ parent/
 
 ## One UnifOMR
 
-UnifOMR v2 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2`. Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Trial decryption is the default compact-block scan, not a second OMR scheme.
+UnifOMR v3 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2` on the wire (the name did not change with proto `3.0.0`). Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Trial decryption is the default compact-block scan, not a second OMR scheme.
 
-Do not reintroduce alternate OMR schemes or clue formats. Leftover cleanup items are tracked in [`docs/tasks/single-unifomr.md`](tasks/single-unifomr.md). `third_party/darkfi` is the only DarkFi tree; do not vendor a second one.
+- Do not add a second OMR scheme, clue format or UniFFI crate for UnifOMR.
+- The `-v1` suffix in the domain strings is the current KDF label. Changing one is a new derivation and needs lightwalletd and Moonshine in the same update.
+- `third_party/darkfi` is the only DarkFi tree; do not vendor a second one.
+- Only `blackhawk-unifomr` is meant for crates.io. `blackhawk` stays `publish = false`.
 
 ## Faster trial decryption
 
@@ -40,7 +43,7 @@ For each sync window:
 2. `agree_batch` multiplies a chunk of ephemeral keys by one scalar, `fp_mod_fv(secret)`.
 3. `open_note` derives the note key (BLAKE2b-256, personal `DarkFiSaplingKDF`, over shared ‖ epk) and opens the ChaCha20-Poly1305 ciphertext (zero nonce, no AAD), as DarkFi's `AeadEncryptedNote::decrypt` does.
 
-[`crates/blackhawk/src/note_batch.rs`](../crates/blackhawk/src/note_batch.rs) calls it for Android, iOS and desktop in chunks of 48 notes spread over rayon; note decoding, which decompresses each ephemeral key, is spread the same way. Moonshine calls it from `src/sync/trial.rs`. The FFI and its results are unchanged.
+[`crates/blackhawk/src/note_batch.rs`](../crates/blackhawk/src/note_batch.rs) calls it for Android, iOS and desktop in chunks of 48 notes spread over rayon; note decoding, which decompresses each ephemeral key, is spread the same way. Moonshine calls it from its own `sync/trial.rs`. The FFI and its results are unchanged.
 
 ### Backends
 
@@ -65,15 +68,13 @@ Volla Phone Quintus (MediaTek MT6877V, Android 16), one core, microseconds per n
 
 On all eight cores, one 4,096-note window takes 129 ms with the previous batch and 50 ms with Zakura. Chunk sizes from 32 to 128 measure the same within noise.
 
-### DarkFi SDK
-
-The pinned DarkFi branch `nighthawk-testnet` also switches `sapling_ka_agree` to `pasta_curves` GLV. That speeds up a single-note `AeadEncryptedNote::decrypt` from 117 µs to 89 µs on the A78. The change is proposed upstream; once DarkFi merges it, the branch carries no cryptography changes.
+DarkFi's own code is unchanged: the pinned branch keeps upstream's `sapling_ka_agree`, and all of the speedup is in `blackhawk-scan`.
 
 Run the tests with `cargo test -p blackhawk-scan`.
 
 ## Publishing & consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.5`; light-wallet proto is `2.2.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
+Crate version, `bridge_version()`, and git tag are `v0.4.9`; light-wallet proto is `3.0.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (pure Rust, MIT)
 
@@ -82,11 +83,11 @@ cargo test -p blackhawk-unifomr
 cargo package -p blackhawk-unifomr
 ```
 
-`cargo publish -p blackhawk-unifomr` is deferred until `WIRE.md` is stable. Until then, consume via git or path dependency:
+It is not on crates.io yet. Until it is, consume via git or path dependency:
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.5" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.9" }
 ```
 
 ### 2. `blackhawk` Rust FFI crate
@@ -95,9 +96,13 @@ blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag =
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 
-### 3. iOS & Android binaries
+### 3. `blackhawk-mcp`
 
-Prebuilt XCFramework / AAR archives are not published on this tag ([`Package.swift`](../Package.swift) remains a placeholder until release archives are attached). Mobile builds invoke [`scripts/build-ios.sh`](../scripts/build-ios.sh) and [`scripts/build-android.sh`](../scripts/build-android.sh). Android pins `third_party/blackhawk` as a git submodule for F-Droid (`submodules: true`), while Kotlin package `com.nighthawkapps.lib.uniffi.blackhawk` remains the stable ABI.
+Each release attaches a Linux x86_64 build of the [MCP server](../crates/blackhawk-mcp/README.md) with a `SHA256SUMS.txt`. Other platforms build it from source.
+
+### 4. iOS & Android libraries
+
+Prebuilt XCFramework / AAR archives are not published ([`Package.swift`](../Package.swift) is a placeholder until a release attaches them). Mobile builds invoke [`scripts/build-ios.sh`](../scripts/build-ios.sh) and [`scripts/build-android.sh`](../scripts/build-android.sh) for the wallet library, and `scripts/build-ios-rtc.sh` and `scripts/build-android-rtc.sh` for calls. Android pins `third_party/blackhawk` as a git submodule for F-Droid (`submodules: true`), while Kotlin package `com.nighthawkapps.lib.uniffi.blackhawk` remains the stable ABI.
 
 Regenerate UniFFI bindings manually:
 
@@ -146,9 +151,9 @@ root. Identity signatures (Ed25519) are not post-quantum.
 
 ## Security highlights
 
-- **Zero production `.unwrap()` calls** in `blackhawk`, `blackhawk-unifomr` and `blackhawk-scan`; `[lints.rust] warnings = "deny"` is enforced on all three crates.
+- **Zero production `.unwrap()` calls** in `blackhawk`, `blackhawk-unifomr` and `blackhawk-scan`; `[lints.rust] warnings = "deny"` is set on every crate.
 - **Nym + Arti Tor + Direct lock:** `transport_manager` supports atomic route switching and a fail-closed `set_direct_disabled(true)` lock.
-- **Fail-closed optional features:** Calling chat or Nym entrypoints when built without `darkirc`/`nym` returns `DarkfiWalletNativeError::FeatureDisabled` without mutating active transport state.
+- **Fail-closed optional features:** Calling chat or Nym entrypoints when built without `darkirc`/`nym` returns `DarkfiWalletNativeError::FeatureDisabled` without changing the active transport.
 - **Post-quantum Double Ratchet (`NHDR1:` v3):** every DM between Nighthawk contacts, inside the standard upstream `irc2::crypto::saltbox` envelope. See [post-quantum DMs](#post-quantum-dms).
 - **Post-quantum TLS:** lightwalletd and `turns:` connections offer `X25519MLKEM768` first (pure Rust, `blackhawk-pq`), falling back to X25519.
 - **BLE Mesh static-key pinning:** Optional peer pubkey pinning for authenticated wallet control frames.

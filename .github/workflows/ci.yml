@@ -70,6 +70,9 @@ jobs:
       - name: Package blackhawk-unifomr
         run: cargo package -p blackhawk-unifomr --allow-dirty
 
+      - name: Check docs against the code
+        run: python3 scripts/check-docs.py
+
       - name: Validate changelog fragments
         env:
           BASE_REF: ${{ github.base_ref }}

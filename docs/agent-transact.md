@@ -191,7 +191,7 @@ fn open_testnet_wallet(
 `DarkfiWalletHandle::new` starts the background sync loop automatically.
 
 - **Trial decryption (`strict_omr_only: false`) is the standard method.** It downloads padded compact output ranges (`pad_block_range`, minimum 1024-block power-of-2 buckets) with `omit_omr_clues: true` and trial-decrypts locally.
-- **Experimental UnifOMR v2 + streaming Batch PIR (`strict_omr_only: true`)** is opt-in and refuses trial-decrypt fallback. Only enable it when `GetLightInfo` reports `omr_supported == true` and `GetOmrCapabilities` (`get_omr_capabilities`) reports `enabled == true` with `scheme == "unifomr-v2"`. Keep `strict_omr_only: false` for standard transactions.
+- **Experimental UnifOMR v3 with message PIR (`strict_omr_only: true`)** is opt-in and refuses trial-decrypt fallback. Only enable it when `GetLightInfo` reports `omr_supported == true` and `GetOmrCapabilities` (`get_omr_capabilities`) reports `enabled == true` with `scheme == "unifomr-v2"`. Keep `strict_omr_only: false` for standard transactions.
 
 Poll `sync_snapshot()` and `light_sync_snapshot()` until the wallet reaches `Synced` and `scanned_blocks >= chain_tip`:
 

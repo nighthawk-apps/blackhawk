@@ -1,6 +1,8 @@
-# UnifOMR v2 wire
+# UnifOMR v3 wire
 
-Source of truth: `src/params.rs`. This file is the integrator's copy of those constants. One scheme is implemented.
+Source of truth: [`src/params.rs`](src/params.rs). This file is the integrator's copy of those constants. One scheme is implemented.
+
+"UnifOMR v3" is the protocol described here, which came with light-wallet proto `3.0.0`: a recipient-signed, bucketed clue-key directory and fixed-shape message PIR. The clue cryptography did not change with it, so the scheme name on the wire is still `unifomr-v2`. Do not rename that string.
 
 | Field | Value | Meaning |
 |---|---|---|

@@ -28,7 +28,7 @@ This policy covers all seven crates in this workspace:
 
 - `crates/blackhawk` (wallet core, gRPC lightwallet client, sync engine, DarkIRC/ratchet DMs, NHID/contact cards, Nym/Tor transport, BLE mesh)
 - `crates/blackhawk-pq` (pure-Rust `X25519MLKEM768` TLS and ML-KEM-768 DM primitives)
-- `crates/blackhawk-unifomr` (UnifOMR v2 Param2 RLWE clues, BFV detection, streaming Batch PIR)
+- `crates/blackhawk-unifomr` (UnifOMR v3 Param2 RLWE clues, BFV detection, fixed-shape message PIR)
 - `crates/blackhawk-scan` (batched Sapling/DarkFi trial decryption)
 - `crates/blackhawk-rtc` and `crates/blackhawk-rtc-ffi` (1:1 encrypted voice/video calls, TURN/SOCKS5 stream relay)
 - `crates/blackhawk-mcp` (local stdio MCP server)
