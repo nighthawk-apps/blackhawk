@@ -78,7 +78,7 @@ unicode-normalization = "0.1.24"
 url = "2.5.8"
 zeroize = "1.9"
 x509-parser = "0.18"
-uniffi = { version = "0.32.2", features = ["scaffolding-ffi-buffer-fns", "cli"] }
+uniffi = { version = "0.33.0", features = ["scaffolding-ffi-buffer-fns", "cli"] }
 thiserror = "2"
 log = "0.4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
@@ -107,7 +107,7 @@ jni = { version = "0.22", default-features = false, optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 [build-dependencies]
-uniffi = { version = "0.32.2", features = ["build", "scaffolding-ffi-buffer-fns"] }
+uniffi = { version = "0.33.0", features = ["build", "scaffolding-ffi-buffer-fns"] }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]

@@ -12,7 +12,7 @@
 | **`blackhawk-unifomr`** | [`crates/blackhawk-unifomr`](crates/blackhawk-unifomr) | Pure-Rust UnifOMR v2 Param2 (ePrint 2026/910) RLWE clues, sparse BFV partial decryptor (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests), and streaming Batch PIR (zero DarkFi / AGPL deps) |
 | **`blackhawk-scan`** | [`crates/blackhawk-scan`](crates/blackhawk-scan) | Batched trial decryption of DarkFi notes: Zakura's same-scalar GLV ladder (`zakura-pasta-curves`) with a self-checked fallback to upstream `pasta_curves` GLV, then DarkFi's note KDF and ChaCha20-Poly1305. No DarkFi dependency, so moonshine shares it |
 | **`blackhawk-mcp`** | [`crates/blackhawk-mcp`](crates/blackhawk-mcp) | Local stdio MCP server wrapping `LightwalletClient` and `DarkfiWalletHandle` for agent network queries and opt-in, spend-capped wallet transfers |
-| **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL1` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
+| **`blackhawk-rtc`** (experimental) | [`crates/blackhawk-rtc`](crates/blackhawk-rtc) | 1:1 voice and video (`NHCALL2` signaling, DTLS-SRTP, Opus, H.264). Default policy is TURN relay only. Direct P2P is opt-in. Not a production call service |
 
 ## Faster trial decryption
 
@@ -25,7 +25,7 @@ On a Volla Phone Quintus, one Cortex-A78 core opens a note in 37 µs instead of 
 Test-only, not a shipped product surface yet:
 
 - **Nighthawk ID (`nhid1…`)** in `crates/blackhawk/src/nhid.rs`. Derived from the 22-word seed under `nighthawk-nhid-root-v1`, separate from spend keys (`nighthawk-drk-v1`). The signed contact card carries the ID, the DM public key, an ML-KEM-768 public key and call capability. It does not carry a `drk:` address. DMs between Nighthawk users run a post-quantum Double Ratchet (ML-KEM-768 + X25519) seeded from those card keys; DMs with stock DarkIRC users stay plain DarkIRC encryption. See [post-quantum DMs](docs/readme-extended.md#post-quantum-dms). Anyone who receives the ID can recognize it later. It does not reveal the seed or a balance.
-- **Voice and video** in `blackhawk-rtc`. Setup is a short `NHCALL1` frame inside an encrypted DarkIRC DM. Media is encrypted on the two endpoints. The default ICE policy sends those packets through a configured TURN relay so the peer does not learn your IP. The relay sees addresses and timing, not the decrypted call. `AllowDirectWithWarning` is opt-in and exposes the host address to the peer. Google STUN/TURN hosts are rejected. See the [`blackhawk-rtc` README](crates/blackhawk-rtc/README.md) and [API guide](docs/blackhawk-rtc-api.md). The [Communications SDK plan](docs/comm-sdk-plan.md) covers using identities, DMs and calls without the Nighthawk app.
+- **Voice and video** in `blackhawk-rtc`. Setup is a short `NHCALL2` frame inside an encrypted DarkIRC DM. Media is encrypted on the two endpoints. The default ICE policy sends those packets through a configured TURN relay so the peer does not learn your IP. The relay sees addresses and timing, not the decrypted call. `AllowDirectWithWarning` is opt-in and exposes the host address to the peer. Google STUN/TURN hosts are rejected. See the [`blackhawk-rtc` README](crates/blackhawk-rtc/README.md) and [API guide](docs/blackhawk-rtc-api.md). The [Communications SDK plan](docs/comm-sdk-plan.md) covers using identities, DMs and calls without the Nighthawk app.
 
 ## Quick start
 

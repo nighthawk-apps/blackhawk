@@ -26,7 +26,7 @@ This document records the architecture and F-Droid build constraints for Nightha
 
 ## Signaling & Identity Binding
 
-- **Transport:** Compact binary/ASCII payloads prefixed with `NHCALL1:` (`MAX_OFFER_TLV_BYTES = 512`) carried inside DarkIRC `NHDR1` end-to-end encrypted DMs over the user's configured Nym / Tor / Direct DarkIRC path.
-- **Control channel:** Mid-call control messages (mute, camera toggle, keyframe requests) in `blackhawk-rtc::ControlMessage`.
-- **Authentication:** Call-signaling DTLS fingerprints (64-char SHA-256 hex from `CallEngine::local_dtls_fingerprint_hex()`) are exchanged in `NHCALL1:O` / `NHCALL1:A` and verified via 6-digit Short Authentication String (SAS) (`derive_call_sas`).
+- **Transport:** Compact ASCII frames prefixed with `NHCALL2:` (under 512 bytes) carried inside DarkIRC `NHDR1` end-to-end encrypted DMs over the user's configured Nym / Tor / Direct DarkIRC path.
+- **Control channel:** Mute, camera, hangup and the safety code's nonce travel over the encrypted call itself.
+- **Authentication:** The DTLS fingerprints of both sides are exchanged in `NHCALL2:O` / `NHCALL2:A` and verified by a 6-digit Short Authentication String (SAS) with a commitment ([API guide](blackhawk-rtc-api.md#9-verify-the-call-sas)).
 - **Capabilities:** Contact cards advertise `rtc-audio` and `rtc-video` alongside `dm` and `dr`.

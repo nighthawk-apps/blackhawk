@@ -8,7 +8,7 @@ This guide covers the API as it exists today: you wire the call engine to
 DarkIRC yourself. [`comm-sdk-plan.md`](comm-sdk-plan.md) describes the planned
 `Communicator` API that will do that wiring for you.
 
-> **Experimental.** The `NHCALL1` wire format and the FFI may still change.
+> **Experimental.** The `NHCALL2` wire format and the FFI may still change.
 
 ## Contents
 
@@ -30,7 +30,7 @@ DarkIRC yourself. [`comm-sdk-plan.md`](comm-sdk-plan.md) describes the planned
 |---|---|---|
 | Identity and contact cards | `libblackhawk` (`crates/blackhawk`) | `nhid_root_from_wallet_mnemonic`, `derive_nh_identity`, `format_contact_card`, `parse_contact_card`, `safety_number_for_nhids` |
 | Encrypted P2P messaging | `libblackhawk`, feature `darkirc` | `start_darkirc`, `register_dm_contact`, `send_chat_message`, `DarkircEventCallback` |
-| Calls | `libblackhawk_rtc` (`crates/blackhawk-rtc-ffi`) | `CallEngine`, `derive_call_sas` |
+| Calls | `libblackhawk_rtc` (`crates/blackhawk-rtc-ffi`) | `CallEngine` |
 
 The two libraries are separate on purpose. `libblackhawk_rtc` has no network
 code except its own media socket and does not know about DarkIRC, so your app
@@ -38,7 +38,7 @@ carries strings between the two:
 
 ```text
 DarkIRC DM in  --on_message-->  your app  --apply_signal-->  CallEngine
-CallEngine     --outgoing_signals-->  your app  --send_chat_message-->  DarkIRC DM out
+CallEngine  --poll().outgoing_signals-->  your app  --send_chat_message-->  DarkIRC DM out
 ```
 
 Rust users can depend on the crates directly. Kotlin and Swift users load the
@@ -143,169 +143,170 @@ registerDmContact(
   `dm_retry_delay_secs` schedule.
 - `send_chat_message` fails until the DAG has synced. Watch
   `darkirc_connection_phase()` for `connected`.
-- DarkIRC privmsgs are capped at 512 bytes per field. Every `NHCALL1` frame
+- DarkIRC privmsgs are capped at 512 bytes per field. Every `NHCALL2` frame
   fits.
 
 ## 5. Create a `CallEngine`
 
 ```kotlin
-val engine = CallEngine(
+val engine = CallEngine(                     // resolves the TURN host: not on the UI thread
     RtcEngineConfig(
-        video = false,
         icePolicy = RtcEngineIcePolicy.TURN_RELAY_ONLY,
         iceServers = listOf("turns:turn.example.org:5349"),
         disableDirectConnection = true,
-        turnCredentials = RtcTurnCredentials(user, password, ttlS = 3600uL),
+        turnCredentials = RtcTurnCredentials(user, password),
+        relaySocksPort = null,
     ),
 )
 ```
 
 | Field | Meaning |
 |---|---|
-| `video` | Default media for this engine. `start_outgoing` and `accept_incoming` can override it per call. |
 | `ice_policy` | `TurnRelayOnly` (default, hides your IP) or `AllowDirectWithWarning` (peer learns your IP). |
 | `ice_servers` | `turn:`, `turns:`, `stun:`, `stuns:` URIs. Google hosts are rejected. STUN is rejected under relay-only. |
 | `disable_direct_connection` | Forces relay-only even with `AllowDirectWithWarning`. Wire it to your app's "never connect directly" setting. |
-| `turn_credentials` | Long-term credentials for the first TURN server. Required for relay-only calls. |
-| `relay_socks_port` | Optional. The local Tor (Arti) or Nym SOCKS5 port: TURN then runs over TCP/TLS through that proxy, so the relay never sees the device's IP. Needs relay-only and a `turns:` or `?transport=tcp` server; `turns:` is preferred. Adds latency. |
+| `turn_credentials` | Long-term credentials for the TURN server. Required for relay-only calls. |
+| `relay_socks_port` | Optional. The local Tor (Arti) or Nym SOCKS5 port: TURN then runs over TLS through that proxy, so the relay never sees the device's IP. Needs relay-only and a `turns:` server. Adds latency. |
+| `relay_socks_username`, `relay_socks_password` | The proxy's credentials. Blackhawk's own Tor and Nym proxies require them (`current_socks_auth()`). |
 
-Construction fails with `ConfigError` for a bad URI or a policy violation.
-Each engine binds one UDP socket and handles one call at a time. Create a new
-engine per call.
+Construction fails with `ConfigError` for a bad URI, a policy violation, or a
+relay-only call without a usable TURN server. An engine handles one call and
+cannot be reused. It runs its own network thread, and releasing it hangs up.
 
 ## 6. Place a call
 
 ```kotlin
 val callId = randomHex(8)                    // 16 lowercase hex chars, from a CSPRNG
-val offer = engine.startOutgoing(callId, nowUnixS(), video = false)
-sendChatMessage(peerLabel, myNick, offer)    // NHCALL1:O|…
+engine.startOutgoing(callId, video = false)
 ```
 
-Then start the media loop (section 8). It emits ICE candidate frames
-(`NHCALL1:C|…`) that you must send the same way. Ringing (`R`) and the answer
-(`A`) arrive as DMs; pass them to `apply_signal`.
+Then read `poll` (section 8). It hands you the offer (`NHCALL2:O|…`) and the
+ICE candidates (`NHCALL2:C|…`). Send them to the peer in that order. Ringing
+(`R`), the answer (`A`) and the peer's candidates arrive as DMs; pass them to
+`apply_signal`.
 
 ## 7. Receive a call
 
-Route every incoming DM that starts with `NHCALL1:` to the engine for that
-contact. Never show these frames as chat text: candidate frames contain IP
-addresses.
+Route every incoming DM that starts with `NHCALL2:` to the engine of that call.
+Never show a call frame as chat text, whatever its version: candidates contain
+IP addresses.
 
 ```kotlin
+val anyCallFrame = Regex("^\\s*NHCALL\\d+:")
+
 fun onDm(channel: String, message: String, isOutgoing: Boolean) {
-    if (isOutgoing || !message.startsWith("NHCALL1:")) return showChat(channel, message)
-    val engine = engines.getOrPut(channel) { CallEngine(config) }
-    val replies = engine.applySignal(message, nowUnixS())
-    replies.forEach { sendChatMessage(channel, myNick, it) }   // e.g. NHCALL1:R
-    if (engine.poll(nowUnixS()).state == RtcEngineCallState.RINGING) showIncomingCall(channel)
+    if (!anyCallFrame.containsMatchIn(message)) return showChat(channel, message)
+    if (isOutgoing || !message.startsWith("NHCALL2:")) return
+    val (kind, callId) = message.removePrefix("NHCALL2:").split("|")
+    if (kind == "O" && callId !in endedCalls && engine == null) engine = CallEngine(config)
+    engine?.applySignal(message)                 // throws for a malformed or expired frame
+    if (engine?.poll()?.state == RtcEngineCallState.RINGING) showIncomingCall(channel)
 }
 
 // When the user accepts:
-val answer = engine.acceptIncoming(nowUnixS(), acceptVideo = false)
-answer?.let { sendChatMessage(channel, myNick, it) }            // NHCALL1:A|…
+engine.acceptIncoming(video = false)
 ```
 
-To decline, call `end()` and send the frame it returns (`NHCALL1:X`).
+To decline, call `end()` and send the frame it returns (`NHCALL2:X`).
 
 **Ordering:** DarkIRC delivers events in DAG order, not send order, so a
-candidate can arrive before its offer. Keep one engine per contact and pass
-every frame to it as soon as it arrives: an idle engine holds up to 32 early
-candidates and applies the ones for the right call when the offer lands.
+candidate can arrive before its offer. Hold a few and pass them on after the
+offer.
 
-## 8. Run the media loop
+**Replay:** DarkIRC can deliver an old frame again. Frames expire, and your app
+should remember the IDs of ended calls so that a repeated offer does not ring.
 
-Call `poll` every 10–20 ms on a background thread from the moment the call
-starts until it ends. Each `poll` reads the UDP socket, runs ICE, DTLS, SRTP and
-TURN, and returns state plus frames you must send.
+## 8. Move the media
+
+The engine's thread reads the socket, runs ICE, DTLS, SRTP and TURN, and paces
+video. Your app only reads the status and moves audio and video, each from
+whatever thread suits it:
 
 ```kotlin
-while (active) {
-    val r = engine.poll(nowUnixS())
-    r.outgoingSignals.forEach { sendChatMessage(channel, myNick, it) }
-    if (r.state == RtcEngineCallState.ENDED) break
-    if (r.mediaLinked) {
-        mic.read20ms()?.let { engine.pushPcm20ms(it, nowMs()) }       // 960 × i16, 48 kHz mono
-        while (true) { val pcm = engine.popPcm20ms() ?: break; speaker.write(pcm) }
-        camera.nextAccessUnit()?.let { engine.pushEncodedVideo(it) } // H.264 Annex-B
-        while (true) { val f = engine.popEncodedVideo() ?: break; decoder.render(f) }
-    }
-    r.sasCode?.let(ui::showSas)
-    delay(20)
-}
+// About every 100 ms:
+val s = engine.poll()
+s.outgoingSignals.forEach { sendChatMessage(channel, myNick, it) }
+if (s.state == RtcEngineCallState.ENDED) return callOver(s.endReason)
+s.sasCode?.let(ui::showSas)
+encoder.setBitrate(s.videoBitrateBps)
+if (s.keyframeWanted) encoder.requestKeyframe()
+
+// Microphone and speaker, 20 ms at a time (960 × i16 little-endian, 48 kHz mono):
+engine.pushAudio(mic.read20ms())
+speaker.write(engine.pullAudio() ?: return)       // null: the call is over
+
+// Camera and screen:
+engine.pushVideo(RtcVideoFrame(keyframe, timestampUs, rotation, annexB))
+engine.popVideo()?.let(decoder::render)
 ```
 
-- Audio frames must be exactly 960 samples. Anything else fails with
-  `MediaError`.
-- Video is H.264 Annex-B access units with a 90 kHz timestamp. Send a keyframe
-  first and whenever the far end asks for one.
-- `set_muted(true)` stops sending audio, and `set_video_enabled(false)` stops
-  sending video. Neither ends the call.
-- After a network change (Wi-Fi to cellular), call `regather_ice` and send the
-  frames it returns.
+- Audio frames must be exactly 1,920 bytes. Anything else fails with
+  `MediaError`. `pull_audio` returns silence while nothing arrives, so the
+  speaker can always play what it gets.
+- Video is H.264 Annex B, one access unit per frame, with SPS and PPS on every
+  keyframe. `pop_video` leaves out frames that depend on a lost one and asks
+  the peer for a keyframe itself.
+- `set_muted(true)` and `set_camera_on(false)` stop sending. The peer sees both
+  in `peer_muted` and `peer_camera_on`.
+- After a network change (Wi-Fi to cellular), call `regather_ice`. New
+  candidates appear in `outgoing_signals`.
 
 ## 9. Verify the call (SAS)
 
-When both DTLS fingerprints are known, `poll` returns `sas_code`, for example
-`"482 019"`. Both sides derive the same code from the call ID and both
-fingerprints. Show it prominently and ask the users to read it to each other.
-If the codes differ, end the call: the media is going through someone else.
+An active call always has a `sas_code`, for example `"482 019"`. Show it
+prominently and ask the users to read it to each other. If the codes differ, end
+the call: the media is going through someone else.
 
-You can recompute it yourself with
-`derive_call_sas(call_id, local_fp_hex, remote_fp_hex)`; `poll` also returns
-`remote_dtls_fp_hex`.
+The code covers the call ID, both DTLS fingerprints and a random 16-byte nonce
+from each side. The offer carries only a hash of the caller's nonce, the answer
+carries the callee's, and the caller reveals its own over the encrypted call.
+Nobody can therefore try values until two codes match. A nonce that does not
+fit its hash ends the call with `VerificationFailed`.
 
 ## 10. End a call
 
 ```kotlin
-engine.end(nowUnixS())?.let { sendChatMessage(channel, myNick, it) }  // NHCALL1:H
+engine.end()?.let { sendChatMessage(channel, myNick, it) }  // NHCALL2:H
 ```
 
-When the peer hangs up or declines, the next `poll` returns
-`state == Ended`. Drop the engine after that. A replayed offer for an ended
-call ID is ignored.
+When the peer hangs up or declines, `poll` returns `state == Ended` and an
+`end_reason`. Release the engine after that.
 
 ## 11. Reference
 
 ### `CallEngine`
 
-| Method | Returns | Notes |
-|---|---|---|
-| `constructor(config)` | engine | `ConfigError` on bad ICE config. Binds a UDP socket. |
-| `local_dtls_fingerprint_hex()` | 64 hex chars | SHA-256 of this engine's DTLS certificate. |
-| `local_ice_ufrag()` | string | |
-| `start_outgoing(call_id, now, video)` | `NHCALL1:O` frame | `InvalidState` unless idle. |
-| `accept_incoming(now, accept_video)` | `NHCALL1:A` frame or `None` | Only in `Ringing`. |
-| `apply_signal(wire, now)` | frames to send | Accepts any `NHCALL1:` frame, including candidates. `SignalError` for malformed or expired frames. |
-| `poll(now)` | `RtcPollResult` | Drive every 10–20 ms. |
-| `push_pcm_20ms(samples, ts_ms)` | | 960 samples, 48 kHz mono. |
-| `pop_pcm_20ms()` | samples or `None` | Decoded far-end audio. |
-| `push_encoded_video(frame)` / `pop_encoded_video()` | | H.264 Annex-B. |
-| `set_muted(bool)`, `set_video_enabled(bool)` | | |
-| `regather_ice(now)` | frames to send | After a network change. |
-| `end(now)` | `NHCALL1:H` or `X` frame, or `None` | Hang up or decline. |
+| Method | Notes |
+|---|---|
+| `constructor(config)` | `ConfigError` on bad ICE config. Resolves the TURN host, so never call it on a UI thread. |
+| `start_outgoing(call_id, video)` | `InvalidState` unless idle. |
+| `apply_signal(wire)` | Any `NHCALL2:` frame of this call. `SignalError` for malformed or expired frames. |
+| `accept_incoming(video)` | Only in `Ringing`. |
+| `poll()` | `RtcCallStatus`, about every 100 ms. |
+| `push_audio(pcm)`, `pull_audio()` | 20 ms of 48 kHz mono, 1,920 bytes. |
+| `push_video(frame)`, `pop_video()` | H.264 Annex B. |
+| `set_muted(bool)`, `set_camera_on(bool)` | |
+| `regather_ice()` | After a network change. |
+| `end()` | The `NHCALL2:H` or `X` frame to send, or `None`. |
 
-`RtcPollResult`: `state`, `media_linked`, `outgoing_signals`, `sas_code`,
-`remote_ufrag`, `remote_dtls_fp_hex`, `remote_candidate_count`, and
-`audio_tx_frames` / `audio_rx_frames` / `video_tx_frames` / `video_rx_frames`
-counters.
+`RtcCallStatus`: `state`, `end_reason`, `media_linked`, `sas_code`,
+`peer_muted`, `peer_camera_on`, `keyframe_wanted`, `video_bitrate_bps` and
+`outgoing_signals`.
 
 States: `Idle → Offering → Connecting → Active → Ended` for the caller, and
-`Idle → Ringing → Connecting → Active → Ended` for the callee.
+`Idle → Ringing → Connecting → Active → Ended` for the callee. End reasons:
+`Local`, `PeerHungUp`, `PeerRejected`, `ConnectionLost`, `VerificationFailed`.
 
-### `NHCALL1` wire format
-
-Lifecycle frame:
-
-```text
-NHCALL1:<K>|<call_id>|<unix_s>|<video 0|1>|<ice_ufrag or ->|<dtls_fp_hex or ->
-K: O offer · A answer · R ringing · H hangup · X reject
-```
-
-ICE candidate frame:
+### `NHCALL2` wire format
 
 ```text
-NHCALL1:C|<call_id>|<unix_s>|<r|s|h>|<u|t>|<ip>|<port>|<ufrag or ->|<pwd or ->
-r relay · s server-reflexive · h host;  u UDP · t TCP
+NHCALL2:O|<call_id>|<unix_s>|<video 0|1>|<ice_ufrag>|<ice_pwd>|<dtls_fp hex>|<sha256 commitment hex>
+NHCALL2:A|<call_id>|<unix_s>|<video 0|1>|<ice_ufrag>|<ice_pwd>|<dtls_fp hex>|<nonce hex>
+NHCALL2:C|<call_id>|<unix_s>|<r|s|h>|<ip>|<port>
+NHCALL2:<R|H|X>|<call_id>|<unix_s>
+
+O offer · A answer · C candidate (r relay, s server-reflexive, h host)
+R ringing · H hangup · X reject
 ```
 
 | Frame | Valid for |
@@ -315,7 +316,7 @@ r relay · s server-reflexive · h host;  u UDP · t TCP
 | `R`, `H`, `X`, `C` | 120 s |
 
 All frames allow 10 s of clock skew. Under relay-only, `h` and `s` candidates
-are neither sent nor accepted.
+are neither sent nor accepted. `NHCALL1` frames of older apps are not accepted.
 
 ### Capability tokens
 

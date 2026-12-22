@@ -30,9 +30,6 @@ pub const DOMAIN_NHID_DM_X25519: &str = "nighthawk-nhid-dm-x25519-v1";
 /// v2 signs the ML-KEM-768 key (`q`) too.
 pub const DOMAIN_CARD_SIG: &[u8] = b"nighthawk-card-v2\0";
 
-/// Domain separator prefix for signed call-signaling payloads (`NHCALL1:`).
-pub const DOMAIN_CALL_SIG: &[u8] = b"nighthawk-call-v1\0";
-
 /// BLAKE3 derive-key context for symmetric safety numbers over NH ID public keys.
 pub const DOMAIN_SAFETY_NUMBER: &str = "nighthawk-nhid-safety-number-v1";
 
@@ -852,33 +849,6 @@ pub fn safety_number_for_nhids(
     Ok(groups.join(" "))
 }
 
-/// Sign a call-signaling payload (`NHCALL1:`) under `DOMAIN_CALL_SIG`.
-pub fn sign_call_signal(nhid_root: &[u8; 32], persona_index: u32, payload: &[u8]) -> [u8; 64] {
-    let signing_key = signing_key_from_root(nhid_root, persona_index);
-    let mut msg = Vec::with_capacity(DOMAIN_CALL_SIG.len() + payload.len());
-    msg.extend_from_slice(DOMAIN_CALL_SIG);
-    msg.extend_from_slice(payload);
-    signing_key.sign(&msg).to_bytes()
-}
-
-/// Verify a call-signaling signature (`NHCALL1:`) against a peer `nhid1…`.
-pub fn verify_call_signal(
-    nhid: &str,
-    payload: &[u8],
-    sig: &[u8; 64],
-) -> Result<(), DarkfiWalletNativeError> {
-    let pk_bytes = decode_nhid(nhid)?;
-    let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
-        .map_err(|_| DarkfiWalletNativeError::CryptoError("invalid ed25519 public key".into()))?;
-    let signature = Signature::from_bytes(sig);
-    let mut msg = Vec::with_capacity(DOMAIN_CALL_SIG.len() + payload.len());
-    msg.extend_from_slice(DOMAIN_CALL_SIG);
-    msg.extend_from_slice(payload);
-    verifying_key
-        .verify_strict(&msg, &signature)
-        .map_err(|_| DarkfiWalletNativeError::CryptoError("invalid call signal signature".into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,38 +1223,5 @@ mod tests {
             assert_eq!(g.len(), 5);
             assert!(g.chars().all(|ch| ch.is_ascii_digit()));
         }
-    }
-
-    #[test]
-    fn call_signal_sign_verify_and_tamper_rejection() {
-        let root_vec = nhid_root_from_wallet_mnemonic(test_mnemonic_22()).expect("root");
-        let root: [u8; 32] = root_vec.clone().try_into().expect("32 bytes");
-        let id = derive_nh_identity(root_vec.clone(), 0, 0).expect("id");
-        let other = derive_nh_identity(root_vec, 1, 0).expect("other");
-
-        let payload = b"NHCALL1:offer:call42:dtls_fp";
-        let sig = sign_call_signal(&root, 0, payload);
-        assert!(verify_call_signal(&id.nhid, payload, &sig).is_ok());
-
-        // Tamper payload
-        let bad_payload = b"NHCALL1:offer:call43:dtls_fp";
-        assert!(matches!(
-            verify_call_signal(&id.nhid, bad_payload, &sig),
-            Err(DarkfiWalletNativeError::CryptoError(_))
-        ));
-
-        // Tamper signature
-        let mut bad_sig = sig;
-        bad_sig[10] ^= 0x01;
-        assert!(matches!(
-            verify_call_signal(&id.nhid, payload, &bad_sig),
-            Err(DarkfiWalletNativeError::CryptoError(_))
-        ));
-
-        // Wrong signer nhid
-        assert!(matches!(
-            verify_call_signal(&other.nhid, payload, &sig),
-            Err(DarkfiWalletNativeError::CryptoError(_))
-        ));
     }
 }

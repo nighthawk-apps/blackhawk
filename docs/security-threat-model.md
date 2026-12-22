@@ -10,7 +10,7 @@ This document is the living threat model for all seven workspace crates in `blac
 | `blackhawk-pq` | Pure-Rust post-quantum cryptography: `X25519MLKEM768` hybrid TLS key exchange for `rustls` (falling back to `X25519`) and ML-KEM-768 encapsulation for Nighthawk DM session initialization. |
 | `blackhawk-unifomr` | Pure-Rust UnifOMR v2 Param2 RLWE clues, sparse BFV detection key/digest codec (`~30 MiB` detection keys, `40 KiB` digests), clue-key directory bucketing, and fixed-shape streaming Batch PIR. |
 | `blackhawk-scan` | Batched trial decryption of DarkFi `AeadEncryptedNote`s using Zakura same-scalar GLV (`zakura-pasta-curves`, optional AArch64 asm) with startup self-check and automatic fallback to upstream `pasta_curves` GLV. |
-| `blackhawk-rtc` & `blackhawk-rtc-ffi` | Experimental 1:1 encrypted voice/video stack: `NHCALL1:` signaling frames inside encrypted DarkIRC DMs, DTLS-SRTP media bound to a 6-digit Short Authentication String (SAS), `TurnRelayOnly` default ICE policy, RFC 5389/5766 authenticated TURN over UDP or `turns:` through local Tor/Nym SOCKS5 proxies, and UniFFI `CallEngine` surface. |
+| `blackhawk-rtc` & `blackhawk-rtc-ffi` | Experimental 1:1 encrypted voice/video stack: `NHCALL2:` signaling frames inside encrypted DarkIRC DMs, DTLS-SRTP media bound to a 6-digit Short Authentication String (SAS) with a commitment, `TurnRelayOnly` default ICE policy, RFC 5389/5766 authenticated TURN over UDP or `turns:` through local Tor/Nym SOCKS5 proxies, and UniFFI `CallEngine` surface. |
 | `blackhawk-mcp` | Local **stdio** JSON-RPC 2.0 MCP server exposing read-only DarkFi network queries and opt-in, capability-gated wallet/token/DAO operations without ever binding a network listener or exporting seeds/viewing keys over a network. |
 
 ## 2. Assets to Protect
@@ -42,10 +42,11 @@ This document is the living threat model for all seven workspace crates in `blac
 ### T3: Voice/Video Relay & Signaling (`blackhawk-rtc`, `blackhawk-rtc-ffi`)
 - **Adversary:** Malicious or curious TURN relay operator, spoofed UDP source, malicious local/upstream SOCKS5 proxy, or MitM impersonating a peer.
 - **Controls:**
-  - Signaling (`NHCALL1:`) travels inside encrypted DarkIRC DMs with short replay windows and ended-call ID memory.
+  - Signaling (`NHCALL2:`) travels inside encrypted DarkIRC DMs with short replay windows. The apps remember ended call IDs.
   - `TurnRelayOnly` is the default ICE policy; `AllowDirectWithWarning` requires explicit opt-in and is overridden by `disable_direct_connection`. Google STUN/TURN hosts are unconditionally rejected.
   - TURN `Allocate`/`Refresh`/`CreatePermission` success responses require verified RFC 5389 `MESSAGE-INTEGRITY` under the long-term credential key, transaction ID matching, and monotonic nonce-generation tracking to prevent error retry loops.
   - `turns:` stream relay dials via local Tor/Nym SOCKS5 with strict RFC 1928/1929 version/status validation, remote DNS resolution through the proxy, and post-quantum TLS; DTLS-SRTP endpoints bind both fingerprints into a 6-digit SAS.
+  - The caller commits to its SAS nonce in the offer and reveals it over the encrypted call. A MitM holding a contact's DM keys therefore cannot search for certificates or nonces that give matching codes; it has one chance in a million per call. `NHCALL1` had no commitment and is refused.
 
 ### T4: Local AI Agent / MCP Host (`blackhawk-mcp`)
 - **Adversary:** Prompt-injected or misbehaving local MCP client/LLM sending malformed JSON-RPC, oversized frames, invalid parameters, or unauthorized spend/governance/export requests; unprivileged local users on a shared host.

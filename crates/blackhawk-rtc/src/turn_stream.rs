@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
+use rand::RngExt;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Shown by `Debug` in place of a credential.
@@ -369,8 +369,7 @@ fn socks5_connect<S: Read + Write>(
             rfc1929_auth(s, username.as_bytes(), password.as_bytes())?;
         }
         (0x02, SocksAuth::Isolation) => {
-            let mut bytes = [0u8; 8];
-            rand::thread_rng().fill_bytes(&mut bytes);
+            let bytes: [u8; 8] = rand::rng().random();
             let user: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             rfc1929_auth(s, user.as_bytes(), b"x")?;
         }

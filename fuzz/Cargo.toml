@@ -38,6 +38,13 @@ sysinfo = { path = "../vendor/sysinfo-0.38.4" }
 
 
 [[bin]]
+name = "audio_playout"
+path = "fuzz_targets/audio_playout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "call_signal"
 path = "fuzz_targets/call_signal.rs"
 test = false
@@ -47,13 +54,6 @@ bench = false
 [[bin]]
 name = "contact_card"
 path = "fuzz_targets/contact_card.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "h264_depacketizer"
-path = "fuzz_targets/h264_depacketizer.rs"
 test = false
 doc = false
 bench = false

@@ -1,46 +1,73 @@
-//! Live 1:1 WebRTC media session powered by `str0m` (pure-Rust DTLS-SRTP + ICE)
-//! and `opus-pure` (pure-Rust RFC 6716 Opus codec), plus RFC 6184 H.264 RTP bridging.
+//! One live 1:1 call: signaling state, ICE and DTLS-SRTP (`str0m`), TURN,
+//! speech and H.264 video. [`CallSession`] does no waiting of its own;
+//! [`crate::engine`] feeds it packets and time.
 
 use std::collections::VecDeque;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES};
-use rand::Rng;
+use rand::RngExt;
+use sha2::{Digest, Sha256};
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::crypto::Fingerprint;
 use str0m::format::Codec;
-use str0m::media::{MediaKind, Mid, Pt};
-use str0m::net::{Protocol, Receive};
-use str0m::rtp::{RtpWrite, SeqNo, Ssrc};
+use str0m::media::{Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Pt};
+use str0m::net::{Protocol, Receive, Transmit};
+use str0m::rtp::{Ssrc, VideoOrientation};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
 use thiserror::Error;
 
+use crate::audio::{silence, PlayoutBuffer, SpeechEncoder};
 use crate::media::{
-    AudioFramePcm, TurnCredentials, VideoCodec, VideoFrameEncoded, AUDIO_CHANNELS,
-    AUDIO_FRAME_SAMPLES_20MS, AUDIO_SAMPLE_RATE_HZ,
+    CallBeacon, EncodedVideoFrame, TurnCredentials, VideoRotation, AUDIO_FRAME_SAMPLES_20MS,
 };
 use crate::signaling::{
-    decode_any, CallSignal, IceCandidateFrame, IceCandidateType, IceTransport, SignalError,
+    derive_call_sas, CallBody, CallFrame, IceCandidate, IceCandidateType, MediaParams, SasNonce,
+    SasShare, SignalError,
 };
-use crate::turn::TurnClient;
+use crate::turn::{any_ip, source_ip, StunBinding, TurnClient};
 use crate::turn_stream::TurnStream;
-use crate::video_rtp::{packetize_h264_annex_b, H264Depacketizer};
-use crate::{
-    CallTransition, RtcCallConfig, RtcCallHandle, RtcCallState, RtcConfigError,
-    MAX_REMOTE_CANDIDATES,
-};
+use crate::{RtcCallConfig, RtcCallState, RtcConfigError};
 
-const PT_H264_DYNAMIC: u8 = 100;
-const MAX_RX_AUDIO_FRAMES: usize = 25;
-const MAX_RX_VIDEO_FRAMES: usize = 15;
-const OPUS_TARGET_BITRATE_BPS: i32 = 32_000;
-/// Candidates held while no call exists yet. DarkIRC delivers events in DAG
-/// order, not send order, so a trickled candidate can land before its offer.
-const MAX_EARLY_CANDIDATES: usize = 32;
+/// Most remote ICE candidates kept per call. A 1:1 call needs a handful; the
+/// cap stops a peer (or a replayed DAG) trickling candidates without bound.
+const MAX_REMOTE_CANDIDATES: usize = 64;
+/// Received video frames waiting for the app (one second at 30 fps).
+const MAX_VIDEO_QUEUE: usize = 30;
+
+const PT_H264: u8 = 100;
+const PT_H264_RESEND: u8 = 101;
+
+/// Rate assumed until the network has been measured.
+const START_BITRATE_BPS: u64 = 400_000;
+/// Speech with its packet headers, set aside before video gets its share.
+const AUDIO_BITRATE_BPS: u64 = 60_000;
+const MIN_VIDEO_BITRATE_BPS: u64 = 100_000;
+const MAX_VIDEO_BITRATE_BPS: u64 = 1_500_000;
+/// Tor and Nym routes stall when pushed harder.
+const MAX_PROXIED_VIDEO_BITRATE_BPS: u64 = 400_000;
+
+/// Gap between requests for a fresh video frame.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+/// An answered call that has not connected by then never will.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// A connected call without a working path for this long is over.
+const LOST_TIMEOUT: Duration = Duration::from_secs(30);
+/// A changed [`CallBeacon`] is repeated after 50 ms, 100 ms, 200 ms and so on,
+/// then once a second.
+const BEACON_FIRST_REPEAT: Duration = Duration::from_millis(50);
+const BEACON_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a caller may take to reveal its safety-code nonce once the call is
+/// encrypted. It normally arrives with the first packets.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the transport outlives the call: enough to say goodbye four times.
+const GOODBYE_LINGER: Duration = Duration::from_millis(500);
+/// Minimum gap between redials of a dropped relay-proxy stream.
+const TURN_STREAM_REDIAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
-pub enum LiveSessionError {
+pub enum CallError {
     #[error("invalid RTC configuration: {0}")]
     Config(#[from] RtcConfigError),
     #[error("signaling error: {0}")]
@@ -52,459 +79,554 @@ pub enum LiveSessionError {
     #[error("WebRTC engine error: {0}")]
     Rtc(#[from] RtcError),
     #[error("Opus codec error: {0}")]
-    Opus(String),
+    Opus(#[from] opus_pure::Error),
     #[error("invalid PCM frame (expected 48 kHz mono 960 samples)")]
     InvalidPcmFrame,
-    #[error("invalid video frame payload")]
-    InvalidVideoFrame,
 }
 
-/// Snapshot returned by [`LiveCallSession::poll`].
+/// Why a call is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallEndReason {
+    /// This side hung up or declined.
+    Local,
+    PeerHungUp,
+    PeerRejected,
+    /// The media path never came up, or was lost for too long.
+    ConnectionLost,
+    /// The caller did not reveal the safety-code nonce it had committed to:
+    /// somebody is tampering with the call.
+    VerificationFailed,
+}
+
+/// What the app shows and does, read at a leisurely pace with
+/// [`crate::CallEngine::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LivePollResult {
+pub struct CallStatus {
     pub state: RtcCallState,
+    pub end_reason: Option<CallEndReason>,
     pub media_linked: bool,
-    pub outgoing_signals: Vec<String>,
+    /// Six digits to compare by voice. An active call always has them.
     pub sas_code: Option<String>,
-    pub remote_ufrag: String,
-    pub remote_dtls_fp_hex: String,
-    pub remote_candidate_count: usize,
-    pub audio_tx_frames: u64,
-    pub audio_rx_frames: u64,
-    pub video_tx_frames: u64,
-    pub video_rx_frames: u64,
+    pub peer_muted: bool,
+    pub peer_camera_on: bool,
+    /// The peer cannot decode our video until it gets a keyframe.
+    pub keyframe_wanted: bool,
+    /// What the video encoder should aim for right now.
+    pub video_bitrate_bps: u32,
+    /// `NHCALL2:` frames to send to the peer over DarkIRC, in order.
+    pub outgoing_signals: Vec<String>,
 }
 
-/// Live 1:1 WebRTC media + signaling session combining [`RtcCallHandle`],
-/// `str0m::Rtc` (Direct API), non-blocking UDP/TURN transport, pure-Rust Opus,
-/// and RFC 6184 H.264 RTP packetization.
-pub struct LiveCallSession {
-    handle: RtcCallHandle,
+struct CallInfo {
+    id: String,
+    incoming: bool,
+}
+
+/// One call, from its offer to its end. A session is never reused: its DTLS
+/// certificate, ICE credentials and safety-code nonce belong to this call.
+pub(crate) struct CallSession {
+    config: RtcCallConfig,
+    state: RtcCallState,
+    end_reason: Option<CallEndReason>,
+    call: Option<CallInfo>,
+    local: MediaParams,
+    remote: Option<MediaParams>,
+    nonce: SasNonce,
+    /// Callee only: what the caller's nonce must hash to.
+    remote_commitment: Option<[u8; 32]>,
+    sas_code: Option<String>,
+    muted: bool,
+    camera_on: bool,
+    peer_muted: bool,
+    peer_camera_on: bool,
+
     rtc: Rtc,
     /// The call's UDP socket. `None` in relay-proxy mode: TURN then runs over
     /// the Tor/Nym stream and nothing on the device listens for UDP.
-    socket: Option<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
     local_addr: SocketAddr,
-    local_ufrag: String,
-    local_pwd: String,
-    local_dtls_fp_hex: String,
-    turn_client: Option<TurnClient>,
+    turn: Option<TurnClient>,
     /// Relay-proxy mode: the TURN connection over Tor/Nym. `None` uses `socket`.
     turn_stream: Option<TurnStream>,
     /// Last time a dropped relay-proxy stream was redialled.
     turn_stream_redial_at: Option<Instant>,
-    relay_proxy: Option<crate::RelayProxy>,
-    is_caller: Option<bool>,
-    dtls_configured: bool,
+    /// Our relay address as `str0m` knows it.
+    relay_candidate: Option<Candidate>,
+    /// Direct mode: looks up our public address.
+    stun: Option<StunBinding>,
+    /// Our candidates the peer has been told about.
+    announced: Vec<IceCandidate>,
+    remote_candidates: Vec<IceCandidate>,
+    outgoing_signals: VecDeque<String>,
+    next_timeout: Instant,
+
     dtls_connected: bool,
-    media_declared: bool,
     media_linked: bool,
-    local_host_candidate_emitted: bool,
-    local_relay_candidate_emitted: bool,
-    pending_outgoing_signals: VecDeque<String>,
-    pending_remote_candidates: Vec<IceCandidateFrame>,
-    early_candidates: VecDeque<IceCandidateFrame>,
-    /// UDP packets dropped under relay-only because they did not come from
-    /// the TURN server.
-    dropped_unsolicited: u64,
-    next_timeout: Option<Instant>,
-    opus_encoder: OpusEncoder,
-    opus_decoder: OpusDecoder,
-    h264_depacketizer: H264Depacketizer,
-    rx_audio_queue: VecDeque<Vec<i16>>,
-    rx_video_queue: VecDeque<VideoFrameEncoded>,
+    /// Since when an answered call has been without a working path.
+    unlinked_since: Option<Instant>,
+    /// When the call ended and `str0m` can be shut down.
+    close_at: Option<Instant>,
+    closed: bool,
+    /// Our and the peer's stream ids, once the call is answered.
+    ssrcs: Option<[Ssrcs; 2]>,
+    /// Counts changes of our mute, camera and end state.
+    revision: u32,
+    beacon_repeat: Duration,
+    beacon_due: Option<Instant>,
+    peer_revision: Option<u32>,
+
     audio_mid: Mid,
     video_mid: Mid,
     pt_opus: Pt,
-    pt_h264: Pt,
-    audio_tx_ssrc: Option<Ssrc>,
-    video_tx_ssrc: Option<Ssrc>,
-    audio_seq: u64,
-    audio_rtp_ts: u32,
-    video_seq: u64,
-    audio_tx_frames: u64,
-    audio_rx_frames: u64,
-    video_tx_frames: u64,
-    video_rx_frames: u64,
+    encoder: SpeechEncoder,
+    playout: PlayoutBuffer,
+    audio_samples_sent: u64,
+    video_queue: VecDeque<EncodedVideoFrame>,
+    /// Received video cannot be decoded before the next keyframe.
+    video_broken: bool,
+    keyframe_asked_at: Option<Instant>,
+    keyframe_wanted: bool,
+    video_bitrate_bps: u64,
+    /// UDP packets dropped under relay-only because they did not come from
+    /// the TURN server.
+    dropped_unsolicited: u64,
 }
 
-impl LiveCallSession {
-    /// Construct a new live session bound to an ephemeral UDP port on the discovered local IP
-    /// (or `127.0.0.1` when no non-loopback route exists).
-    pub fn new(
+impl CallSession {
+    /// A session on an ephemeral UDP port of `bind_ip`, or without it of any
+    /// address that reaches the server. In relay-proxy mode no UDP socket is
+    /// bound.
+    pub(crate) fn new(
         config: RtcCallConfig,
-        turn_credentials: Option<TurnCredentials>,
-    ) -> Result<Self, LiveSessionError> {
-        Self::new_with_bind_ip(config, turn_credentials, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-    }
-
-    /// Construct a new live session bound to an explicit local IP (useful for loopback tests).
-    /// In relay-proxy mode no UDP socket is bound and `bind_ip` is unused.
-    pub fn new_with_bind_ip(
-        config: RtcCallConfig,
-        turn_credentials: Option<TurnCredentials>,
-        bind_ip: IpAddr,
-    ) -> Result<Self, LiveSessionError> {
-        let handle = RtcCallHandle::new(config.clone())?;
-
+        turn_credentials: Option<&TurnCredentials>,
+        bind_ip: Option<IpAddr>,
+    ) -> Result<Self, CallError> {
+        config.validate()?;
+        let relay_only = config.requires_turn_relay();
         let ice_servers = config.preferred_ice_servers();
-        let turn_client = match config.relay_proxy {
-            Some(_) => TurnClient::from_config_for_stream(&ice_servers, turn_credentials.as_ref()),
-            None => TurnClient::from_config(&ice_servers, turn_credentials.as_ref()),
+        let turn = match config.relay_proxy {
+            Some(_) => TurnClient::from_config_for_stream(&ice_servers, turn_credentials),
+            None => TurnClient::from_config(&ice_servers, turn_credentials),
         };
         // Fail closed: a relay-only call without a TURN client could never connect.
-        if config.requires_turn_relay() && turn_client.is_none() {
+        if relay_only && turn.is_none() {
             return Err(RtcConfigError::NoUsableTurnServer.into());
         }
-
-        let (socket, local_addr) = if config.relay_proxy.is_some() {
-            (None, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        // Relay-only never asks for our public address, let alone sends it.
+        let stun = if relay_only {
+            None
         } else {
-            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
-            socket.set_nonblocking(true)?;
-            let bound_addr = socket.local_addr()?;
-            let effective_ip = if bound_addr.ip().is_unspecified() {
-                discover_local_ipv4()
-            } else {
-                bound_addr.ip()
-            };
-            (
-                Some(socket),
-                SocketAddr::new(effective_ip, bound_addr.port()),
-            )
+            StunBinding::from_config(&ice_servers)
         };
-
-        let local_ufrag = random_alnum(8);
-        let local_pwd = random_alnum(24);
-
-        let mut rtc_cfg = RtcConfig::new()
-            .set_local_ice_credentials(str0m::ice::IceCreds {
-                ufrag: local_ufrag.clone(),
-                pass: local_pwd.clone(),
-            })
-            .set_rtp_mode(true);
-        rtc_cfg.codec_config().clear();
-        rtc_cfg.codec_config().enable_opus(true, false);
-        rtc_cfg
-            .codec_config()
-            .add_h264(Pt::new_with_value(PT_H264_DYNAMIC), None, true, 0x42e01f);
-
-        let mut rtc = rtc_cfg.build(Instant::now());
-        let fp_bytes = rtc.direct_api().local_dtls_fingerprint().bytes.clone();
-        let local_dtls_fp_hex = hex_lower(&fp_bytes);
-
-        if !config.requires_turn_relay() {
-            let host_cand = Candidate::host(local_addr, "udp").map_err(RtcError::Ice)?;
-            rtc.add_local_candidate(host_cand);
-        }
-
         let turn_stream = match (
             &config.relay_proxy,
-            turn_client.as_ref().and_then(TurnClient::stream_target),
+            turn.as_ref().and_then(TurnClient::stream_target),
         ) {
             (Some(proxy), Some(target)) => Some(TurnStream::connect(proxy, target.clone())),
             _ => None,
         };
 
-        let mut opus_encoder = OpusEncoder::new(
-            AUDIO_SAMPLE_RATE_HZ as i32,
-            AUDIO_CHANNELS as usize,
-            Application::Voip,
-        )
-        .map_err(|e| LiveSessionError::Opus(format!("encoder init: {e}")))?;
-        opus_encoder.bitrate_bps = OPUS_TARGET_BITRATE_BPS;
+        let (socket, local_addr) = if config.relay_proxy.is_some() {
+            (None, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        } else {
+            // One socket speaks one address family, and it has to be the server's.
+            let server = turn.as_ref().map(TurnClient::server_addr);
+            let server = server.or_else(|| stun.as_ref().map(StunBinding::server_addr));
+            let bind_ip = bind_ip.unwrap_or_else(|| any_ip(server.is_some_and(|s| s.is_ipv6())));
+            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+            let bound = socket.local_addr()?;
+            let ip = if bound.ip().is_unspecified() {
+                discover_local_ip(bound.is_ipv6())
+            } else {
+                bound.ip()
+            };
+            (Some(Arc::new(socket)), SocketAddr::new(ip, bound.port()))
+        };
 
-        let opus_decoder = OpusDecoder::new(AUDIO_SAMPLE_RATE_HZ as i32, AUDIO_CHANNELS as usize)
-            .map_err(|e| LiveSessionError::Opus(format!("decoder init: {e}")))?;
-
-        let pt_opus = rtc
-            .codec_config()
-            .params()
-            .iter()
+        let now = Instant::now();
+        let ice_ufrag = random_alnum(8);
+        let ice_pwd = random_alnum(24);
+        let mut rtc_config = RtcConfig::new()
+            .set_local_ice_credentials(str0m::ice::IceCreds {
+                ufrag: ice_ufrag.clone(),
+                pass: ice_pwd.clone(),
+            })
+            // PlayoutBuffer does its own reordering.
+            .set_reordering_size_audio(0)
+            .enable_bwe(Some(Bitrate::bps(START_BITRATE_BPS)));
+        let codecs = rtc_config.codec_config();
+        codecs.clear();
+        codecs.enable_opus(true, false);
+        codecs.add_h264(PT_H264.into(), Some(PT_H264_RESEND.into()), true, 0x42e01f);
+        let pt_opus = codecs
             .find(|p| p.spec().codec == Codec::Opus)
-            .map(|p| p.pt())
-            .unwrap_or_else(|| Pt::new_with_value(111));
-        let pt_h264 = Pt::new_with_value(PT_H264_DYNAMIC);
+            .map_or(111.into(), |p| p.pt());
+        let mut rtc = rtc_config.build(now);
+        let dtls_fp = rtc
+            .direct_api()
+            .local_dtls_fingerprint()
+            .bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| RtcError::RemoteSdp("DTLS fingerprint is not SHA-256".into()))?;
+        if !relay_only {
+            rtc.add_local_candidate(Candidate::host(local_addr, "udp").map_err(RtcError::Ice)?);
+        }
 
         let mut session = Self {
-            handle,
+            config,
+            state: RtcCallState::Idle,
+            end_reason: None,
+            call: None,
+            local: MediaParams {
+                video: false,
+                ice_ufrag,
+                ice_pwd,
+                dtls_fp,
+            },
+            remote: None,
+            nonce: SasNonce::random(),
+            remote_commitment: None,
+            sas_code: None,
+            muted: false,
+            camera_on: false,
+            peer_muted: false,
+            peer_camera_on: false,
             rtc,
             socket,
             local_addr,
-            local_ufrag,
-            local_pwd,
-            local_dtls_fp_hex,
-            turn_client,
+            turn,
             turn_stream,
             turn_stream_redial_at: None,
-            relay_proxy: config.relay_proxy.clone(),
-            is_caller: None,
-            dtls_configured: false,
+            relay_candidate: None,
+            stun,
+            announced: Vec::new(),
+            remote_candidates: Vec::new(),
+            outgoing_signals: VecDeque::new(),
+            next_timeout: now,
             dtls_connected: false,
-            media_declared: false,
             media_linked: false,
-            local_host_candidate_emitted: false,
-            local_relay_candidate_emitted: false,
-            pending_outgoing_signals: VecDeque::new(),
-            pending_remote_candidates: Vec::new(),
-            early_candidates: VecDeque::new(),
-            dropped_unsolicited: 0,
-            next_timeout: None,
-            opus_encoder,
-            opus_decoder,
-            h264_depacketizer: H264Depacketizer::default(),
-            rx_audio_queue: VecDeque::with_capacity(MAX_RX_AUDIO_FRAMES),
-            rx_video_queue: VecDeque::with_capacity(MAX_RX_VIDEO_FRAMES),
+            unlinked_since: None,
+            close_at: None,
+            closed: false,
+            ssrcs: None,
+            revision: 0,
+            beacon_repeat: BEACON_FIRST_REPEAT,
+            beacon_due: None,
+            peer_revision: None,
             audio_mid: Mid::from("aud"),
             video_mid: Mid::from("vid"),
             pt_opus,
-            pt_h264,
-            audio_tx_ssrc: None,
-            video_tx_ssrc: None,
-            audio_seq: 1,
-            audio_rtp_ts: 0,
-            video_seq: 1,
-            audio_tx_frames: 0,
-            audio_rx_frames: 0,
-            video_tx_frames: 0,
-            video_rx_frames: 0,
+            encoder: SpeechEncoder::new()?,
+            playout: PlayoutBuffer::new()?,
+            audio_samples_sent: 0,
+            video_queue: VecDeque::new(),
+            video_broken: true,
+            keyframe_asked_at: None,
+            keyframe_wanted: false,
+            video_bitrate_bps: START_BITRATE_BPS - AUDIO_BITRATE_BPS,
+            dropped_unsolicited: 0,
         };
-        session.drain_rtc(Instant::now());
+        session.flush(now);
         Ok(session)
     }
 
-    pub fn local_dtls_fingerprint_hex(&self) -> &str {
-        &self.local_dtls_fp_hex
-    }
+    // --- Signaling -------------------------------------------------------
 
-    pub fn local_ice_ufrag(&self) -> &str {
-        &self.local_ufrag
-    }
-
-    pub fn local_ice_pwd(&self) -> &str {
-        &self.local_pwd
-    }
-
-    /// The call's UDP address; `0.0.0.0:0` in relay-proxy mode, which has no
-    /// UDP socket.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    pub fn state(&self) -> RtcCallState {
-        self.handle.state()
-    }
-
-    pub fn is_media_linked(&self) -> bool {
-        self.media_linked
-    }
-
-    pub fn sas_code(&self) -> Option<String> {
-        self.handle.sas_code()
-    }
-
-    pub fn set_muted(&mut self, muted: bool) {
-        self.handle.set_muted(muted);
-    }
-
-    pub fn set_video_enabled(&mut self, enabled: bool) {
-        self.handle.set_video_enabled(enabled);
-    }
-
-    pub fn is_muted(&self) -> bool {
-        self.handle.is_muted()
-    }
-
-    pub fn is_video_enabled(&self) -> bool {
-        self.handle.is_video_enabled()
-    }
-
-    /// Initiate an outgoing call and return the encoded `NHCALL1:O|...` wire string.
-    pub fn start_outgoing(
-        &mut self,
-        call_id: String,
-        now_unix_s: u64,
-        video: bool,
-    ) -> Result<String, LiveSessionError> {
-        let offer = self.handle.start_outgoing(
+    /// Place a call: the offer and our candidates go to `outgoing_signals`.
+    pub(crate) fn start_outgoing(&mut self, call_id: &str, video: bool) -> Result<(), CallError> {
+        if self.state != RtcCallState::Idle {
+            return Err(CallError::InvalidState(self.state));
+        }
+        self.local.video = video;
+        self.send_signal(
             call_id,
-            now_unix_s,
-            video,
-            self.local_ufrag.clone(),
-            self.local_dtls_fp_hex.clone(),
+            CallBody::Offer {
+                media: self.local.clone(),
+                commitment: self.nonce.commitment(call_id),
+            },
         )?;
-        self.is_caller = Some(true);
-        let wire = offer.encode()?;
-        self.queue_local_candidates(now_unix_s);
-        Ok(wire)
+        self.call = Some(CallInfo {
+            id: call_id.to_string(),
+            incoming: false,
+        });
+        self.camera_on = video;
+        self.state = RtcCallState::Offering;
+        self.announce_candidates();
+        Ok(())
     }
 
-    /// Accept an incoming call currently in [`RtcCallState::Ringing`], returning the `NHCALL1:A|...` wire string.
-    pub fn accept_incoming(
-        &mut self,
-        now_unix_s: u64,
-        accept_video: bool,
-    ) -> Result<String, LiveSessionError> {
-        let answer = self.handle.accept_incoming(
-            now_unix_s,
-            accept_video,
-            self.local_ufrag.clone(),
-            self.local_dtls_fp_hex.clone(),
-        )?;
-        self.is_caller = Some(false);
-        let wire = answer.encode()?;
-        self.queue_local_candidates(now_unix_s);
-        self.try_configure_transport(Instant::now());
-        Ok(wire)
-    }
-
-    /// Apply a remote `NHCALL1:` frame or ICE candidate wire string.
-    /// Returns any immediate signaling responses (such as `Ringing` or queued `NHCALL1:C|` candidates).
-    pub fn apply_signal(
-        &mut self,
-        wire: &str,
-        now_unix_s: u64,
-    ) -> Result<Vec<String>, LiveSessionError> {
-        let signal = decode_any(wire, now_unix_s)?;
-        match signal {
-            CallSignal::Frame(frame) => {
-                let transition = self.handle.apply_remote_frame(&frame);
-                match transition {
-                    CallTransition::IncomingOffer => {
-                        self.is_caller = Some(false);
-                        if let Some(ringing) = self.handle.build_ringing(now_unix_s) {
-                            if let Ok(r_wire) = ringing.encode() {
-                                self.pending_outgoing_signals.push_back(r_wire);
-                            }
-                        }
-                        self.replay_early_candidates(&frame.call_id, now_unix_s);
-                    }
-                    CallTransition::Answered => {
-                        // Re-emit local candidates once upon Answer so DarkIRC ordering
-                        // races prior to Answer cannot strand the callee without a candidate.
-                        self.local_host_candidate_emitted = false;
-                        self.local_relay_candidate_emitted = false;
-                        self.queue_local_candidates(now_unix_s);
-                        self.try_configure_transport(Instant::now());
-                    }
-                    CallTransition::EndedByPeer | CallTransition::RejectedByPeer => {
-                        self.media_linked = false;
-                    }
-                    CallTransition::RemoteRinging | CallTransition::Ignored => {}
-                }
-            }
-            CallSignal::Candidate(cand) => {
-                if matches!(
-                    self.handle.state(),
-                    RtcCallState::Idle | RtcCallState::Ended
-                ) {
-                    self.hold_early_candidate(cand);
-                } else {
-                    self.add_remote_candidate(cand);
-                }
-            }
-        }
-        Ok(self.take_outgoing_signals())
-    }
-
-    /// Push a 20 ms 48 kHz mono PCM frame (960 `i16` samples) for Opus encoding & SRTP transmission.
-    pub fn push_pcm_20ms(
-        &mut self,
-        samples: &[i16],
-        _timestamp_ms: u64,
-    ) -> Result<(), LiveSessionError> {
-        let frame = AudioFramePcm {
-            sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
-            channels: AUDIO_CHANNELS,
-            timestamp_ms: 0,
-            samples: samples.to_vec(),
+    /// Take the ringing call. Video needs the caller to have offered it.
+    pub(crate) fn accept_incoming(&mut self, video: bool) -> Result<(), CallError> {
+        let (RtcCallState::Ringing, Some(call), Some(remote)) =
+            (self.state, &self.call, &self.remote)
+        else {
+            return Err(CallError::InvalidState(self.state));
         };
-        if !frame.is_valid_20ms_opus_input() {
-            return Err(LiveSessionError::InvalidPcmFrame);
-        }
-        if !self.media_linked {
+        self.local.video = video && remote.video;
+        let call_id = call.id.clone();
+        self.send_signal(
+            &call_id,
+            CallBody::Answer {
+                media: self.local.clone(),
+                nonce: self.nonce,
+            },
+        )?;
+        self.connect(self.local.video)
+    }
+
+    /// Apply an `NHCALL2:` frame from the peer. Frames for another call, or
+    /// that make no sense in the current state, are ignored.
+    pub(crate) fn apply_signal(&mut self, wire: &str) -> Result<(), CallError> {
+        let frame = CallFrame::decode(wire, unix_now())?;
+        if let CallBody::Offer { media, commitment } = frame.body {
+            if self.state == RtcCallState::Idle {
+                self.send_signal(&frame.call_id, CallBody::Ringing)?;
+                self.call = Some(CallInfo {
+                    id: frame.call_id,
+                    incoming: true,
+                });
+                self.remote = Some(media);
+                self.remote_commitment = Some(commitment);
+                self.state = RtcCallState::Ringing;
+            }
             return Ok(());
         }
-        let ssrc = match self.audio_tx_ssrc {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+        let ours = self.call.as_ref().is_some_and(|c| c.id == frame.call_id);
+        if !ours || self.state == RtcCallState::Ended {
+            return Ok(());
+        }
+        match frame.body {
+            CallBody::Answer { media, nonce } if self.state == RtcCallState::Offering => {
+                let caller = SasShare {
+                    dtls_fp: self.local.dtls_fp,
+                    nonce: self.nonce,
+                };
+                let callee = SasShare {
+                    dtls_fp: media.dtls_fp,
+                    nonce,
+                };
+                self.sas_code = Some(derive_call_sas(&frame.call_id, &caller, &callee));
+                let video = self.camera_on && media.video;
+                self.remote = Some(media);
+                self.connect(video)?;
+            }
+            CallBody::Candidate(candidate) => self.add_remote_candidate(candidate),
+            CallBody::Hangup => self.finish(CallEndReason::PeerHungUp, Instant::now()),
+            CallBody::Reject => self.finish(CallEndReason::PeerRejected, Instant::now()),
+            CallBody::Offer { .. } | CallBody::Answer { .. } | CallBody::Ringing => {}
+        }
+        Ok(())
+    }
 
-        let pcm_to_encode: Vec<i16>;
-        let pcm_slice: &[i16] = if self.handle.is_muted() {
-            pcm_to_encode = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
-            &pcm_to_encode
+    /// Hang up or decline. The returned frame must also go out by DarkIRC, for
+    /// a peer the encrypted goodbye cannot reach.
+    pub(crate) fn end(&mut self) -> Option<String> {
+        let body = match self.state {
+            RtcCallState::Idle | RtcCallState::Ended => return None,
+            RtcCallState::Ringing => CallBody::Reject,
+            _ => CallBody::Hangup,
+        };
+        let call_id = self.call.as_ref()?.id.clone();
+        self.finish(CallEndReason::Local, Instant::now());
+        self.send_signal(&call_id, body).ok()?;
+        self.outgoing_signals.pop_back()
+    }
+
+    fn send_signal(&mut self, call_id: &str, body: CallBody) -> Result<(), SignalError> {
+        let wire = CallFrame {
+            call_id: call_id.to_string(),
+            unix_s: unix_now(),
+            body,
+        }
+        .encode()?;
+        self.outgoing_signals.push_back(wire);
+        Ok(())
+    }
+
+    /// End the call. The transport stays up briefly to deliver the goodbye.
+    fn finish(&mut self, reason: CallEndReason, now: Instant) {
+        if self.state == RtcCallState::Ended {
+            return;
+        }
+        self.state = RtcCallState::Ended;
+        self.end_reason = Some(reason);
+        self.media_linked = false;
+        self.video_queue.clear();
+        let peer_knows = matches!(
+            reason,
+            CallEndReason::PeerHungUp | CallEndReason::PeerRejected
+        );
+        if self.dtls_connected && !peer_knows {
+            self.close_at = Some(now + GOODBYE_LINGER);
+            self.send_changed_beacon(now);
         } else {
-            samples
-        };
+            self.close_at = Some(now);
+        }
+    }
 
-        let mut packet = vec![0u8; MAX_PACKET_BYTES];
-        let n = self
-            .opus_encoder
-            .encode_s16(pcm_slice, AUDIO_FRAME_SAMPLES_20MS, &mut packet)
-            .map_err(|e| LiveSessionError::Opus(format!("encode: {e}")))?;
-        packet.truncate(n);
+    /// End the call because of something the peer has not noticed yet.
+    fn abort(&mut self, reason: CallEndReason, now: Instant) {
+        if self.state == RtcCallState::Ended {
+            return;
+        }
+        if let Some(call_id) = self.call.as_ref().map(|c| c.id.clone()) {
+            let _ = self.send_signal(&call_id, CallBody::Hangup);
+        }
+        self.finish(reason, now);
+    }
+
+    // --- Transport -------------------------------------------------------
+
+    /// Our own addresses the policy lets the peer learn.
+    fn local_candidates(&self) -> impl Iterator<Item = IceCandidate> {
+        let host = (!self.config.requires_turn_relay()).then_some(IceCandidate {
+            kind: IceCandidateType::Host,
+            addr: self.local_addr,
+        });
+        let public = self.stun.as_ref().and_then(StunBinding::mapped_addr);
+        let public = public
+            .filter(|addr| *addr != self.local_addr)
+            .map(|addr| IceCandidate {
+                kind: IceCandidateType::ServerReflexive,
+                addr,
+            });
+        let relay = self.turn.as_ref().and_then(TurnClient::relayed_addr);
+        let relay = relay.map(|addr| IceCandidate {
+            kind: IceCandidateType::Relay,
+            addr,
+        });
+        [host, public, relay].into_iter().flatten()
+    }
+
+    /// Tell the peer about candidates it has not heard of. A callee's
+    /// addresses stay private until it takes the call.
+    fn announce_candidates(&mut self) {
+        if !matches!(
+            self.state,
+            RtcCallState::Offering | RtcCallState::Connecting | RtcCallState::Active
+        ) {
+            return;
+        }
+        let Some(call_id) = self.call.as_ref().map(|c| c.id.clone()) else {
+            return;
+        };
+        let new: Vec<IceCandidate> = self
+            .local_candidates()
+            .filter(|c| !self.announced.contains(c))
+            .collect();
+        for candidate in new {
+            if self
+                .send_signal(&call_id, CallBody::Candidate(candidate))
+                .is_ok()
+            {
+                self.announced.push(candidate);
+            }
+        }
+    }
+
+    /// Both sides are known: declare media and start ICE and DTLS.
+    fn connect(&mut self, video: bool) -> Result<(), CallError> {
+        let (Some(call), Some(remote)) = (&self.call, &self.remote) else {
+            return Err(CallError::InvalidState(self.state));
+        };
+        let is_caller = !call.incoming;
+        let ssrcs = derive_ssrcs(&call.id, is_caller);
+        let [mine, theirs] = &ssrcs;
+        let mut api = self.rtc.direct_api();
+        api.set_ice_controlling(is_caller);
+        api.set_remote_ice_credentials(str0m::ice::IceCreds {
+            ufrag: remote.ice_ufrag.clone(),
+            pass: remote.ice_pwd.clone(),
+        });
+        api.set_remote_fingerprint(Fingerprint {
+            hash_func: "sha-256".to_string(),
+            bytes: remote.dtls_fp.to_vec(),
+        });
+        api.start_dtls(is_caller)?;
+        api.declare_media(self.audio_mid, MediaKind::Audio);
+        api.declare_stream_tx(mine.audio, None, self.audio_mid, None);
+        api.expect_stream_rx(theirs.audio, None, self.audio_mid, None);
+        api.declare_media(self.video_mid, MediaKind::Video);
+        api.declare_stream_tx(mine.video, Some(mine.resend), self.video_mid, None);
+        api.expect_stream_rx(theirs.video, Some(theirs.resend), self.video_mid, None);
+        api.enable_twcc_feedback();
+        self.ssrcs = Some(ssrcs);
 
         let now = Instant::now();
-        let seq = SeqNo::from(self.audio_seq);
-        self.audio_seq = self.audio_seq.wrapping_add(1);
-        let ts = self.audio_rtp_ts;
-        self.audio_rtp_ts = self
-            .audio_rtp_ts
-            .wrapping_add(AUDIO_FRAME_SAMPLES_20MS as u32);
+        self.state = RtcCallState::Connecting;
+        self.unlinked_since = Some(now);
+        self.camera_on = video;
+        self.peer_camera_on = video;
+        self.update_wanted_bitrate();
+        for candidate in self.remote_candidates.clone() {
+            self.use_remote_candidate(candidate);
+        }
+        // Send our candidates again: DarkIRC may have lost the first ones.
+        self.announced.clear();
+        self.announce_candidates();
+        self.advance(now);
+        Ok(())
+    }
 
+    /// Keep a candidate the policy allows. Duplicates are dropped, and the
+    /// list stops at [`MAX_REMOTE_CANDIDATES`].
+    fn add_remote_candidate(&mut self, candidate: IceCandidate) {
+        if !self.config.accepts_remote_candidate(candidate.kind)
+            || self.remote_candidates.contains(&candidate)
+            || self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES
         {
-            let mut direct = self.rtc.direct_api();
-            if let Some(stream) = direct.stream_tx(&ssrc) {
-                stream.write_rtp(RtpWrite::new(self.pt_opus, seq, ts, now, packet));
-                self.audio_tx_frames += 1;
-            }
+            return;
         }
-        self.drain_rtc(now);
-        Ok(())
+        self.remote_candidates.push(candidate);
+        // Until the call is answered there is nothing to connect with.
+        if matches!(self.state, RtcCallState::Connecting | RtcCallState::Active) {
+            self.use_remote_candidate(candidate);
+            self.advance(Instant::now());
+        }
     }
 
-    /// Pop the next decoded 20 ms 48 kHz mono PCM frame (960 `i16` samples), if any.
-    pub fn pop_pcm_20ms(&mut self) -> Option<Vec<i16>> {
-        self.rx_audio_queue.pop_front()
-    }
-
-    /// Push an encoded H.264 Annex-B access unit for RFC 6184 RTP packetization & SRTP send.
-    pub fn push_encoded_video(&mut self, frame: VideoFrameEncoded) -> Result<(), LiveSessionError> {
-        if frame.codec != VideoCodec::H264 || frame.payload.is_empty() {
-            return Err(LiveSessionError::InvalidVideoFrame);
-        }
-        if !self.media_linked || !self.handle.is_video_enabled() {
-            return Ok(());
-        }
-        let ssrc = match self.video_tx_ssrc {
-            Some(s) => s,
-            None => return Ok(()),
+    fn use_remote_candidate(&mut self, IceCandidate { kind, addr }: IceCandidate) {
+        self.permit_relay_peer(addr);
+        let candidate = match kind {
+            IceCandidateType::Host => Candidate::host(addr, "udp"),
+            IceCandidateType::ServerReflexive => Candidate::server_reflexive(addr, addr, "udp"),
+            IceCandidateType::Relay => Candidate::relayed(addr, addr, "udp"),
         };
-        let chunks = packetize_h264_annex_b(&frame.payload);
-        if chunks.is_empty() {
-            return Ok(());
+        if let Ok(candidate) = candidate {
+            self.rtc.add_remote_candidate(candidate);
         }
-        let now = Instant::now();
-        for chunk in chunks {
-            let seq = SeqNo::from(self.video_seq);
-            self.video_seq = self.video_seq.wrapping_add(1);
-            let mut direct = self.rtc.direct_api();
-            if let Some(stream) = direct.stream_tx(&ssrc) {
-                stream.write_rtp(
-                    RtpWrite::new(self.pt_h264, seq, frame.timestamp_90khz, now, chunk.payload)
-                        .marker(chunk.marker),
-                );
-            }
-        }
-        self.video_tx_frames += 1;
-        self.drain_rtc(now);
-        Ok(())
     }
 
-    /// Pop the next reconstructed remote H.264 Annex-B access unit, if any.
-    pub fn pop_encoded_video(&mut self) -> Option<VideoFrameEncoded> {
-        self.rx_video_queue.pop_front()
+    /// Let `addr` reach us through the TURN server, once there is an allocation.
+    fn permit_relay_peer(&mut self, addr: SocketAddr) {
+        let packet = self
+            .turn
+            .as_mut()
+            .and_then(|turn| turn.build_create_permission(addr));
+        if let Some(packet) = packet {
+            self.send_turn(&packet);
+        }
+    }
+
+    /// Run when an allocation appears (candidates that arrived earlier could
+    /// not be permitted yet) and after a regather cleared the permissions.
+    fn permit_remote_candidates(&mut self) {
+        for candidate in self.remote_candidates.clone() {
+            self.permit_relay_peer(candidate.addr);
+        }
+    }
+
+    /// Send a TURN message over the relay-proxy stream when there is one, else
+    /// over the call's UDP socket. Relay-proxy mode has no socket, so a TURN
+    /// message is never sent in the clear if its stream is missing.
+    fn send_turn(&self, packet: &[u8]) {
+        let Some(turn) = &self.turn else { return };
+        if let Some(stream) = &self.turn_stream {
+            stream.send(packet);
+        } else if let Some(socket) = &self.socket {
+            let _ = socket.send_to(packet, turn.server_addr());
+        }
     }
 
     /// Tor circuits and Nym routes drop. Redial a closed relay-proxy stream (at
@@ -517,8 +639,7 @@ impl LiveCallSession {
         if !closed || !due {
             return;
         }
-        let (Some(proxy), Some(turn)) = (self.relay_proxy.as_ref(), self.turn_client.as_mut())
-        else {
+        let (Some(proxy), Some(turn)) = (&self.config.relay_proxy, self.turn.as_mut()) else {
             return;
         };
         let Some(target) = turn.stream_target().cloned() else {
@@ -526,76 +647,38 @@ impl LiveCallSession {
         };
         self.turn_stream = Some(TurnStream::connect(proxy, target));
         self.turn_stream_redial_at = Some(now);
-        // The new relayed address must be advertised again once allocated.
-        self.local_relay_candidate_emitted = false;
         turn.reset_allocation();
     }
 
-    /// Send CreatePermission for every remote candidate the call knows. Run
-    /// when an allocation appears (candidates that arrived earlier could not
-    /// be permitted yet) and after a regather cleared the permissions.
-    fn permit_remote_candidates(&mut self) {
-        let Some(turn) = self.turn_client.as_mut() else {
-            return;
-        };
-        let peer_addrs: Vec<SocketAddr> = self
-            .handle
-            .remote_candidates()
-            .iter()
-            .map(|c| SocketAddr::new(c.address, c.port))
-            .collect();
-        for addr in peer_addrs {
-            if let Some(perm) = turn.build_create_permission(addr) {
-                send_turn(
-                    self.socket.as_ref(),
-                    self.turn_stream.as_ref(),
-                    turn.server_addr(),
-                    &perm,
-                );
-            }
+    /// Our TURN server gave us a relay address.
+    fn use_relay_address(&mut self, relayed: SocketAddr, now: Instant) {
+        if let Some(old) = self.relay_candidate.take() {
+            self.rtc.direct_api().invalidate_candidate(&old);
         }
+        if let Ok(candidate) = Candidate::relayed(relayed, self.local_addr, "udp") {
+            self.rtc.add_local_candidate(candidate.clone());
+            self.relay_candidate = Some(candidate);
+        }
+        self.permit_remote_candidates();
+        self.announce_candidates();
+        self.flush(now);
     }
 
     /// Feed one packet from the TURN server to the TURN client and, for relayed
     /// data, to `str0m`. False when it is not TURN traffic.
-    fn handle_turn_packet(
-        &mut self,
-        source: SocketAddr,
-        pkt: &[u8],
-        now: Instant,
-        now_unix_s: u64,
-    ) -> bool {
-        let Some(turn) = self.turn_client.as_mut() else {
+    fn handle_turn_packet(&mut self, source: SocketAddr, packet: &[u8], now: Instant) -> bool {
+        let Some(turn) = self.turn.as_mut() else {
             return false;
         };
-        match turn.handle_packet(source, pkt) {
+        match turn.handle_packet(source, packet) {
             Some(Ok((peer, inner))) => {
-                let dest = turn.relayed_addr().unwrap_or(self.local_addr);
-                if let Ok(contents) = inner.as_slice().try_into() {
-                    let _ = self.rtc.handle_input(Input::Receive(
-                        now,
-                        Receive {
-                            proto: Protocol::Udp,
-                            source: peer,
-                            destination: dest,
-                            contents,
-                        },
-                    ));
-                    self.drain_rtc(now);
-                }
+                let relayed = turn.relayed_addr().unwrap_or(self.local_addr);
+                self.receive(peer, relayed, &inner, now);
                 true
             }
             Some(Err(new_relay)) => {
-                if new_relay {
-                    self.local_relay_candidate_emitted = false;
-                    if let Some(relayed) = turn.relayed_addr() {
-                        if let Ok(cand) = Candidate::relayed(relayed, self.local_addr, "udp") {
-                            self.rtc.add_local_candidate(cand);
-                            self.drain_rtc(now);
-                        }
-                        self.queue_local_candidates(now_unix_s);
-                    }
-                    self.permit_remote_candidates();
+                if let Some(relayed) = turn.relayed_addr().filter(|_| new_relay) {
+                    self.use_relay_address(relayed, now);
                 }
                 true
             }
@@ -603,539 +686,596 @@ impl LiveCallSession {
         }
     }
 
-    /// Drive UDP receive, TURN control/indications, and `str0m` timeouts/events.
-    pub fn poll(&mut self, now_unix_s: u64) -> LivePollResult {
+    /// One packet from the call's UDP socket.
+    pub(crate) fn handle_datagram(&mut self, source: SocketAddr, packet: &[u8]) {
+        if self.closed {
+            return;
+        }
         let now = Instant::now();
-        let relay_only = self.handle.config().requires_turn_relay();
-        let mut buf = [0u8; 2048];
-        for _ in 0..64 {
-            let Some(socket) = self.socket.as_ref() else {
-                break;
-            };
-            match socket.recv_from(&mut buf) {
-                Ok((n, source)) => {
-                    let pkt = &buf[..n];
-                    // Relay-only: everything arrives wrapped by the TURN server.
-                    // A packet from anyone else (a scan, a forged ICE check) must
-                    // never reach str0m, where it could open a direct path.
-                    let from_turn_server = self
-                        .turn_client
-                        .as_ref()
-                        .is_some_and(|turn| turn.server_addr() == source);
-                    if relay_only && !from_turn_server {
-                        self.dropped_unsolicited += 1;
-                        continue;
-                    }
-                    let handled_by_turn = self.handle_turn_packet(source, pkt, now, now_unix_s);
-                    if !handled_by_turn && relay_only {
-                        self.dropped_unsolicited += 1;
-                        continue;
-                    }
-
-                    if !handled_by_turn {
-                        if let Ok(contents) = pkt.try_into() {
-                            let _ = self.rtc.handle_input(Input::Receive(
-                                now,
-                                Receive {
-                                    proto: Protocol::Udp,
-                                    source,
-                                    destination: self.local_addr,
-                                    contents,
-                                },
-                            ));
-                            self.drain_rtc(now);
-                        }
-                    }
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    break;
-                }
-                Err(_) => break,
+        if let Some(stun) = self.stun.as_mut() {
+            if stun.handle_packet(source, packet) {
+                self.announce_candidates();
+                return;
             }
         }
+        if self.handle_turn_packet(source, packet, now) {
+            return;
+        }
+        // Relay-only: everything arrives wrapped by the TURN server. A packet
+        // from anyone else (a scan, a forged ICE check) must never reach
+        // str0m, where it could open a direct path.
+        if self.config.requires_turn_relay() {
+            self.dropped_unsolicited += 1;
+            return;
+        }
+        self.receive(source, self.local_addr, packet, now);
+    }
 
+    fn receive(&mut self, source: SocketAddr, destination: SocketAddr, data: &[u8], now: Instant) {
+        let Ok(contents) = data.try_into() else {
+            return;
+        };
+        let input = Input::Receive(
+            now,
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination,
+                contents,
+            },
+        );
+        // A packet str0m rejects says nothing about the call itself.
+        let _ = self.rtc.handle_input(input);
+        self.flush(now);
+    }
+
+    /// Do whatever is due at `now`. Call often; [`Self::next_wait`] says when.
+    pub(crate) fn drive(&mut self, now: Instant) {
+        if self.closed {
+            return;
+        }
         self.redial_dropped_turn_stream(now);
-
         // Relay-proxy mode: TURN messages that arrived over the Tor/Nym stream.
-        if let (Some(stream), Some(server)) = (
-            self.turn_stream.as_ref(),
-            self.turn_client.as_ref().map(TurnClient::server_addr),
-        ) {
-            for pkt in stream.drain() {
-                self.handle_turn_packet(server, &pkt, now, now_unix_s);
-            }
-        }
-
-        if let Some(turn) = self.turn_client.as_mut() {
+        if let (Some(stream), Some(turn)) = (&self.turn_stream, &self.turn) {
             let server = turn.server_addr();
-            for ctrl in turn.poll_control(now) {
-                send_turn(
-                    self.socket.as_ref(),
-                    self.turn_stream.as_ref(),
-                    server,
-                    &ctrl,
-                );
+            for packet in stream.drain() {
+                self.handle_turn_packet(server, &packet, now);
             }
         }
-
-        if self.next_timeout.is_some_and(|t| now >= t) {
-            let _ = self.rtc.handle_input(Input::Timeout(now));
-            self.drain_rtc(now);
+        let control = self.turn.as_mut().map(|turn| turn.poll_control(now));
+        for packet in control.into_iter().flatten() {
+            self.send_turn(&packet);
         }
-
-        LivePollResult {
-            state: self.handle.state(),
-            media_linked: self.media_linked,
-            outgoing_signals: self.take_outgoing_signals(),
-            sas_code: self.handle.sas_code(),
-            remote_ufrag: self.handle.remote_ufrag().to_string(),
-            remote_dtls_fp_hex: self.handle.remote_dtls_fp_hex().to_string(),
-            remote_candidate_count: self.handle.remote_candidates().len(),
-            audio_tx_frames: self.audio_tx_frames,
-            audio_rx_frames: self.audio_rx_frames,
-            video_tx_frames: self.video_tx_frames,
-            video_rx_frames: self.video_rx_frames,
+        if let (Some(stun), Some(socket)) = (self.stun.as_mut(), &self.socket) {
+            if let Some(packet) = stun.poll(now) {
+                let _ = socket.send_to(&packet, stun.server_addr());
+            }
+        }
+        if now >= self.next_timeout {
+            self.advance(now);
+        }
+        self.ask_for_keyframe(now);
+        if self.beacon_due.is_some_and(|due| now >= due) {
+            self.send_beacon(now);
+        }
+        if let Some(since) = self.unlinked_since {
+            let (limit, reason) = if self.state == RtcCallState::Active {
+                (LOST_TIMEOUT, CallEndReason::ConnectionLost)
+            } else if self.dtls_connected {
+                (VERIFY_TIMEOUT, CallEndReason::VerificationFailed)
+            } else {
+                (CONNECT_TIMEOUT, CallEndReason::ConnectionLost)
+            };
+            if now.duration_since(since) >= limit {
+                self.abort(reason, now);
+            }
+        }
+        if self.close_at.is_some_and(|at| now >= at) {
+            self.close();
         }
     }
 
-    /// Re-emit local ICE/TURN candidates and refresh TURN permissions after a brief
-    /// network or DarkIRC interruption without resetting the active call or DTLS state.
-    pub fn regather_ice(&mut self, now_unix_s: u64) -> Vec<String> {
-        if !matches!(
-            self.handle.state(),
-            RtcCallState::Offering
-                | RtcCallState::Ringing
-                | RtcCallState::Connecting
-                | RtcCallState::Active
-        ) {
-            return Vec::new();
+    /// How long [`Self::drive`] can wait, at most `cap`.
+    pub(crate) fn next_wait(&self, now: Instant, cap: Duration) -> Duration {
+        self.next_timeout.saturating_duration_since(now).min(cap)
+    }
+
+    /// Shut the transport down and hand the relay port back.
+    pub(crate) fn close(&mut self) {
+        if self.closed {
+            return;
         }
-        if !self.handle.config().requires_turn_relay() && !self.local_addr.ip().is_loopback() {
-            let new_ip = discover_local_ipv4();
-            if !new_ip.is_loopback() && new_ip != self.local_addr.ip() {
-                self.local_addr = SocketAddr::new(new_ip, self.local_addr.port());
-                if let Ok(cand) = Candidate::host(self.local_addr, "udp") {
-                    self.rtc.add_local_candidate(cand);
+        self.closed = true;
+        self.rtc.disconnect();
+        if let Some(packet) = self.turn.as_mut().and_then(TurnClient::release) {
+            self.send_turn(&packet);
+        }
+    }
+
+    /// The app let go of the call: hang up if it has not, then close.
+    pub(crate) fn shut_down(&mut self) {
+        if self.state == RtcCallState::Idle {
+            self.close();
+        } else {
+            self.end();
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn socket(&self) -> Option<Arc<UdpSocket>> {
+        self.socket.clone()
+    }
+
+    /// The network changed: look for our addresses again and tell the peer,
+    /// without disturbing the encrypted session.
+    pub(crate) fn regather_ice(&mut self) {
+        if matches!(self.state, RtcCallState::Idle | RtcCallState::Ended) {
+            return;
+        }
+        if !self.config.requires_turn_relay() && !self.local_addr.ip().is_loopback() {
+            let ip = discover_local_ip(self.local_addr.is_ipv6());
+            if !ip.is_loopback() && ip != self.local_addr.ip() {
+                self.local_addr = SocketAddr::new(ip, self.local_addr.port());
+                if let Ok(candidate) = Candidate::host(self.local_addr, "udp") {
+                    self.rtc.add_local_candidate(candidate);
                 }
             }
         }
-        if let Some(turn) = self.turn_client.as_mut() {
+        if let Some(turn) = self.turn.as_mut() {
             turn.trigger_regather();
         }
+        if let Some(stun) = self.stun.as_mut() {
+            stun.restart();
+        }
         self.permit_remote_candidates();
-        self.local_host_candidate_emitted = false;
-        self.local_relay_candidate_emitted = false;
-        self.queue_local_candidates(now_unix_s);
-        self.try_configure_transport(Instant::now());
-        self.take_outgoing_signals()
+        self.announced.clear();
+        self.announce_candidates();
+        self.advance(Instant::now());
     }
 
-    /// End or decline the call and emit `NHCALL1:H|...` or `NHCALL1:X|...`.
-    pub fn end(&mut self, now_unix_s: u64) -> Option<String> {
-        self.media_linked = false;
-        self.rtc.disconnect();
-        self.handle
-            .end_or_reject(now_unix_s)
-            .and_then(|frame| frame.encode().ok())
+    // --- str0m -----------------------------------------------------------
+
+    /// Move `str0m`'s clock and act on the result.
+    fn advance(&mut self, now: Instant) {
+        if self.rtc.handle_input(Input::Timeout(now)).is_err() {
+            self.abort(CallEndReason::ConnectionLost, now);
+            return;
+        }
+        self.flush(now);
     }
 
-    fn take_outgoing_signals(&mut self) -> Vec<String> {
-        self.pending_outgoing_signals.drain(..).collect()
-    }
-
-    /// Queue a new, policy-allowed candidate for `str0m`. Duplicates are not
-    /// queued again, and both lists stop at [`MAX_REMOTE_CANDIDATES`].
-    fn add_remote_candidate(&mut self, cand: IceCandidateFrame) {
-        if self.handle.add_remote_candidate(cand.clone()) == Ok(true) {
-            if self.pending_remote_candidates.len() < MAX_REMOTE_CANDIDATES {
-                self.pending_remote_candidates.push(cand);
+    /// Send what `str0m` has queued and handle its events.
+    fn flush(&mut self, now: Instant) {
+        while self.rtc.is_alive() {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(at)) => {
+                    self.next_timeout = at;
+                    return;
+                }
+                Ok(Output::Transmit(transmit)) => self.transmit(&transmit),
+                Ok(Output::Event(event)) => self.handle_event(event, now),
+                Err(_) => {
+                    // DTLS or SRTP failed for good, for example because the
+                    // peer's certificate is not the one it signalled.
+                    self.rtc.disconnect();
+                    self.abort(CallEndReason::ConnectionLost, now);
+                }
             }
-            self.try_configure_transport(Instant::now());
         }
     }
 
-    /// Keep a candidate for a call that has not been offered yet. Bounded and
-    /// deduplicated; candidates for an ended call ID are dropped, and so are
-    /// ones the ICE policy blocks, before they can evict usable relay
-    /// candidates from the FIFO.
-    fn hold_early_candidate(&mut self, cand: IceCandidateFrame) {
-        if !self.handle.config().allows_candidate(cand.candidate_type)
-            || self.handle.is_call_terminated(&cand.call_id)
-            || self.early_candidates.contains(&cand)
+    fn transmit(&self, transmit: &Transmit) {
+        let relay_only = self.config.requires_turn_relay();
+        if let Some(turn) = &self.turn {
+            let relayed = turn.relayed_addr();
+            if relayed.is_some() && (relay_only || relayed == Some(transmit.source)) {
+                if let Some(packet) =
+                    turn.wrap_send_indication(transmit.destination, &transmit.contents)
+                {
+                    self.send_turn(&packet);
+                }
+                return;
+            }
+        }
+        // Relay-only must never reach the peer from our own address, even if a
+        // transmit shows up before (or without) a TURN allocation.
+        if relay_only {
+            return;
+        }
+        if let Some(socket) = &self.socket {
+            let _ = socket.send_to(&transmit.contents, transmit.destination);
+        }
+    }
+
+    fn handle_event(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Connected => {
+                self.dtls_connected = true;
+                self.unlinked_since = Some(now);
+                self.set_linked();
+                self.beacon_due = Some(now);
+            }
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                self.media_linked = false;
+                self.unlinked_since.get_or_insert(now);
+            }
+            Event::IceConnectionStateChange(
+                IceConnectionState::Connected | IceConnectionState::Completed,
+            ) if self.dtls_connected => self.set_linked(),
+            // Nothing is heard or seen before the safety code is there.
+            Event::MediaData(_) if self.sas_code.is_none() => {}
+            Event::MediaData(data) if data.mid == self.audio_mid => {
+                self.playout.push(**data.seq_range.end(), data.data);
+            }
+            Event::MediaData(data) if data.mid == self.video_mid => self.receive_video(&data),
+            Event::KeyframeRequest(_) => self.keyframe_wanted = true,
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                self.video_bitrate_bps = estimate
+                    .as_u64()
+                    .saturating_sub(AUDIO_BITRATE_BPS)
+                    .clamp(MIN_VIDEO_BITRATE_BPS, self.max_video_bitrate_bps());
+            }
+            Event::AppSpecificFeedback(feedback) => {
+                if let Some(beacon) = CallBeacon::decode(&feedback.payload) {
+                    self.handle_beacon(beacon, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The path works. The call starts once the safety code is there as well:
+    /// otherwise a man in the middle could just keep the caller's nonce back.
+    fn set_linked(&mut self) {
+        if self.state == RtcCallState::Connecting && self.sas_code.is_some() {
+            self.state = RtcCallState::Active;
+        }
+        if self.state == RtcCallState::Active {
+            self.media_linked = true;
+            self.unlinked_since = None;
+        }
+    }
+
+    // --- Beacons -----------------------------------------------------------
+
+    /// Our state changed: tell the peer now, then repeat it quickly at first.
+    fn send_changed_beacon(&mut self, now: Instant) {
+        self.revision += 1;
+        self.beacon_repeat = BEACON_FIRST_REPEAT;
+        if self.dtls_connected {
+            self.send_beacon(now);
+        }
+    }
+
+    fn send_beacon(&mut self, now: Instant) {
+        let (Some([mine, theirs]), Some(call)) = (&self.ssrcs, &self.call) else {
+            return;
+        };
+        let beacon = CallBeacon {
+            revision: self.revision,
+            muted: self.muted,
+            camera_on: self.camera_on,
+            ended: self.state == RtcCallState::Ended,
+            nonce: (!call.incoming).then_some(self.nonce),
+        };
+        self.rtc
+            .direct_api()
+            .send_app_specific_feedback(mine.audio, theirs.audio, beacon.encode());
+        self.beacon_due = Some(now + self.beacon_repeat);
+        self.beacon_repeat = (self.beacon_repeat * 2).min(BEACON_INTERVAL);
+        self.flush(now);
+    }
+
+    fn handle_beacon(&mut self, beacon: CallBeacon, now: Instant) {
+        if self.state == RtcCallState::Ended {
+            return;
+        }
+        if let (Some(nonce), None) = (beacon.nonce, &self.sas_code) {
+            self.verify_caller(nonce, now);
+        }
+        if self
+            .peer_revision
+            .is_some_and(|seen| beacon.revision < seen)
         {
             return;
         }
-        if self.early_candidates.len() >= MAX_EARLY_CANDIDATES {
-            self.early_candidates.pop_front();
+        self.peer_revision = Some(beacon.revision);
+        self.peer_muted = beacon.muted;
+        if beacon.camera_on && !self.peer_camera_on {
+            // Whatever was queued before the pause does not lead up to this.
+            self.video_broken = true;
         }
-        self.early_candidates.push_back(cand);
-    }
-
-    /// Apply the still-fresh held candidates for `call_id` once its offer
-    /// arrives, and forget the rest.
-    fn replay_early_candidates(&mut self, call_id: &str, now_unix_s: u64) {
-        let held = std::mem::take(&mut self.early_candidates);
-        for cand in held {
-            let fresh = now_unix_s.saturating_sub(cand.unix_s) <= crate::signaling::CANDIDATE_TTL_S;
-            if cand.call_id == call_id && fresh {
-                self.add_remote_candidate(cand);
-            }
+        self.peer_camera_on = beacon.camera_on;
+        if beacon.ended {
+            self.finish(CallEndReason::PeerHungUp, now);
         }
     }
 
-    fn queue_local_candidates(&mut self, now_unix_s: u64) {
-        let Some(call_id) = self.handle.call_id().map(str::to_string) else {
+    /// Callee: the caller revealed the nonce its offer committed to.
+    fn verify_caller(&mut self, nonce: SasNonce, now: Instant) {
+        let (Some(call), Some(remote), Some(commitment)) =
+            (&self.call, &self.remote, &self.remote_commitment)
+        else {
             return;
         };
-        let state = self.handle.state();
-        if !matches!(
-            state,
-            RtcCallState::Offering | RtcCallState::Connecting | RtcCallState::Active
-        ) {
+        if !nonce.matches(&call.id, commitment) {
+            self.abort(CallEndReason::VerificationFailed, now);
             return;
         }
-        if !self.local_host_candidate_emitted && !self.handle.config().requires_turn_relay() {
-            let frame = IceCandidateFrame {
-                call_id: call_id.clone(),
-                unix_s: now_unix_s,
-                candidate_type: IceCandidateType::Host,
-                transport: IceTransport::Udp,
-                address: self.local_addr.ip(),
-                port: self.local_addr.port(),
-                ice_ufrag: self.local_ufrag.clone(),
-                ice_pwd: self.local_pwd.clone(),
-            };
-            if let Ok(wire) = frame.encode() {
-                self.pending_outgoing_signals.push_back(wire);
-                self.local_host_candidate_emitted = true;
-            }
-        }
-        if !self.local_relay_candidate_emitted {
-            if let Some(turn) = self.turn_client.as_ref() {
-                if let Some(relay_frame) = turn.build_relay_candidate(
-                    &call_id,
-                    now_unix_s,
-                    &self.local_ufrag,
-                    &self.local_pwd,
-                ) {
-                    if let Ok(wire) = relay_frame.encode() {
-                        self.pending_outgoing_signals.push_back(wire);
-                        self.local_relay_candidate_emitted = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn try_configure_transport(&mut self, now: Instant) {
-        let Some(is_caller) = self.is_caller else {
-            return;
+        let caller = SasShare {
+            dtls_fp: remote.dtls_fp,
+            nonce,
         };
-        if !matches!(
-            self.handle.state(),
-            RtcCallState::Connecting | RtcCallState::Active
-        ) {
-            return;
-        }
-
-        // Add any queued remote ICE candidates into str0m.
-        let mut remote_creds: Option<(String, String)> = None;
-        for cand in self.pending_remote_candidates.drain(..) {
-            if !cand.ice_ufrag.is_empty() && !cand.ice_pwd.is_empty() {
-                remote_creds = Some((cand.ice_ufrag.clone(), cand.ice_pwd.clone()));
-            }
-            let addr = SocketAddr::new(cand.address, cand.port);
-            if let Some(turn) = self.turn_client.as_mut() {
-                if let Some(perm) = turn.build_create_permission(addr) {
-                    send_turn(
-                        self.socket.as_ref(),
-                        self.turn_stream.as_ref(),
-                        turn.server_addr(),
-                        &perm,
-                    );
-                }
-            }
-            let str0m_cand = match cand.candidate_type {
-                IceCandidateType::Host => Candidate::host(addr, "udp"),
-                IceCandidateType::ServerReflexive => Candidate::server_reflexive(addr, addr, "udp"),
-                IceCandidateType::Relay => Candidate::relayed(addr, addr, "udp"),
-            };
-            if let Ok(c) = str0m_cand {
-                self.rtc.add_remote_candidate(c);
-            }
-        }
-
-        if !self.media_declared {
-            if let Some(call_id) = self.handle.call_id() {
-                let (c_aud, r_aud, c_vid, r_vid) = derive_ssrcs(call_id);
-                let (tx_aud, rx_aud, tx_vid, rx_vid) = if is_caller {
-                    (c_aud, r_aud, c_vid, r_vid)
-                } else {
-                    (r_aud, c_aud, r_vid, c_vid)
-                };
-                {
-                    let mut direct = self.rtc.direct_api();
-                    direct.declare_media(self.audio_mid, MediaKind::Audio);
-                    direct.declare_stream_tx(tx_aud, None, self.audio_mid, None);
-                    direct.expect_stream_rx(rx_aud, None, self.audio_mid, None);
-
-                    direct.declare_media(self.video_mid, MediaKind::Video);
-                    direct.declare_stream_tx(tx_vid, None, self.video_mid, None);
-                    direct.expect_stream_rx(rx_vid, None, self.video_mid, None);
-                }
-                self.audio_tx_ssrc = Some(tx_aud);
-                self.video_tx_ssrc = Some(tx_vid);
-                self.media_declared = true;
-            }
-        }
-
-        if !self.dtls_configured {
-            let remote_fp_hex = self.handle.remote_dtls_fp_hex().to_string();
-            let remote_ufrag = self.handle.remote_ufrag().to_string();
-            // Look up creds from any stored remote candidate with ice_pwd.
-            let stored_creds = remote_creds.or_else(|| {
-                self.handle
-                    .remote_candidates()
-                    .iter()
-                    .find(|c| !c.ice_ufrag.is_empty() && !c.ice_pwd.is_empty())
-                    .map(|c| (c.ice_ufrag.clone(), c.ice_pwd.clone()))
-            });
-            if let (Some(fp_bytes), Some((ufrag, pass))) =
-                (parse_hex_32(&remote_fp_hex), stored_creds)
-            {
-                let effective_ufrag = if remote_ufrag.is_empty() {
-                    ufrag
-                } else {
-                    remote_ufrag
-                };
-                let mut direct = self.rtc.direct_api();
-                direct.set_ice_lite(false);
-                direct.set_ice_controlling(is_caller);
-                direct.set_remote_ice_credentials(str0m::ice::IceCreds {
-                    ufrag: effective_ufrag,
-                    pass,
-                });
-                direct.set_remote_fingerprint(Fingerprint {
-                    hash_func: "sha-256".to_string(),
-                    bytes: fp_bytes,
-                });
-                if direct.start_dtls(is_caller).is_ok() {
-                    self.dtls_configured = true;
-                }
-            }
-        }
-
-        let _ = self.rtc.handle_input(Input::Timeout(now));
-        self.drain_rtc(now);
+        let callee = SasShare {
+            dtls_fp: self.local.dtls_fp,
+            nonce: self.nonce,
+        };
+        self.sas_code = Some(derive_call_sas(&call.id, &caller, &callee));
+        self.set_linked();
     }
 
-    fn drain_rtc(&mut self, _now: Instant) {
-        loop {
-            match self.rtc.poll_output() {
-                Ok(Output::Timeout(t)) => {
-                    self.next_timeout = Some(t);
-                    break;
-                }
-                Ok(Output::Transmit(tx)) => {
-                    let sent_via_turn = if let Some(turn) = self.turn_client.as_ref() {
-                        if let Some(relayed) = turn.relayed_addr() {
-                            if tx.source == relayed || self.handle.config().requires_turn_relay() {
-                                if let Some(ind) =
-                                    turn.wrap_send_indication(tx.destination, &tx.contents)
-                                {
-                                    send_turn(
-                                        self.socket.as_ref(),
-                                        self.turn_stream.as_ref(),
-                                        turn.server_addr(),
-                                        &ind,
-                                    );
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    // Relay-only must never reach the peer from our own address, even if
-                    // a transmit shows up before (or without) a TURN allocation.
-                    if !sent_via_turn && !self.handle.config().requires_turn_relay() {
-                        if let Some(socket) = &self.socket {
-                            let _ = socket.send_to(&tx.contents, tx.destination);
-                        }
-                    }
-                }
-                Ok(Output::Event(ev)) => match ev {
-                    Event::Connected => {
-                        self.dtls_connected = true;
-                        self.media_linked = true;
-                        self.handle.mark_media_connected();
-                    }
-                    Event::IceConnectionStateChange(ice_state) => match ice_state {
-                        IceConnectionState::Disconnected => {
-                            self.media_linked = false;
-                        }
-                        IceConnectionState::Connected | IceConnectionState::Completed
-                            if self.dtls_connected =>
-                        {
-                            self.media_linked = true;
-                        }
-                        _ => {}
-                    },
-                    Event::RtpPacket(pkt) => {
-                        if pkt.header.payload_type == self.pt_opus {
-                            let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
-                            if let Ok(samples) = self.opus_decoder.decode_s16(
-                                &pkt.payload,
-                                AUDIO_FRAME_SAMPLES_20MS,
-                                &mut pcm,
-                            ) {
-                                if samples > 0 {
-                                    pcm.truncate(samples);
-                                    if self.rx_audio_queue.len() >= MAX_RX_AUDIO_FRAMES {
-                                        self.rx_audio_queue.pop_front();
-                                    }
-                                    self.rx_audio_queue.push_back(pcm);
-                                    self.audio_rx_frames += 1;
-                                }
-                            }
-                        } else if pkt.header.payload_type == self.pt_h264 {
-                            if let Some(frame) = self.h264_depacketizer.push_rtp(
-                                pkt.header.timestamp,
-                                pkt.header.marker,
-                                &pkt.payload,
-                            ) {
-                                if self.rx_video_queue.len() >= MAX_RX_VIDEO_FRAMES {
-                                    self.rx_video_queue.pop_front();
-                                }
-                                self.rx_video_queue.push_back(frame);
-                                self.video_rx_frames += 1;
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                Err(_) => break,
+    // --- Media -------------------------------------------------------------
+
+    pub(crate) fn set_muted(&mut self, muted: bool) {
+        if self.muted != muted {
+            self.muted = muted;
+            self.send_changed_beacon(Instant::now());
+        }
+    }
+
+    pub(crate) fn set_camera_on(&mut self, on: bool) {
+        if self.camera_on != on {
+            self.camera_on = on;
+            self.update_wanted_bitrate();
+            self.send_changed_beacon(Instant::now());
+        }
+    }
+
+    /// Send 20 ms of captured speech. Silence goes out while muted, so an
+    /// observer cannot tell.
+    pub(crate) fn push_audio(&mut self, pcm: &[i16]) -> Result<(), CallError> {
+        if pcm.len() != AUDIO_FRAME_SAMPLES_20MS {
+            return Err(CallError::InvalidPcmFrame);
+        }
+        if !self.media_linked {
+            return Ok(());
+        }
+        let quiet;
+        let pcm = if self.muted {
+            quiet = silence();
+            quiet.as_slice()
+        } else {
+            pcm
+        };
+        let packet: Arc<[u8]> = self.encoder.encode(pcm)?.into();
+        let now = Instant::now();
+        let time = MediaTime::new(self.audio_samples_sent, Frequency::FORTY_EIGHT_KHZ);
+        self.audio_samples_sent += AUDIO_FRAME_SAMPLES_20MS as u64;
+        if let Some(writer) = self.rtc.writer(self.audio_mid) {
+            writer.write(self.pt_opus, now, time, packet)?;
+        }
+        self.advance(now);
+        Ok(())
+    }
+
+    /// The next 20 ms to play: always a frame while the call lasts, so the
+    /// audio hardware alone sets the pace. `None` once it is over.
+    pub(crate) fn pull_audio(&mut self) -> Option<Vec<i16>> {
+        (self.state != RtcCallState::Ended).then(|| self.playout.pull())
+    }
+
+    /// Send one encoded frame from the camera.
+    pub(crate) fn push_video(&mut self, frame: EncodedVideoFrame) -> Result<(), CallError> {
+        if !self.media_linked || !self.camera_on || frame.payload.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let time = MediaTime::from_micros(frame.timestamp_us);
+        if let Some(writer) = self.rtc.writer(self.video_mid) {
+            writer
+                .video_orientation(orientation(frame.rotation))
+                .write(PT_H264.into(), now, time, frame.payload)?;
+        }
+        self.advance(now);
+        Ok(())
+    }
+
+    pub(crate) fn pop_video(&mut self) -> Option<EncodedVideoFrame> {
+        self.video_queue.pop_front()
+    }
+
+    fn receive_video(&mut self, data: &MediaData) {
+        if self.state == RtcCallState::Ended || !self.peer_camera_on {
+            return;
+        }
+        // H.264 frames build on the ones before. After a gap, showing them
+        // would smear the picture until the next keyframe.
+        if !data.contiguous || self.video_queue.len() >= MAX_VIDEO_QUEUE {
+            self.video_broken = true;
+        }
+        // Nobody notices when the very first packet of the stream is lost: the
+        // keyframe then lacks the parameter sets a decoder starts from.
+        let keyframe = data.is_keyframe() && starts_with_parameter_sets(&data.data);
+        if self.video_broken && !keyframe {
+            return;
+        }
+        if keyframe {
+            // Nothing queued before a keyframe is needed to decode it.
+            if self.video_broken {
+                self.video_queue.clear();
             }
+            self.video_broken = false;
+        }
+        self.video_queue.push_back(EncodedVideoFrame {
+            keyframe,
+            timestamp_us: data.time.as_micros(),
+            rotation: rotation(data.ext_vals.video_orientation),
+            payload: data.data.to_vec(),
+        });
+    }
+
+    /// While received video is unusable, ask the peer for a keyframe.
+    fn ask_for_keyframe(&mut self, now: Instant) {
+        let due = self
+            .keyframe_asked_at
+            .is_none_or(|at| now.duration_since(at) >= KEYFRAME_RETRY);
+        if !self.video_broken || !self.peer_camera_on || !self.media_linked || !due {
+            return;
+        }
+        if let Some(mut writer) = self.rtc.writer(self.video_mid) {
+            let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+        }
+        self.keyframe_asked_at = Some(now);
+        self.advance(now);
+    }
+
+    fn max_video_bitrate_bps(&self) -> u64 {
+        if self.config.relay_proxy.is_some() {
+            MAX_PROXIED_VIDEO_BITRATE_BPS
+        } else {
+            MAX_VIDEO_BITRATE_BPS
+        }
+    }
+
+    /// Tell the bandwidth estimator how much we could use. An audio call needs
+    /// no probing.
+    fn update_wanted_bitrate(&mut self) {
+        let video = if self.camera_on {
+            self.max_video_bitrate_bps()
+        } else {
+            0
+        };
+        self.rtc
+            .bwe()
+            .set_bitrate(Bitrate::ZERO, Bitrate::bps(AUDIO_BITRATE_BPS + video));
+    }
+
+    /// Current status. Hands over the outgoing frames and the keyframe wish,
+    /// so each is reported once.
+    pub(crate) fn take_status(&mut self) -> CallStatus {
+        CallStatus {
+            state: self.state,
+            end_reason: self.end_reason,
+            media_linked: self.media_linked,
+            sas_code: self.sas_code.clone(),
+            peer_muted: self.peer_muted,
+            peer_camera_on: self.peer_camera_on,
+            keyframe_wanted: std::mem::take(&mut self.keyframe_wanted),
+            video_bitrate_bps: u32::try_from(self.video_bitrate_bps).unwrap_or(u32::MAX),
+            outgoing_signals: self.outgoing_signals.drain(..).collect(),
         }
     }
 }
 
-fn derive_ssrcs(call_id: &str) -> (Ssrc, Ssrc, Ssrc, Ssrc) {
-    let bytes = call_id.as_bytes();
-    let mut a = [0u8; 4];
-    let mut b = [0u8; 4];
-    for i in 0..4 {
-        a[i] = bytes.get(i).copied().unwrap_or(0x11);
-        b[i] = bytes.get(i + 4).copied().unwrap_or(0x22);
-    }
-    let c_aud = u32::from_be_bytes(a) | 1;
-    let mut r_aud = u32::from_be_bytes(b) | 1;
-    if r_aud == c_aud {
-        r_aud ^= 0x0101_0100;
-    }
-    let c_vid = c_aud.wrapping_add(0x1111_1110) | 1;
-    let r_vid = r_aud.wrapping_add(0x2222_2220) | 1;
-    (c_aud.into(), r_aud.into(), c_vid.into(), r_vid.into())
+/// True when an Annex-B access unit begins with a sequence parameter set.
+fn starts_with_parameter_sets(access_unit: &[u8]) -> bool {
+    const NAL_SPS: u8 = 7;
+    let nal = access_unit
+        .strip_prefix(&[0, 0, 0, 1])
+        .or_else(|| access_unit.strip_prefix(&[0, 0, 1]));
+    nal.and_then(<[u8]>::first)
+        .is_some_and(|header| header & 0x1f == NAL_SPS)
 }
 
-fn discover_local_ipv4() -> IpAddr {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        // Non-sending UDP connect lets the OS select the outbound LAN interface IP.
-        if sock.connect("192.0.2.1:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if !addr.ip().is_unspecified() {
-                    return addr.ip();
-                }
-            }
-        }
+fn orientation(rotation: VideoRotation) -> VideoOrientation {
+    match rotation {
+        VideoRotation::Deg0 => VideoOrientation::Deg0,
+        VideoRotation::Deg90 => VideoOrientation::Deg90,
+        VideoRotation::Deg180 => VideoOrientation::Deg180,
+        VideoRotation::Deg270 => VideoOrientation::Deg270,
     }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn rotation(orientation: Option<VideoOrientation>) -> VideoRotation {
+    match orientation {
+        Some(VideoOrientation::Deg90) => VideoRotation::Deg90,
+        Some(VideoOrientation::Deg180) => VideoRotation::Deg180,
+        Some(VideoOrientation::Deg270) => VideoRotation::Deg270,
+        _ => VideoRotation::Deg0,
+    }
+}
+
+/// RTP stream ids of one side.
+struct Ssrcs {
+    audio: Ssrc,
+    video: Ssrc,
+    resend: Ssrc,
+}
+
+/// Our stream ids and the peer's. Both sides derive the same six from the call
+/// ID, so none has to be signalled. The low bits keep them apart.
+fn derive_ssrcs(call_id: &str, is_caller: bool) -> [Ssrcs; 2] {
+    let digest = Sha256::digest(format!("nh-call-ssrc-v2|{call_id}"));
+    let ssrc = |i: u8| -> Ssrc {
+        let at = usize::from(i) * 4;
+        let [a, b, c, d] = [digest[at], digest[at + 1], digest[at + 2], digest[at + 3]];
+        u32::from_be_bytes([a, b, c, (d & !7) | (i + 1)]).into()
+    };
+    let side = |first: u8| Ssrcs {
+        audio: ssrc(first),
+        video: ssrc(first + 1),
+        resend: ssrc(first + 2),
+    };
+    if is_caller {
+        [side(0), side(3)]
+    } else {
+        [side(3), side(0)]
+    }
+}
+
+/// The address this device has on the internet, loopback when offline.
+fn discover_local_ip(v6: bool) -> IpAddr {
+    // Addresses reserved for documentation: outside every local network.
+    let (outside, loopback): (IpAddr, IpAddr) = if v6 {
+        let outside = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        (outside.into(), Ipv6Addr::LOCALHOST.into())
+    } else {
+        (
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+            Ipv4Addr::LOCALHOST.into(),
+        )
+    };
+    source_ip(SocketAddr::new(outside, 80)).unwrap_or(loopback)
 }
 
 fn random_alnum(len: usize) -> String {
-    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..len)
-        .map(|_| {
-            let idx = rng.gen_range(0..CHARS.len());
-            CHARS[idx] as char
-        })
+        .map(|_| char::from(rng.sample(rand::distr::Alphanumeric)))
         .collect()
 }
 
-/// Minimum gap between redials of a dropped relay-proxy stream.
-const TURN_STREAM_REDIAL: Duration = Duration::from_secs(5);
-
-/// Send a TURN message over the relay-proxy stream when there is one, else
-/// over the call's UDP socket. Relay-proxy mode has no socket, so a TURN
-/// message is never sent in the clear if its stream is missing.
-fn send_turn(
-    socket: Option<&UdpSocket>,
-    stream: Option<&TurnStream>,
-    server: SocketAddr,
-    pkt: &[u8],
-) {
-    match (stream, socket) {
-        (Some(stream), _) => stream.send(pkt),
-        (None, Some(socket)) => {
-            let _ = socket.send_to(pkt, server);
-        }
-        (None, None) => {}
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn parse_hex_32(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() != 64 || hex.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let mut out = Vec::with_capacity(32);
-    let bytes = hex.as_bytes();
-    for i in (0..64).step_by(2) {
-        let s = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
-        out.push(u8::from_str_radix(s, 16).ok()?);
-    }
-    Some(out)
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signaling::CallFrame;
-    use crate::turn::test_support::answer_allocate;
-    use crate::{CallKind, RelayProxy, RtcIcePolicy, RtcMediaKind};
-    use std::time::Duration;
+    use crate::audio::tests::{rms, tone};
+    use crate::turn::test_support::{
+        answer_allocate, answer_binding, data_indication, unwrap_send_indication,
+    };
+    use crate::{RelayProxy, RtcIcePolicy};
 
-    fn now_s() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
+    const CALL_ID: &str = "0011223344556677";
+    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     fn turn_creds() -> TurnCredentials {
         TurnCredentials {
             username: "u".into(),
             credential: "p".into(),
-            ttl_s: 600,
         }
     }
 
     /// Relay-only over the UDP socket, TURN at `turn`.
-    fn udp_relay_cfg(turn: SocketAddr) -> RtcCallConfig {
+    fn relay_cfg(turn: SocketAddr) -> RtcCallConfig {
         RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec![format!("turn:{turn}")],
             disable_direct_connection: false,
@@ -1143,38 +1283,679 @@ mod tests {
         }
     }
 
-    fn candidate_wire(
-        call_id: &str,
-        unix_s: u64,
-        kind: IceCandidateType,
-        last_octet: u8,
-        port: u16,
-    ) -> String {
-        IceCandidateFrame {
-            call_id: call_id.into(),
-            unix_s,
-            candidate_type: kind,
-            transport: IceTransport::Udp,
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, last_octet)),
-            port,
-            ice_ufrag: "Ab12cd34".into(),
-            ice_pwd: "PwdToken1234567890abcd".into(),
+    fn direct_cfg(ice_servers: Vec<String>) -> RtcCallConfig {
+        RtcCallConfig {
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ice_servers,
+            ..RtcCallConfig::default()
+        }
+    }
+
+    fn session(config: RtcCallConfig) -> CallSession {
+        let session = CallSession::new(config, Some(&turn_creds()), Some(LOCALHOST)).unwrap();
+        if let Some(socket) = session.socket() {
+            socket.set_nonblocking(true).unwrap();
+        }
+        session
+    }
+
+    /// What the engine thread does, without its waiting.
+    fn pump(session: &mut CallSession) {
+        let mut buf = [0u8; 2048];
+        if let Some(socket) = session.socket() {
+            while let Ok((len, source)) = socket.recv_from(&mut buf) {
+                session.handle_datagram(source, &buf[..len]);
+            }
+        }
+        session.drive(Instant::now());
+    }
+
+    fn frame(body: CallBody) -> String {
+        CallFrame {
+            call_id: CALL_ID.into(),
+            unix_s: unix_now(),
+            body,
         }
         .encode()
         .unwrap()
     }
 
-    fn offer_wire(call_id: &str, unix_s: u64) -> String {
-        CallFrame {
-            kind: CallKind::Offer,
-            call_id: call_id.into(),
-            unix_s,
-            video: false,
-            ice_ufrag: "Ab12cd34".into(),
-            dtls_fp_hex: "ab".repeat(32),
+    fn candidate(kind: IceCandidateType, last_octet: u8, port: u16) -> IceCandidate {
+        IceCandidate {
+            kind,
+            addr: SocketAddr::from(([198, 51, 100, last_octet], port)),
         }
-        .encode()
-        .unwrap()
+    }
+
+    /// The frames of `signals`, decoded.
+    fn bodies(signals: &[String]) -> Vec<CallBody> {
+        signals
+            .iter()
+            .map(|wire| CallFrame::decode(wire, unix_now()).unwrap().body)
+            .collect()
+    }
+
+    fn announced(signals: &[String]) -> Vec<IceCandidate> {
+        bodies(signals)
+            .into_iter()
+            .filter_map(|body| match body {
+                CallBody::Candidate(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How a [`Relay`] treats the packets it forwards.
+    #[derive(Clone, Copy, Default)]
+    struct Link {
+        loss_percent: u32,
+        delay_ms: u32,
+        jitter_ms: u32,
+    }
+
+    /// A TURN server on loopback that also plays a bad network: packets
+    /// between its clients are lost, delayed and overtaken, repeatably.
+    struct Relay {
+        socket: UdpSocket,
+        link: Link,
+        clients: Vec<SocketAddr>,
+        in_flight: Vec<(Instant, SocketAddr, Vec<u8>)>,
+        random: u32,
+    }
+
+    impl Relay {
+        fn new(link: Link) -> Self {
+            Self {
+                link,
+                ..Self::at("127.0.0.1:0")
+            }
+        }
+
+        fn at(address: &str) -> Self {
+            let socket = UdpSocket::bind(address).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            Self {
+                socket,
+                link: Link::default(),
+                clients: Vec::new(),
+                in_flight: Vec::new(),
+                random: 0x2545_f491,
+            }
+        }
+
+        fn addr(&self) -> SocketAddr {
+            self.socket.local_addr().unwrap()
+        }
+
+        /// 0..bound, from a xorshift generator.
+        fn random(&mut self, bound: u32) -> u32 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 17;
+            self.random ^= self.random << 5;
+            self.random % bound.max(1)
+        }
+
+        fn relayed(index: usize) -> SocketAddr {
+            SocketAddr::from(([198, 51, 100, 9], 40_000 + index as u16))
+        }
+
+        fn pump(&mut self) {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = self.socket.recv_from(&mut buf) {
+                let packet = &buf[..len];
+                let sender = self.clients.iter().position(|c| *c == from);
+                let sender = sender.unwrap_or_else(|| {
+                    self.clients.push(from);
+                    self.clients.len() - 1
+                });
+                if let Some(reply) = answer_allocate(packet, Self::relayed(sender), "u", "p") {
+                    self.socket.send_to(&reply, from).unwrap();
+                }
+                let Some((peer, data)) = unwrap_send_indication(packet) else {
+                    continue;
+                };
+                let to = (0..self.clients.len()).find(|i| Self::relayed(*i) == peer);
+                let lost = self.random(100) < self.link.loss_percent;
+                let (Some(to), false) = (to, lost) else {
+                    continue;
+                };
+                let delay = self.link.delay_ms + self.random(self.link.jitter_ms + 1);
+                self.in_flight.push((
+                    Instant::now() + Duration::from_millis(delay.into()),
+                    self.clients[to],
+                    data_indication(Self::relayed(sender), &data),
+                ));
+            }
+            let now = Instant::now();
+            for (_, to, packet) in self.in_flight.extract_if(.., |(due, ..)| *due <= now) {
+                let _ = self.socket.send_to(&packet, to);
+            }
+        }
+    }
+
+    /// Two people on a call, and the DMs between them.
+    struct Pair {
+        relay: Relay,
+        caller: CallSession,
+        callee: CallSession,
+        /// Latest status of each.
+        at_caller: CallStatus,
+        at_callee: CallStatus,
+        /// Rewrites the caller's frames on their way, like a man in the middle.
+        tamper: fn(CallBody) -> CallBody,
+    }
+
+    impl Pair {
+        /// Both relay-only, through a TURN server with this `link`.
+        fn relayed(link: Link) -> Self {
+            let relay = Relay::new(link);
+            let cfg = relay_cfg(relay.addr());
+            Self::new(relay, cfg.clone(), cfg)
+        }
+
+        fn new(relay: Relay, caller: RtcCallConfig, callee: RtcCallConfig) -> Self {
+            let mut caller = session(caller);
+            let mut callee = session(callee);
+            Self {
+                relay,
+                at_caller: caller.take_status(),
+                at_callee: callee.take_status(),
+                caller,
+                callee,
+                tamper: |body| body,
+            }
+        }
+
+        fn step(&mut self) {
+            self.relay.pump();
+            pump(&mut self.caller);
+            pump(&mut self.callee);
+            self.at_caller = self.caller.take_status();
+            self.at_callee = self.callee.take_status();
+            for wire in &self.at_caller.outgoing_signals {
+                let mut signal = CallFrame::decode(wire, unix_now()).unwrap();
+                signal.body = (self.tamper)(signal.body);
+                self.callee.apply_signal(&signal.encode().unwrap()).unwrap();
+            }
+            for wire in &self.at_callee.outgoing_signals {
+                self.caller.apply_signal(wire).unwrap();
+            }
+        }
+
+        /// Step until `done`, for at most ten seconds.
+        fn run_until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.step();
+                if done(self) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn run_for(&mut self, time: Duration) {
+            let end = Instant::now() + time;
+            self.run_until("run_for", |_| Instant::now() >= end);
+        }
+
+        fn connect(&mut self, video: bool) {
+            self.caller.start_outgoing(CALL_ID, video).unwrap();
+            self.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+            self.callee.accept_incoming(video).unwrap();
+            self.run_until("connected", |p| {
+                p.at_caller.media_linked && p.at_callee.sas_code.is_some()
+            });
+        }
+    }
+
+    #[test]
+    fn relayed_call_connects_and_both_sides_get_the_same_code() {
+        let mut call = Pair::relayed(Link::default());
+        call.connect(true);
+        assert_eq!(call.at_caller.state, RtcCallState::Active);
+        assert_eq!(call.at_callee.state, RtcCallState::Active);
+        assert_eq!(call.at_caller.sas_code, call.at_callee.sas_code);
+        assert!(call.at_caller.peer_camera_on && call.at_callee.peer_camera_on);
+        // Both phones talked to the relay only.
+        assert_eq!(call.relay.clients.len(), 2);
+        assert_eq!(call.caller.dropped_unsolicited, 0);
+    }
+
+    #[test]
+    fn direct_call_connects_without_any_server() {
+        let mut call = Pair::new(
+            Relay::new(Link::default()),
+            direct_cfg(Vec::new()),
+            direct_cfg(Vec::new()),
+        );
+        call.connect(false);
+        assert_eq!(call.at_caller.sas_code, call.at_callee.sas_code);
+        assert!(call.relay.clients.is_empty());
+    }
+
+    /// A relay-only phone can call one that shows its public address.
+    #[test]
+    fn relay_only_and_direct_phones_can_call_each_other() {
+        let relay = Relay::new(Link::default());
+        let relay_only = relay_cfg(relay.addr());
+        let direct = RtcCallConfig {
+            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+            ..relay_only.clone()
+        };
+        let mut call = Pair::new(relay, relay_only, direct);
+        call.connect(false);
+        assert!(call
+            .caller
+            .remote_candidates
+            .iter()
+            .all(|c| c.kind != IceCandidateType::Host));
+    }
+
+    /// Speech stays intelligible at 5 % loss with 40 ms of jitter.
+    #[test]
+    fn speech_survives_a_lossy_jittery_network() {
+        let mut call = Pair::relayed(Link {
+            loss_percent: 5,
+            delay_ms: 30,
+            jitter_ms: 40,
+        });
+        call.connect(false);
+        let mut next = Instant::now();
+        let mut heard = Vec::new();
+        for i in 0..250 {
+            call.caller.push_audio(&tone(i, 300.0)).unwrap();
+            call.callee.push_audio(&tone(i, 300.0)).unwrap();
+            let _ = call.caller.pull_audio().unwrap();
+            heard.push(rms(&call.callee.pull_audio().unwrap()));
+            next += Duration::from_millis(20);
+            call.run_until("20 ms", |_| Instant::now() >= next);
+        }
+        // Allow a second to connect the audio and settle the delay. The tone
+        // has an RMS of 8,485.
+        let steady = &heard[50..];
+        let gaps = steady.iter().filter(|level| **level < 2_000.0).count();
+        assert!(gaps <= 4, "{gaps} of {} frames were lost", steady.len());
+    }
+
+    /// An access unit with parameter sets on keyframes, unique per `index`.
+    fn video_frame(index: usize, keyframe: bool, len: usize) -> EncodedVideoFrame {
+        let mut payload = Vec::new();
+        if keyframe {
+            payload.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d]);
+            payload.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+        }
+        payload.extend_from_slice(&[0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }]);
+        // Never three zero bytes in a row, which would read as a start code.
+        payload.extend((0..len).map(|i| ((i * 31 + index * 7) % 255 + 1) as u8));
+        EncodedVideoFrame {
+            keyframe,
+            timestamp_us: index as u64 * 33_333,
+            rotation: VideoRotation::Deg90,
+            payload,
+        }
+    }
+
+    /// Lost video packets are sent again. Whatever is given up on, the app only
+    /// ever sees intact frames that follow each other from a keyframe.
+    #[test]
+    fn video_is_repaired_and_never_shown_damaged() {
+        let mut call = Pair::relayed(Link {
+            loss_percent: 5,
+            delay_ms: 20,
+            jitter_ms: 15,
+        });
+        call.connect(true);
+        let mut next = Instant::now();
+        let mut sent = Vec::new();
+        let mut received = Vec::new();
+        let mut keyframe_due = true;
+        for i in 0..150 {
+            keyframe_due |= call.at_caller.keyframe_wanted;
+            let len = if keyframe_due { 6_000 } else { 1_800 };
+            let frame = video_frame(i, keyframe_due, len);
+            keyframe_due = false;
+            sent.push(frame.clone());
+            call.caller.push_video(frame).unwrap();
+            next += Duration::from_millis(33);
+            call.run_until("33 ms", |p| {
+                keyframe_due |= p.at_caller.keyframe_wanted;
+                received.extend(std::iter::from_fn(|| p.callee.pop_video()));
+                Instant::now() >= next
+            });
+        }
+        call.run_for(Duration::from_millis(500));
+        received.extend(std::iter::from_fn(|| call.callee.pop_video()));
+
+        let indices: Vec<usize> = received
+            .iter()
+            .map(|got| {
+                sent.iter()
+                    .position(|f| f.payload == got.payload)
+                    .expect("a damaged frame reached the app")
+            })
+            .collect();
+        assert!(received[0].keyframe);
+        for (pair, frame) in indices.windows(2).zip(&received[1..]) {
+            assert!(pair[0] < pair[1], "out of order: {pair:?}");
+            assert!(
+                pair[0] + 1 == pair[1] || frame.keyframe,
+                "frame {} needs a lost one",
+                pair[1]
+            );
+        }
+        for (index, got) in indices.iter().zip(&received) {
+            assert_eq!(got.keyframe, sent[*index].keyframe);
+            assert_eq!(got.rotation, VideoRotation::Deg90);
+        }
+        // Timestamps keep their distances (within the 90 kHz RTP clock).
+        let span = received.last().unwrap().timestamp_us - received[0].timestamp_us;
+        let expected = (indices[indices.len() - 1] - indices[0]) as u64 * 33_333;
+        assert!(span.abs_diff(expected) < 100, "{span} != {expected}");
+        // About 15 of the 300 packets are lost. Nearly all are sent again in
+        // time; without that, every loss would cost a new keyframe.
+        let keyframes = sent.iter().filter(|f| f.keyframe).count();
+        assert!(received.len() > 100, "only {} of 150", received.len());
+        assert!(keyframes <= 5, "{keyframes} keyframes for 150 frames");
+    }
+
+    /// The bitrate target follows what the network can carry.
+    #[test]
+    fn video_bitrate_rises_on_a_good_network() {
+        let mut call = Pair::relayed(Link {
+            delay_ms: 10,
+            ..Link::default()
+        });
+        call.connect(true);
+        let start = call.at_caller.video_bitrate_bps;
+        let mut next = Instant::now();
+        for i in 0..150 {
+            // Use the budget, as a real encoder does.
+            let len = (call.at_caller.video_bitrate_bps / 8 / 30) as usize;
+            call.caller.push_video(video_frame(i, i == 0, len)).unwrap();
+            next += Duration::from_millis(33);
+            call.run_until("33 ms", |p| {
+                while p.callee.pop_video().is_some() {}
+                Instant::now() >= next
+            });
+        }
+        let end = call.at_caller.video_bitrate_bps;
+        assert!(end > start, "stayed at {end} bps");
+        assert!(u64::from(end) <= MAX_VIDEO_BITRATE_BPS);
+    }
+
+    #[test]
+    fn mute_camera_and_goodbye_arrive_without_darkirc() {
+        let mut call = Pair::relayed(Link::default());
+        call.connect(true);
+        call.caller.set_muted(true);
+        call.callee.set_camera_on(false);
+        call.run_until("mute and camera", |p| {
+            p.at_callee.peer_muted && !p.at_caller.peer_camera_on
+        });
+        // Muted speech is replaced by silence, not left out.
+        for i in 0..20 {
+            call.caller.push_audio(&tone(i, 300.0)).unwrap();
+            call.run_for(Duration::from_millis(5));
+        }
+        for _ in 0..15 {
+            assert!(rms(&call.callee.pull_audio().unwrap()) < 10.0);
+        }
+
+        let wire = call.caller.end().expect("a hangup frame for DarkIRC");
+        assert_eq!(bodies(&[wire]), [CallBody::Hangup]);
+        assert_eq!(call.caller.end(), None);
+        // `wire` is never delivered here.
+        call.run_until("goodbye", |p| p.at_callee.state == RtcCallState::Ended);
+        assert_eq!(call.at_callee.end_reason, Some(CallEndReason::PeerHungUp));
+        assert_eq!(call.at_caller.end_reason, Some(CallEndReason::Local));
+        assert_eq!(call.callee.pull_audio(), None);
+        call.run_until("both closed", |p| {
+            p.caller.is_closed() && p.callee.is_closed()
+        });
+    }
+
+    /// Somebody in the middle must not get a call without a safety code by
+    /// keeping the caller's nonce to themselves.
+    #[test]
+    fn without_the_callers_nonce_there_is_no_call() {
+        let mut call = Pair::relayed(Link::default());
+        call.caller.start_outgoing(CALL_ID, true).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        call.callee.accept_incoming(true).unwrap();
+        call.run_until("answered", |p| p.caller.state != RtcCallState::Offering);
+        // Only the caller's beacons carry its nonce; these no longer do.
+        call.caller.call.as_mut().unwrap().incoming = true;
+        call.run_until("encrypted", |p| {
+            p.callee.dtls_connected && p.caller.dtls_connected
+        });
+        let speech = tone(0, 300.0);
+        for _ in 0..30 {
+            call.caller.push_audio(&speech).unwrap();
+            call.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(call.at_callee.sas_code, None);
+        assert_eq!(call.at_callee.state, RtcCallState::Connecting);
+        assert!(!call.at_callee.media_linked);
+        for _ in 0..15 {
+            assert!(rms(&call.callee.pull_audio().unwrap()) < 10.0);
+        }
+
+        let end = Instant::now() + VERIFY_TIMEOUT;
+        call.callee.drive(end);
+        assert_eq!(
+            call.callee.take_status().end_reason,
+            Some(CallEndReason::VerificationFailed)
+        );
+    }
+
+    /// Without an IPv4 address the server is still reached.
+    #[test]
+    fn a_turn_server_on_ipv6_works() {
+        let mut relay = Relay::at("[::1]:0");
+        let config = relay_cfg(relay.addr());
+        let mut session = CallSession::new(config, Some(&turn_creds()), None).unwrap();
+        session.socket().unwrap().set_nonblocking(true).unwrap();
+        session.start_outgoing(CALL_ID, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.relay_candidate.is_none() && Instant::now() < deadline {
+            relay.pump();
+            pump(&mut session);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            announced(&session.take_status().outgoing_signals),
+            [candidate(IceCandidateType::Relay, 9, 40_000)]
+        );
+    }
+
+    /// A relay in the middle cannot look for matching digits after it has seen
+    /// the callee's nonce: the caller's side is fixed by the offer.
+    #[test]
+    fn a_nonce_that_breaks_its_commitment_ends_the_call() {
+        let mut call = Pair::relayed(Link::default());
+        call.tamper = |body| match body {
+            CallBody::Offer { media, .. } => CallBody::Offer {
+                media,
+                commitment: SasNonce::random().commitment(CALL_ID),
+            },
+            other => other,
+        };
+        call.caller.start_outgoing(CALL_ID, false).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        call.callee.accept_incoming(false).unwrap();
+        call.run_until("refused", |p| p.at_callee.state == RtcCallState::Ended);
+        assert_eq!(
+            call.at_callee.end_reason,
+            Some(CallEndReason::VerificationFailed)
+        );
+        assert_eq!(call.at_callee.sas_code, None);
+    }
+
+    /// Media keys come only from the certificates named in the encrypted DMs.
+    #[test]
+    fn a_swapped_certificate_never_connects() {
+        let mut call = Pair::relayed(Link::default());
+        call.tamper = |body| match body {
+            CallBody::Offer {
+                mut media,
+                commitment,
+            } => {
+                media.dtls_fp[0] ^= 1;
+                CallBody::Offer { media, commitment }
+            }
+            other => other,
+        };
+        call.caller.start_outgoing(CALL_ID, false).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        call.callee.accept_incoming(false).unwrap();
+        call.run_until("refused", |p| p.at_callee.state == RtcCallState::Ended);
+        assert_eq!(
+            call.at_callee.end_reason,
+            Some(CallEndReason::ConnectionLost)
+        );
+        assert!(!call.at_callee.media_linked);
+    }
+
+    #[test]
+    fn declining_sends_a_reject() {
+        let mut call = Pair::relayed(Link::default());
+        call.caller.start_outgoing(CALL_ID, false).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        let wire = call.callee.end().unwrap();
+        assert_eq!(bodies(std::slice::from_ref(&wire)), [CallBody::Reject]);
+        call.caller.apply_signal(&wire).unwrap();
+        assert_eq!(call.caller.state, RtcCallState::Ended);
+        assert_eq!(call.caller.end_reason, Some(CallEndReason::PeerRejected));
+    }
+
+    #[test]
+    fn a_callee_who_declines_video_gets_an_audio_call() {
+        let mut call = Pair::relayed(Link::default());
+        call.caller.start_outgoing(CALL_ID, true).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        call.callee.accept_incoming(false).unwrap();
+        call.run_until("answered", |p| p.caller.state != RtcCallState::Offering);
+        assert!(!call.caller.camera_on && !call.callee.camera_on);
+        assert!(!call.caller.peer_camera_on && !call.callee.peer_camera_on);
+    }
+
+    #[test]
+    fn frames_out_of_turn_are_ignored() {
+        let relay = Relay::new(Link::default());
+        let mut callee = session(relay_cfg(relay.addr()));
+        let media = callee.local.clone();
+        let offer = |id: &str| {
+            CallFrame {
+                call_id: id.into(),
+                unix_s: unix_now(),
+                body: CallBody::Offer {
+                    media: media.clone(),
+                    commitment: [1; 32],
+                },
+            }
+            .encode()
+            .unwrap()
+        };
+        for early in [CallBody::Ringing, CallBody::Hangup, CallBody::Reject] {
+            callee.apply_signal(&frame(early)).unwrap();
+            assert_eq!(callee.state, RtcCallState::Idle);
+        }
+        callee.apply_signal(&offer(CALL_ID)).unwrap();
+        assert_eq!(callee.state, RtcCallState::Ringing);
+        assert_eq!(
+            bodies(&callee.take_status().outgoing_signals),
+            [CallBody::Ringing]
+        );
+        // A second offer, an answer to a call we did not place, another call's hangup.
+        callee.apply_signal(&offer("ffffffffffffffff")).unwrap();
+        callee
+            .apply_signal(&frame(CallBody::Answer {
+                media: media.clone(),
+                nonce: SasNonce::random(),
+            }))
+            .unwrap();
+        let other_hangup = frame(CallBody::Hangup).replace(CALL_ID, "ffffffffffffffff");
+        callee.apply_signal(&other_hangup).unwrap();
+        assert_eq!(callee.state, RtcCallState::Ringing);
+        assert_eq!(callee.call.as_ref().unwrap().id, CALL_ID);
+        assert!(callee.take_status().outgoing_signals.is_empty());
+
+        assert!(matches!(
+            callee.start_outgoing(CALL_ID, false),
+            Err(CallError::InvalidState(RtcCallState::Ringing))
+        ));
+        callee.apply_signal(&frame(CallBody::Hangup)).unwrap();
+        assert_eq!(callee.end_reason, Some(CallEndReason::PeerHungUp));
+        // Over means over: a replayed offer does not ring again.
+        callee.apply_signal(&offer(CALL_ID)).unwrap();
+        assert_eq!(callee.state, RtcCallState::Ended);
+        assert!(matches!(
+            callee.accept_incoming(false),
+            Err(CallError::InvalidState(RtcCallState::Ended))
+        ));
+    }
+
+    #[test]
+    fn a_callee_keeps_its_addresses_private_until_it_answers() {
+        let mut call = Pair::new(
+            Relay::new(Link::default()),
+            direct_cfg(Vec::new()),
+            direct_cfg(Vec::new()),
+        );
+        call.caller.start_outgoing(CALL_ID, false).unwrap();
+        let offer = call.caller.take_status().outgoing_signals.remove(0);
+        call.callee.apply_signal(&offer).unwrap();
+        for _ in 0..20 {
+            pump(&mut call.callee);
+        }
+        call.callee.regather_ice();
+        let signals = call.callee.take_status().outgoing_signals;
+        assert_eq!(bodies(&signals), [CallBody::Ringing]);
+        call.callee.accept_incoming(false).unwrap();
+        let signals = call.callee.take_status().outgoing_signals;
+        assert!(matches!(bodies(&signals)[0], CallBody::Answer { .. }));
+        assert_eq!(announced(&signals).len(), 1);
+    }
+
+    /// Direct calls need the public address a STUN or TURN server sees.
+    /// Relay-only calls must not even ask for it.
+    #[test]
+    fn the_public_address_is_announced_in_direct_mode_only() {
+        let mapped: SocketAddr = "203.0.113.77:61000".parse().unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        for (config, expected) in [
+            (direct_cfg(vec![format!("stun:{addr}")]), true),
+            (relay_cfg(addr), false),
+        ] {
+            let mut caller = session(config);
+            caller.start_outgoing(CALL_ID, false).unwrap();
+            let mut found = Vec::new();
+            let mut asked = false;
+            for _ in 0..40 {
+                pump(&mut caller);
+                let mut buf = [0u8; 2048];
+                if let Ok((len, from)) = server.recv_from(&mut buf) {
+                    if let Some(reply) = answer_binding(&buf[..len], mapped) {
+                        asked = true;
+                        server.send_to(&reply, from).unwrap();
+                    }
+                }
+                found.extend(announced(&caller.take_status().outgoing_signals));
+            }
+            let public = IceCandidate {
+                kind: IceCandidateType::ServerReflexive,
+                addr: mapped,
+            };
+            assert_eq!(asked, expected);
+            assert_eq!(found.contains(&public), expected);
+        }
     }
 
     /// TURN over Tor/Nym binds no UDP socket at all: nothing on the device
@@ -1182,53 +1963,41 @@ mod tests {
     #[test]
     fn relay_proxy_session_binds_no_udp_socket() {
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
+        let mut session = session(proxied_cfg(proxy.local_addr().unwrap()));
+        assert!(session.socket.is_none());
+        assert!(session.turn_stream.is_some());
+        assert!(session.stun.is_none());
+        session.start_outgoing(CALL_ID, false).unwrap();
+        pump(&mut session);
+        // No candidate is ever offered but a relay one, once there is one.
+        let signals = session.take_status().outgoing_signals;
+        assert!(matches!(bodies(&signals)[..], [CallBody::Offer { .. }]));
+    }
+
+    fn proxied_cfg(proxy: SocketAddr) -> RtcCallConfig {
+        RtcCallConfig {
             ice_policy: RtcIcePolicy::TurnRelayOnly,
             ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
             disable_direct_connection: false,
             relay_proxy: Some(RelayProxy::with_auth(
-                proxy.local_addr().unwrap(),
+                proxy,
                 "0123456789abcdef",
                 "0123456789abcdef0123456789abcdef",
             )),
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut session = LiveCallSession::new_with_bind_ip(cfg, Some(turn_creds()), localhost)
-            .expect("relay-proxy session");
-        assert!(session.socket.is_none());
-        assert!(session.turn_stream.is_some());
-        assert!(session.local_addr().ip().is_unspecified());
-        assert_eq!(session.local_addr().port(), 0);
-
-        let now = now_s();
-        let offer = session
-            .start_outgoing("0011223344556677".into(), now, false)
-            .unwrap();
-        assert!(offer.starts_with("NHCALL1:O|"));
-        // No host candidate is ever offered, and polling needs no socket.
-        assert!(session.poll(now).outgoing_signals.is_empty());
-        assert_eq!(session.dropped_unsolicited, 0);
+        }
     }
 
     /// Relay-only must fail closed when its TURN server is unusable over UDP,
     /// instead of building a session that never connects.
     #[test]
     fn relay_only_session_without_udp_turn_fails_closed() {
-        let cfg = RtcCallConfig {
+        let config = RtcCallConfig {
             ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
-            ..udp_relay_cfg("127.0.0.1:3478".parse().unwrap())
+            ..relay_cfg("127.0.0.1:3478".parse().unwrap())
         };
-        let err = LiveCallSession::new_with_bind_ip(
-            cfg,
-            Some(turn_creds()),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )
-        .err()
-        .expect("turns:-only relay without a proxy is refused");
         assert!(matches!(
-            err,
-            LiveSessionError::Config(RtcConfigError::RelayOnlyNeedsUdpTurn)
+            CallSession::new(config, Some(&turn_creds()), Some(LOCALHOST)),
+            Err(CallError::Config(RtcConfigError::RelayOnlyNeedsUdpTurn))
         ));
     }
 
@@ -1236,54 +2005,34 @@ mod tests {
     /// it reaches `str0m`, while the TURN exchange itself still allocates.
     #[test]
     fn relay_only_drops_udp_not_from_the_turn_server() {
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
-        turn.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        let turn_addr = turn.local_addr().unwrap();
-        let mut session = LiveCallSession::new_with_bind_ip(
-            udp_relay_cfg(turn_addr),
-            Some(turn_creds()),
-            localhost,
-        )
-        .unwrap();
-        let now = now_s();
-        session
-            .start_outgoing("0011223344556677".into(), now, false)
-            .unwrap();
-
-        // Fake TURN server: 401 challenge, then a signed Allocate success.
-        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
-        let mut relay_candidate = None;
+        let mut relay = Relay::new(Link::default());
+        let mut session = session(relay_cfg(relay.addr()));
+        session.start_outgoing(CALL_ID, false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut buf = [0u8; 2048];
-        while relay_candidate.is_none() && Instant::now() < deadline {
-            let polled = session.poll(now);
-            relay_candidate = polled
-                .outgoing_signals
-                .into_iter()
-                .find(|s| s.starts_with("NHCALL1:C|"));
-            if let Ok((n, from)) = turn.recv_from(&mut buf) {
-                if let Some(reply) = answer_allocate(&buf[..n], relayed, "u", "p") {
-                    turn.send_to(&reply, from).unwrap();
-                }
-            }
+        let mut candidates = Vec::new();
+        while candidates.is_empty() && Instant::now() < deadline {
+            relay.pump();
+            pump(&mut session);
+            candidates = announced(&session.take_status().outgoing_signals);
         }
-        let relay_candidate = relay_candidate.expect("allocation over UDP TURN");
-        assert!(relay_candidate.contains("|r|u|198.51.100.9|40000|"));
+        assert_eq!(
+            candidates,
+            [candidate(IceCandidateType::Relay, 9, 40_000)],
+            "allocation over UDP TURN"
+        );
         assert_eq!(session.dropped_unsolicited, 0);
 
         // An unsolicited sender: a forged STUN Binding request and junk.
         let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut binding = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
         binding.extend_from_slice(&[7u8; 12]);
-        attacker.send_to(&binding, session.local_addr()).unwrap();
+        attacker.send_to(&binding, session.local_addr).unwrap();
         attacker
-            .send_to(b"not-a-stun-packet", session.local_addr())
+            .send_to(b"not-a-stun-packet", session.local_addr)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while session.dropped_unsolicited < 2 && Instant::now() < deadline {
-            let _ = session.poll(now);
+            pump(&mut session);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(session.dropped_unsolicited, 2);
@@ -1291,577 +2040,161 @@ mod tests {
         attacker
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        assert!(attacker.recv_from(&mut buf).is_err());
+        assert!(attacker.recv_from(&mut [0u8; 2048]).is_err());
     }
 
-    /// A peer trickling candidates cannot grow the pending queue: duplicates
-    /// are not re-queued and unique ones stop at the cap.
+    /// A peer trickling candidates cannot grow the list without bound, and
+    /// candidates the policy refuses take no place in it.
     #[test]
     fn remote_candidate_flood_is_capped() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
-            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut caller = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
-        let now = now_s();
-        let call_id = "8899aabbccddeeff";
-        // While Offering, candidates wait in `pending_remote_candidates`.
-        caller.start_outgoing(call_id.into(), now, false).unwrap();
-
-        let dup = candidate_wire(call_id, now, IceCandidateType::Host, 7, 40_000);
-        for _ in 0..500 {
-            caller.apply_signal(&dup, now).unwrap();
+        let relay = Relay::new(Link::default());
+        let mut caller = session(relay_cfg(relay.addr()));
+        caller.start_outgoing(CALL_ID, false).unwrap();
+        for i in 0..200 {
+            for body in [
+                candidate(IceCandidateType::Host, 10, 50_000 + i),
+                candidate(IceCandidateType::Relay, 9, 40_000),
+            ] {
+                caller
+                    .apply_signal(&frame(CallBody::Candidate(body)))
+                    .unwrap();
+            }
         }
-        assert_eq!(caller.pending_remote_candidates.len(), 1);
-
-        for i in 0..500u16 {
-            let wire = candidate_wire(call_id, now, IceCandidateType::Host, 8, 41_000 + i);
-            caller.apply_signal(&wire, now).unwrap();
+        assert_eq!(caller.remote_candidates.len(), 1);
+        for i in 0..200 {
+            let body = CallBody::Candidate(candidate(IceCandidateType::Relay, 8, 41_000 + i));
+            caller.apply_signal(&frame(body)).unwrap();
         }
+        assert_eq!(caller.remote_candidates.len(), MAX_REMOTE_CANDIDATES);
+    }
+
+    #[test]
+    fn a_call_that_cannot_connect_or_loses_its_path_ends_by_itself() {
+        let mut call = Pair::relayed(Link::default());
+        call.caller.start_outgoing(CALL_ID, false).unwrap();
+        call.run_until("ringing", |p| p.callee.state == RtcCallState::Ringing);
+        // Ringing has no time limit here; the app decides how long to let it ring.
+        call.callee.drive(Instant::now() + Duration::from_secs(600));
+        assert_eq!(call.callee.state, RtcCallState::Ringing);
+        call.callee.accept_incoming(false).unwrap();
+        let answered = Instant::now();
+        call.callee.drive(answered + Duration::from_secs(80));
+        assert_eq!(call.callee.state, RtcCallState::Connecting);
+        call.callee.drive(answered + Duration::from_secs(91));
+        let status = call.callee.take_status();
+        assert_eq!(status.end_reason, Some(CallEndReason::ConnectionLost));
         assert_eq!(
-            caller.pending_remote_candidates.len(),
-            MAX_REMOTE_CANDIDATES
+            bodies(&status.outgoing_signals).last(),
+            Some(&CallBody::Hangup),
+            "the peer must hear of it"
         );
+        assert!(call.callee.is_closed());
+
+        let mut call = Pair::relayed(Link::default());
+        call.connect(false);
+        call.relay.link.loss_percent = 100;
+        let lost = Instant::now();
+        for second in 1..=60 {
+            call.callee.drive(lost + Duration::from_secs(second));
+        }
+        assert_eq!(call.callee.end_reason, Some(CallEndReason::ConnectionLost));
+    }
+
+    #[test]
+    fn a_new_network_reannounces_candidates_and_keeps_the_call() {
+        let mut call = Pair::relayed(Link::default());
+        call.connect(false);
+        let code = call.at_caller.sas_code.clone();
+        call.caller.regather_ice();
+        let signals = call.caller.take_status().outgoing_signals;
         assert_eq!(
-            caller.handle.remote_candidates().len(),
-            MAX_REMOTE_CANDIDATES
+            announced(&signals),
+            [candidate(IceCandidateType::Relay, 9, 40_000)]
         );
+        call.run_for(Duration::from_millis(300));
+        assert_eq!(call.at_caller.state, RtcCallState::Active);
+        assert!(call.at_caller.media_linked && call.at_callee.media_linked);
+        assert_eq!(call.at_caller.sas_code, code);
     }
 
-    /// Host candidates blocked by relay-only must not take early-candidate
-    /// slots, or a burst of them would evict the relay candidate the call needs.
-    #[test]
-    fn policy_blocked_early_candidates_cannot_evict_relay_ones() {
-        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut callee = LiveCallSession::new_with_bind_ip(
-            udp_relay_cfg(turn.local_addr().unwrap()),
-            Some(turn_creds()),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )
-        .unwrap();
-        let now = now_s();
-        let call_id = "aabbccddeeff0011";
-        let relay = candidate_wire(call_id, now, IceCandidateType::Relay, 9, 40_000);
-        assert!(callee.apply_signal(&relay, now).unwrap().is_empty());
-        for i in 0..(MAX_EARLY_CANDIDATES as u16 * 2) {
-            let host = candidate_wire(call_id, now, IceCandidateType::Host, 10, 50_000 + i);
-            let srflx = candidate_wire(
-                call_id,
-                now,
-                IceCandidateType::ServerReflexive,
-                11,
-                50_000 + i,
-            );
-            callee.apply_signal(&host, now).unwrap();
-            callee.apply_signal(&srflx, now).unwrap();
-        }
-        assert_eq!(callee.early_candidates.len(), 1);
-
-        let replies = callee.apply_signal(&offer_wire(call_id, now), now).unwrap();
-        assert!(replies[0].starts_with("NHCALL1:R|"));
-        assert_eq!(callee.poll(now).remote_candidate_count, 1);
-        assert_eq!(
-            callee.handle.remote_candidates()[0].candidate_type,
-            IceCandidateType::Relay
-        );
-    }
-
-    #[test]
-    fn opus_pure_48khz_mono_20ms_sine_roundtrip() {
-        let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
-        enc.bitrate_bps = 32_000;
-        let mut dec = OpusDecoder::new(48_000, 1).unwrap();
-
-        // Warm up 5 frames of 440 Hz sine wave at 48 kHz mono.
-        let mut last_energy = 0.0f64;
-        for frame_idx in 0..5 {
-            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES_20MS);
-            for i in 0..AUDIO_FRAME_SAMPLES_20MS {
-                let sample_idx = frame_idx * AUDIO_FRAME_SAMPLES_20MS + i;
-                let t = sample_idx as f64 / 48_000.0;
-                let val = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 12_000.0;
-                pcm.push(val as i16);
-            }
-            let mut pkt = vec![0u8; MAX_PACKET_BYTES];
-            let n = enc
-                .encode_s16(&pcm, AUDIO_FRAME_SAMPLES_20MS, &mut pkt)
-                .unwrap();
-            assert!(n > 2);
-            let mut out = vec![0i16; AUDIO_FRAME_SAMPLES_20MS];
-            let decoded_samples = dec
-                .decode_s16(&pkt[..n], AUDIO_FRAME_SAMPLES_20MS, &mut out)
-                .unwrap();
-            assert_eq!(decoded_samples, AUDIO_FRAME_SAMPLES_20MS);
-            last_energy = out.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
-                / AUDIO_FRAME_SAMPLES_20MS as f64;
-        }
-        assert!(
-            last_energy > 1000.0,
-            "expected audible sine energy, got {last_energy}"
-        );
-    }
-
-    #[test]
-    fn two_live_sessions_connect_and_exchange_audio_and_video() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioVideo,
-            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
-        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
-
-        assert_eq!(caller.local_dtls_fingerprint_hex().len(), 64);
-        assert_ne!(caller.local_dtls_fingerprint_hex(), "00".repeat(32));
-
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // 1. Caller creates Offer + Host ICE candidate
-        let offer_wire = caller
-            .start_outgoing("0011223344556677".into(), now_s, true)
-            .unwrap();
-        let caller_poll = caller.poll(now_s);
-        assert_eq!(caller_poll.outgoing_signals.len(), 1);
-        let caller_cand_wire = caller_poll.outgoing_signals[0].clone();
-
-        // 2. Callee receives Offer + Candidate, accepts with video, sends Answer + Host ICE candidate
-        let ringing_sigs = callee.apply_signal(&offer_wire, now_s).unwrap();
-        assert_eq!(ringing_sigs.len(), 1);
-        assert!(ringing_sigs[0].starts_with("NHCALL1:R|"));
-        let _ = callee.apply_signal(&caller_cand_wire, now_s).unwrap();
-
-        let answer_wire = callee.accept_incoming(now_s, true).unwrap();
-        let callee_poll = callee.poll(now_s);
-        assert_eq!(callee_poll.outgoing_signals.len(), 1);
-        let callee_cand_wire = callee_poll.outgoing_signals[0].clone();
-
-        // 3. Caller applies Answer + Candidate
-        let _ = caller.apply_signal(&ringing_sigs[0], now_s).unwrap();
-        let _ = caller.apply_signal(&answer_wire, now_s).unwrap();
-        let _ = caller.apply_signal(&callee_cand_wire, now_s).unwrap();
-
-        // 4. Drive ICE + DTLS-SRTP handshake to Connected on both peers
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let p1 = caller.poll(now_s);
-            let p2 = callee.poll(now_s);
-            if p1.media_linked && p2.media_linked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        assert!(caller.is_media_linked(), "caller media must link");
-        assert!(callee.is_media_linked(), "callee media must link");
-        assert!(caller.sas_code().is_some());
-        assert_eq!(caller.sas_code(), callee.sas_code());
-
-        // 5. Exchange 48 kHz mono 20 ms Opus audio frames
-        for idx in 0..8u64 {
-            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES_20MS);
-            for i in 0..AUDIO_FRAME_SAMPLES_20MS {
-                let t = ((idx as usize * AUDIO_FRAME_SAMPLES_20MS) + i) as f64 / 48_000.0;
-                pcm.push(((2.0 * std::f64::consts::PI * 520.0 * t).sin() * 14_000.0) as i16);
-            }
-            caller.push_pcm_20ms(&pcm, idx * 20).unwrap();
-            let _ = caller.poll(now_s);
-            let _ = callee.poll(now_s);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut rx_pcm_frames = Vec::new();
-        for _ in 0..40 {
-            let _ = caller.poll(now_s);
-            let _ = callee.poll(now_s);
-            while let Some(frame) = callee.pop_pcm_20ms() {
-                rx_pcm_frames.push(frame);
-            }
-            if rx_pcm_frames.len() >= 4 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            !rx_pcm_frames.is_empty(),
-            "callee should decode received Opus audio frames"
-        );
-        let last_rx = rx_pcm_frames.last().unwrap();
-        assert_eq!(last_rx.len(), AUDIO_FRAME_SAMPLES_20MS);
-        let energy: f64 = last_rx
-            .iter()
-            .map(|&s| (s as f64) * (s as f64))
-            .sum::<f64>()
-            / AUDIO_FRAME_SAMPLES_20MS as f64;
-        assert!(
-            energy > 100.0,
-            "expected non-silent decoded audio, energy={energy}"
-        );
-
-        // 6. Exchange H.264 IDR frame > 2500 bytes (FU-A fragmented)
-        let mut big_idr = vec![
-            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1,
-            0x65,
-        ];
-        for i in 0..3000u32 {
-            big_idr.push(((i * 7 + 3) & 0xFF) as u8);
-        }
-        let tx_video = VideoFrameEncoded {
-            codec: VideoCodec::H264,
-            keyframe: true,
-            timestamp_90khz: 90_000,
-            payload: big_idr.clone(),
-        };
-        caller.push_encoded_video(tx_video).unwrap();
-        let mut rx_video = None;
-        for _ in 0..60 {
-            let _ = caller.poll(now_s);
-            let _ = callee.poll(now_s);
-            if let Some(vf) = callee.pop_encoded_video() {
-                rx_video = Some(vf);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let rx_video = rx_video.expect("callee should receive fragmented H.264 IDR");
-        assert!(rx_video.keyframe);
-        assert_eq!(rx_video.codec, VideoCodec::H264);
-        assert_eq!(rx_video.payload, big_idr);
-
-        // 7. End call cleanly
-        let hangup = caller.end(now_s).unwrap();
-        let _ = callee.apply_signal(&hangup, now_s).unwrap();
-        assert_eq!(caller.state(), RtcCallState::Ended);
-        assert_eq!(callee.state(), RtcCallState::Ended);
-    }
-
-    #[test]
-    fn candidate_that_arrives_before_its_offer_is_applied() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
-            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
-        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let offer = caller
-            .start_outgoing("8899aabbccddeeff".into(), now_s, false)
-            .unwrap();
-        let candidate = caller.poll(now_s).outgoing_signals[0].clone();
-        assert!(candidate.starts_with("NHCALL1:C|"));
-
-        // A stray candidate for another call is held, then discarded.
-        let stray = candidate.replacen("8899aabbccddeeff", "0000000000000001", 1);
-
-        assert!(callee.apply_signal(&stray, now_s).unwrap().is_empty());
-        assert!(callee.apply_signal(&candidate, now_s).unwrap().is_empty());
-        assert_eq!(callee.poll(now_s).remote_candidate_count, 0);
-
-        let replies = callee.apply_signal(&offer, now_s).unwrap();
-        assert!(replies[0].starts_with("NHCALL1:R|"));
-        assert_eq!(callee.poll(now_s).remote_candidate_count, 1);
-        assert!(callee.early_candidates.is_empty());
-    }
-
-    #[test]
-    fn regather_ice_reemits_candidates_without_resetting_active_call() {
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
-            ice_policy: RtcIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            relay_proxy: None,
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut caller = LiveCallSession::new_with_bind_ip(cfg.clone(), None, localhost).unwrap();
-        let mut callee = LiveCallSession::new_with_bind_ip(cfg, None, localhost).unwrap();
-
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let offer_wire = caller
-            .start_outgoing("0011223344556688".into(), now_s, false)
-            .unwrap();
-        let caller_cand = caller
-            .poll(now_s)
-            .outgoing_signals
-            .into_iter()
-            .next()
-            .unwrap();
-
-        let _ = callee.apply_signal(&offer_wire, now_s).unwrap();
-        let _ = callee.apply_signal(&caller_cand, now_s).unwrap();
-        let answer_wire = callee.accept_incoming(now_s, false).unwrap();
-        let callee_cand = callee
-            .poll(now_s)
-            .outgoing_signals
-            .into_iter()
-            .next()
-            .unwrap();
-
-        let _ = caller.apply_signal(&answer_wire, now_s).unwrap();
-        let _ = caller.apply_signal(&callee_cand, now_s).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let p1 = caller.poll(now_s);
-            let p2 = callee.poll(now_s);
-            if p1.media_linked && p2.media_linked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(caller.is_media_linked());
-        assert!(callee.is_media_linked());
-        let initial_sas = caller.sas_code();
-        assert!(initial_sas.is_some());
-
-        let regathered = caller.regather_ice(now_s + 5);
-        assert!(!regathered.is_empty());
-        assert!(regathered[0].starts_with("NHCALL1:C|"));
-        assert_eq!(caller.state(), RtcCallState::Active);
-        assert_eq!(caller.sas_code(), initial_sas);
-        let _ = callee.apply_signal(&regathered[0], now_s + 5).unwrap();
-
-        let pcm = vec![900i16; AUDIO_FRAME_SAMPLES_20MS];
-        caller.push_pcm_20ms(&pcm, 0).unwrap();
-        let mut got_audio = false;
-        for _ in 0..40 {
-            let _ = caller.poll(now_s + 5);
-            let _ = callee.poll(now_s + 5);
-            if callee.pop_pcm_20ms().is_some() {
-                got_audio = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(got_audio);
-    }
-
-    /// H2: Remote candidates arriving before TURN Allocate completes must be
-    /// remembered and receive CreatePermission as soon as Allocate succeeds.
-    #[test]
-    fn remote_candidate_before_allocate_gets_create_permission_on_allocate() {
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
-        turn.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        let turn_addr = turn.local_addr().unwrap();
-        let mut session = LiveCallSession::new_with_bind_ip(
-            udp_relay_cfg(turn_addr),
-            Some(turn_creds()),
-            localhost,
-        )
-        .unwrap();
-        let now = now_s();
-        let call_id = "1122334455667788";
-        session.start_outgoing(call_id.into(), now, false).unwrap();
-        let answer_wire = CallFrame {
-            kind: CallKind::Answer,
-            call_id: call_id.into(),
-            unix_s: now,
-            video: false,
-            ice_ufrag: "Ab12cd34".into(),
-            dtls_fp_hex: "cd".repeat(32),
-        }
-        .encode()
-        .unwrap();
-        let remote_cand = candidate_wire(call_id, now, IceCandidateType::Relay, 77, 51000);
-        let _ = session.apply_signal(&answer_wire, now).unwrap();
-        let _ = session.apply_signal(&remote_cand, now).unwrap();
-
-        // Drain the pending candidate before answering Allocate.
-        let _ = session.poll(now);
-        assert!(session.pending_remote_candidates.is_empty());
-        assert_eq!(session.turn_client.as_ref().unwrap().relayed_addr(), None);
-
-        let relayed: SocketAddr = "198.51.100.9:40000".parse().unwrap();
-        let mut saw_create_perm = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut buf = [0u8; 2048];
-        while !saw_create_perm && Instant::now() < deadline {
-            let _ = session.poll(now);
-            if let Ok((n, from)) = turn.recv_from(&mut buf) {
-                if n >= 20 {
-                    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-                    if msg_type == 0x0008 {
-                        saw_create_perm = true;
-                        break;
-                    }
-                }
-                if let Some(reply) = answer_allocate(&buf[..n], relayed, "u", "p") {
-                    turn.send_to(&reply, from).unwrap();
-                }
-            }
-        }
-        assert!(
-            saw_create_perm,
-            "expected CreatePermission (0x0008) after Allocate completed"
-        );
-    }
-
-    /// Complete the 401 -> signed Allocate exchange through the session.
-    fn allocate_through_session(session: &mut LiveCallSession, relayed: SocketAddr, now_s: u64) {
-        let server = session.turn_client.as_ref().unwrap().server_addr();
-        let t0 = Instant::now();
-        for step in 0..2u64 {
-            let at = t0 + Duration::from_secs(step);
-            let ctrl = session.turn_client.as_mut().unwrap().poll_control(at);
-            assert_eq!(ctrl.len(), 1);
-            assert_eq!(u16::from_be_bytes([ctrl[0][0], ctrl[0][1]]), 0x0003);
-            let reply = answer_allocate(&ctrl[0], relayed, "u", "p").unwrap();
-            assert!(session.handle_turn_packet(server, &reply, at, now_s));
-        }
-        assert_eq!(
-            session.turn_client.as_ref().unwrap().relayed_addr(),
-            Some(relayed)
-        );
-    }
-
-    /// H1: when the Tor/Nym stream to the TURN server drops, the redial must
+    /// When the Tor/Nym stream to the TURN server drops, the redial must
     /// Allocate again on the new stream (the old allocation died with the old
-    /// connection), advertise the new relay candidate and re-permit peers.
+    /// connection), announce the new relay address and permit peers again.
     #[test]
     fn turn_stream_redial_allocates_again_and_repermits_peers() {
         // Nothing listens: every stream to this "proxy" closes at once.
-        let proxy_addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
+        let proxy = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
         };
-        let cfg = RtcCallConfig {
-            media_kind: RtcMediaKind::AudioOnly,
-            ice_policy: RtcIcePolicy::TurnRelayOnly,
-            ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
-            disable_direct_connection: false,
-            relay_proxy: Some(RelayProxy::with_auth(
-                proxy_addr,
-                "0123456789abcdef",
-                "0123456789abcdef0123456789abcdef",
-            )),
-        };
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut session = LiveCallSession::new_with_bind_ip(cfg, Some(turn_creds()), localhost)
-            .expect("relay-proxy session");
-        let now = now_s();
-        let call_id = "deadbeefcafebabe";
-        session.start_outgoing(call_id.into(), now, false).unwrap();
-        let answer_wire = CallFrame {
-            kind: CallKind::Answer,
-            call_id: call_id.into(),
-            unix_s: now,
-            video: false,
-            ice_ufrag: "Ab12cd34".into(),
-            dtls_fp_hex: "ef".repeat(32),
-        }
-        .encode()
-        .unwrap();
-        let remote_cand = candidate_wire(call_id, now, IceCandidateType::Relay, 88, 52000);
-        let _ = session.apply_signal(&answer_wire, now).unwrap();
-        let _ = session.apply_signal(&remote_cand, now).unwrap();
-        let remote_addr: SocketAddr = "198.51.100.88:52000".parse().unwrap();
+        let mut session = session(proxied_cfg(proxy));
+        session.start_outgoing(CALL_ID, false).unwrap();
+        let mut media = session.local.clone();
+        media.dtls_fp = [0xef; 32];
+        session
+            .apply_signal(&frame(CallBody::Answer {
+                media,
+                nonce: SasNonce::random(),
+            }))
+            .unwrap();
+        let peer = candidate(IceCandidateType::Relay, 88, 52_000);
+        session
+            .apply_signal(&frame(CallBody::Candidate(peer)))
+            .unwrap();
 
-        let old_relay: SocketAddr = "198.51.100.1:41000".parse().unwrap();
-        allocate_through_session(&mut session, old_relay, now);
-        assert!(session.local_relay_candidate_emitted);
-        let _ = session.take_outgoing_signals();
+        let permitted = |session: &mut CallSession| {
+            let turn = session.turn.as_mut().unwrap();
+            turn.build_create_permission(peer.addr).is_none()
+        };
+        allocate_through_session(&mut session, "198.51.100.1:41000".parse().unwrap());
         // The candidate that came before the allocation is permitted now.
-        assert!(session
-            .turn_client
-            .as_mut()
-            .unwrap()
-            .build_create_permission(remote_addr)
-            .is_none());
+        assert!(permitted(&mut session));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while !session.turn_stream.as_ref().unwrap().is_closed() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(session.turn_stream.as_ref().unwrap().is_closed());
         session.turn_stream_redial_at = None;
         session.redial_dropped_turn_stream(Instant::now());
+        assert_eq!(session.turn.as_ref().unwrap().relayed_addr(), None);
 
-        assert_eq!(session.turn_client.as_ref().unwrap().relayed_addr(), None);
-        assert!(!session.local_relay_candidate_emitted);
-        let new_relay: SocketAddr = "198.51.100.1:41002".parse().unwrap();
-        allocate_through_session(&mut session, new_relay, now);
-        assert!(session.local_relay_candidate_emitted);
-        assert!(
-            session
-                .pending_outgoing_signals
-                .iter()
-                .any(|s| s.starts_with("NHCALL1:C|") && s.contains("|198.51.100.1|41002|")),
-            "expected the new relay candidate after re-Allocate"
+        session.take_status();
+        allocate_through_session(&mut session, "198.51.100.1:41002".parse().unwrap());
+        assert_eq!(
+            announced(&session.take_status().outgoing_signals),
+            [candidate(IceCandidateType::Relay, 1, 41_002)]
         );
-        assert!(
-            session
-                .turn_client
-                .as_mut()
-                .unwrap()
-                .build_create_permission(remote_addr)
-                .is_none(),
-            "remote candidate should be permitted on the new allocation"
-        );
+        assert!(permitted(&mut session));
     }
 
-    /// An ICE regather over plain UDP TURN keeps the allocation (same
-    /// 5-tuple: Refresh, not Allocate) and re-permits known peers at once.
-    #[test]
-    fn regather_ice_keeps_udp_turn_allocation_and_repermits() {
-        let turn = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut session = LiveCallSession::new_with_bind_ip(
-            udp_relay_cfg(turn.local_addr().unwrap()),
-            Some(turn_creds()),
-            localhost,
-        )
-        .unwrap();
-        let now = now_s();
-        let call_id = "a1b2c3d4e5f60718";
-        session.start_outgoing(call_id.into(), now, false).unwrap();
-        let answer_wire = CallFrame {
-            kind: CallKind::Answer,
-            call_id: call_id.into(),
-            unix_s: now,
-            video: false,
-            ice_ufrag: "Ab12cd34".into(),
-            dtls_fp_hex: "ab".repeat(32),
+    /// Complete the 401 -> signed Allocate exchange through the session.
+    fn allocate_through_session(session: &mut CallSession, relayed: SocketAddr) {
+        let server = session.turn.as_ref().unwrap().server_addr();
+        let t0 = Instant::now();
+        for step in 0..2u64 {
+            let at = t0 + Duration::from_secs(step);
+            let ctrl = session.turn.as_mut().unwrap().poll_control(at);
+            assert_eq!(ctrl.len(), 1);
+            let reply = answer_allocate(&ctrl[0], relayed, "u", "p").unwrap();
+            assert!(session.handle_turn_packet(server, &reply, at));
         }
-        .encode()
-        .unwrap();
-        let _ = session.apply_signal(&answer_wire, now).unwrap();
-        let cand = candidate_wire(call_id, now, IceCandidateType::Relay, 66, 53000);
-        let _ = session.apply_signal(&cand, now).unwrap();
-        let relayed: SocketAddr = "198.51.100.2:42000".parse().unwrap();
-        allocate_through_session(&mut session, relayed, now);
+        assert_eq!(session.turn.as_ref().unwrap().relayed_addr(), Some(relayed));
+    }
 
-        let _ = session.regather_ice(now + 5);
-        let client = session.turn_client.as_mut().unwrap();
-        assert_eq!(client.relayed_addr(), Some(relayed));
-        let remote_addr: SocketAddr = "198.51.100.66:53000".parse().unwrap();
-        assert!(
-            client.build_create_permission(remote_addr).is_none(),
-            "regather must re-permit known peers itself"
-        );
-        let ctrl = client.poll_control(Instant::now());
-        assert!(ctrl
-            .iter()
-            .all(|p| u16::from_be_bytes([p[0], p[1]]) != 0x0003));
+    #[test]
+    fn stream_ids_match_across_sides_and_never_clash() {
+        for i in 0..200u64 {
+            let id = format!("{i:016x}");
+            let [mine, theirs] = derive_ssrcs(&id, true);
+            let [callee, caller] = derive_ssrcs(&id, false);
+            let ids = |s: &Ssrcs| [*s.audio, *s.video, *s.resend];
+            assert_eq!(ids(&mine), ids(&caller));
+            assert_eq!(ids(&theirs), ids(&callee));
+            let mut all = [ids(&mine), ids(&theirs)].concat();
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all.len(), 6);
+            assert!(!all.contains(&0));
+        }
     }
 }

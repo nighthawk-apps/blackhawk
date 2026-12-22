@@ -1297,8 +1297,8 @@ mod tests {
         for i in 0..MAX_FAST_FORWARD {
             let _ = alice.encrypt(format!("lost-dh-{i}").as_bytes()).unwrap();
         }
-        let after = alice.encrypt(b"NHCALL1:O").unwrap();
-        assert_eq!(bob.decrypt(&after).unwrap().as_slice(), b"NHCALL1:O");
+        let after = alice.encrypt(b"NHCALL2:O").unwrap();
+        assert_eq!(bob.decrypt(&after).unwrap().as_slice(), b"NHCALL2:O");
         assert!(bob.skipped.len() <= MAX_SKIP);
     }
 

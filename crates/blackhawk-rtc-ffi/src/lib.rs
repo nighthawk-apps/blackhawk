@@ -1,4 +1,4 @@
-//! Isolated UniFFI bindings for [`blackhawk_rtc::LiveCallSession`].
+//! Isolated UniFFI bindings for [`blackhawk_rtc::CallEngine`].
 //!
 //! Kept in a standalone cdylib/staticlib crate so wallet FFI (`crates/blackhawk`)
 //! does not pull in WebRTC/DTLS/Opus symbols unless a mobile client links `blackhawk_rtc`.
@@ -6,12 +6,10 @@
 #![allow(clippy::large_const_arrays)]
 
 use std::fmt;
-use std::sync::Mutex;
 
 use blackhawk_rtc::{
-    derive_call_sas as core_derive_call_sas, LiveCallSession, LiveSessionError, RelayProxy,
-    RtcCallConfig, RtcCallState, RtcIcePolicy, RtcMediaKind, TurnCredentials, VideoCodec,
-    VideoFrameEncoded,
+    CallEndReason, CallError, CallStatus, EncodedVideoFrame, RelayProxy, RtcCallConfig,
+    RtcCallState, RtcIcePolicy, TurnCredentials, VideoRotation,
 };
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -62,16 +60,14 @@ uniffi::custom_type!(SecretString, String, {
     try_lift: |value| Ok(SecretString(value)),
 });
 
-/// `turn:user:pass@host` is shown as `turn:<redacted>@host`.
+/// `turn:user:pass@host` is shown as `turn:<redacted>@host`. A password may
+/// hold any character, so the last `@` ends it, wherever it is.
 fn redact_uri_userinfo(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once(':') else {
         return uri.to_string();
     };
-    let slashes = if rest.starts_with("//") { "//" } else { "" };
-    let rest = &rest[slashes.len()..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{scheme}:{slashes}{REDACTED}{}", &rest[at..]),
+    match rest.rfind('@') {
+        Some(at) => format!("{scheme}:{REDACTED}{}", &rest[at..]),
         None => uri.to_string(),
     }
 }
@@ -90,105 +86,82 @@ pub enum RtcEngineError {
     TransportError(String),
 }
 
-impl From<LiveSessionError> for RtcEngineError {
-    fn from(err: LiveSessionError) -> Self {
+impl From<CallError> for RtcEngineError {
+    fn from(err: CallError) -> Self {
         match err {
-            LiveSessionError::Config(e) => Self::ConfigError(e.to_string()),
-            LiveSessionError::Signal(e) => Self::SignalError(e.to_string()),
-            LiveSessionError::InvalidState(s) => Self::InvalidState(format!("{s:?}")),
-            LiveSessionError::InvalidPcmFrame | LiveSessionError::InvalidVideoFrame => {
-                Self::MediaError(err.to_string())
-            }
-            LiveSessionError::Opus(msg) => Self::MediaError(msg),
-            LiveSessionError::Io(e) => Self::TransportError(e.to_string()),
-            LiveSessionError::Rtc(e) => Self::TransportError(e.to_string()),
+            CallError::Config(e) => Self::ConfigError(e.to_string()),
+            CallError::Signal(e) => Self::SignalError(e.to_string()),
+            CallError::InvalidState(s) => Self::InvalidState(format!("{s:?}")),
+            CallError::InvalidPcmFrame => Self::MediaError(err.to_string()),
+            CallError::Opus(e) => Self::MediaError(e.to_string()),
+            CallError::Io(e) => Self::TransportError(e.to_string()),
+            CallError::Rtc(e) => Self::TransportError(e.to_string()),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RtcEngineIcePolicy {
+/// An enum of the UDL file that mirrors one of the core crate.
+macro_rules! mirror_enum {
+    ($ffi:ident <=> $core:ident { $($variant:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $ffi {
+            $($variant),+
+        }
+
+        impl From<$core> for $ffi {
+            fn from(value: $core) -> Self {
+                match value {
+                    $($core::$variant => Self::$variant),+
+                }
+            }
+        }
+
+        impl From<$ffi> for $core {
+            fn from(value: $ffi) -> Self {
+                match value {
+                    $($ffi::$variant => Self::$variant),+
+                }
+            }
+        }
+    };
+}
+
+mirror_enum!(RtcEngineIcePolicy <=> RtcIcePolicy {
     TurnRelayOnly,
     AllowDirectWithWarning,
-}
-
-impl From<RtcEngineIcePolicy> for RtcIcePolicy {
-    fn from(value: RtcEngineIcePolicy) -> Self {
-        match value {
-            RtcEngineIcePolicy::TurnRelayOnly => Self::TurnRelayOnly,
-            RtcEngineIcePolicy::AllowDirectWithWarning => Self::AllowDirectWithWarning,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RtcEngineCallState {
+});
+mirror_enum!(RtcEngineCallState <=> RtcCallState {
     Idle,
     Offering,
     Ringing,
     Connecting,
     Active,
     Ended,
-}
+});
+mirror_enum!(RtcCallEndReason <=> CallEndReason {
+    Local,
+    PeerHungUp,
+    PeerRejected,
+    ConnectionLost,
+    VerificationFailed,
+});
+mirror_enum!(RtcVideoRotation <=> VideoRotation {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+});
 
-impl From<RtcCallState> for RtcEngineCallState {
-    fn from(value: RtcCallState) -> Self {
-        match value {
-            RtcCallState::Idle => Self::Idle,
-            RtcCallState::Offering => Self::Offering,
-            RtcCallState::Ringing => Self::Ringing,
-            RtcCallState::Connecting => Self::Connecting,
-            RtcCallState::Active => Self::Active,
-            RtcCallState::Ended => Self::Ended,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RtcVideoCodec {
-    H264,
-}
-
-impl From<RtcVideoCodec> for VideoCodec {
-    fn from(value: RtcVideoCodec) -> Self {
-        match value {
-            RtcVideoCodec::H264 => Self::H264,
-        }
-    }
-}
-
-impl From<VideoCodec> for RtcVideoCodec {
-    fn from(value: VideoCodec) -> Self {
-        match value {
-            VideoCodec::H264 => Self::H264,
-        }
-    }
-}
-
-/// Coturn REST credentials. Every field that holds a secret is a
-/// [`SecretString`], so the record is wiped on drop and `Debug` hides them.
-#[derive(Clone, PartialEq, Eq)]
+/// Coturn REST credentials. Both are a [`SecretString`], so the record is
+/// wiped on drop and `Debug` hides them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtcTurnCredentials {
     pub username: SecretString,
     pub credential: SecretString,
-    pub ttl_s: u64,
-}
-
-impl ZeroizeOnDrop for RtcTurnCredentials {}
-
-impl fmt::Debug for RtcTurnCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RtcTurnCredentials")
-            .field("username", &REDACTED)
-            .field("credential", &REDACTED)
-            .field("ttl_s", &self.ttl_s)
-            .finish()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RtcEngineConfig {
-    pub video: bool,
     pub ice_policy: RtcEngineIcePolicy,
     pub ice_servers: Vec<String>,
     pub disable_direct_connection: bool,
@@ -197,10 +170,9 @@ pub struct RtcEngineConfig {
     pub relay_socks_port: Option<u16>,
     /// RFC 1929 username for that proxy. Blackhawk's in-process Tor and Nym
     /// proxies require it (`current_socks_auth()`); set both or neither.
-    pub relay_socks_username: Option<String>,
-    /// RFC 1929 password for that proxy. Moved into a [`RelayProxy`], which
-    /// wipes it on drop; never printed by `Debug`.
-    pub relay_socks_password: Option<String>,
+    pub relay_socks_username: Option<SecretString>,
+    /// RFC 1929 password for that proxy.
+    pub relay_socks_password: Option<SecretString>,
 }
 
 impl fmt::Debug for RtcEngineConfig {
@@ -211,216 +183,150 @@ impl fmt::Debug for RtcEngineConfig {
             .map(|uri| redact_uri_userinfo(uri))
             .collect();
         f.debug_struct("RtcEngineConfig")
-            .field("video", &self.video)
             .field("ice_policy", &self.ice_policy)
             .field("ice_servers", &ice_servers)
             .field("disable_direct_connection", &self.disable_direct_connection)
             .field("turn_credentials", &self.turn_credentials)
             .field("relay_socks_port", &self.relay_socks_port)
-            .field(
-                "relay_socks_username",
-                &self.relay_socks_username.as_ref().map(|_| REDACTED),
-            )
-            .field(
-                "relay_socks_password",
-                &self.relay_socks_password.as_ref().map(|_| REDACTED),
-            )
+            .field("relay_socks_username", &self.relay_socks_username)
+            .field("relay_socks_password", &self.relay_socks_password)
             .finish()
     }
 }
 
 impl RtcEngineConfig {
-    /// The core session config and TURN credentials. Secrets are moved, not
+    /// The core call config and TURN credentials. Secrets are moved, not
     /// copied, into core types that wipe them on drop.
-    fn into_call_config(mut self) -> (RtcCallConfig, Option<TurnCredentials>) {
-        let mut socks_username = self.relay_socks_username.take();
-        let mut socks_password = self.relay_socks_password.take();
-        let relay_proxy = self.relay_socks_port.map(|port| RelayProxy {
-            socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            socks_username: socks_username.take(),
-            socks_password: socks_password.take(),
-        });
-        // Credentials without a port are unused: wipe them now.
-        socks_username.zeroize();
-        socks_password.zeroize();
-        let turn_credentials = self.turn_credentials.take().map(|mut c| TurnCredentials {
+    fn into_call_config(self) -> (RtcCallConfig, Option<TurnCredentials>) {
+        let username = self.relay_socks_username.map(|mut s| s.take());
+        let password = self.relay_socks_password.map(|mut s| s.take());
+        let proxy = RelayProxy {
+            socks_addr: ([127, 0, 0, 1], self.relay_socks_port.unwrap_or(0)).into(),
+            socks_username: username,
+            socks_password: password,
+        };
+        let turn_credentials = self.turn_credentials.map(|mut c| TurnCredentials {
             username: c.username.take(),
             credential: c.credential.take(),
-            ttl_s: c.ttl_s,
         });
-        let rtc_cfg = RtcCallConfig {
-            media_kind: if self.video {
-                RtcMediaKind::AudioVideo
-            } else {
-                RtcMediaKind::AudioOnly
-            },
+        let config = RtcCallConfig {
             ice_policy: self.ice_policy.into(),
             ice_servers: self.ice_servers,
             disable_direct_connection: self.disable_direct_connection,
-            relay_proxy,
+            relay_proxy: self.relay_socks_port.is_some().then_some(proxy),
         };
-        (rtc_cfg, turn_credentials)
+        (config, turn_credentials)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtcVideoFrame {
-    pub codec: RtcVideoCodec,
     pub keyframe: bool,
-    pub timestamp_90khz: u32,
+    pub timestamp_us: u64,
+    pub rotation: RtcVideoRotation,
     pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RtcPollResult {
+pub struct RtcCallStatus {
     pub state: RtcEngineCallState,
+    pub end_reason: Option<RtcCallEndReason>,
     pub media_linked: bool,
-    pub outgoing_signals: Vec<String>,
     pub sas_code: Option<String>,
-    pub remote_ufrag: String,
-    pub remote_dtls_fp_hex: String,
-    pub remote_candidate_count: u32,
-    pub audio_tx_frames: u64,
-    pub audio_rx_frames: u64,
-    pub video_tx_frames: u64,
-    pub video_rx_frames: u64,
+    pub peer_muted: bool,
+    pub peer_camera_on: bool,
+    pub keyframe_wanted: bool,
+    pub video_bitrate_bps: u32,
+    pub outgoing_signals: Vec<String>,
 }
 
-pub struct CallEngine {
-    inner: Mutex<LiveCallSession>,
+impl From<CallStatus> for RtcCallStatus {
+    fn from(status: CallStatus) -> Self {
+        Self {
+            state: status.state.into(),
+            end_reason: status.end_reason.map(Into::into),
+            media_linked: status.media_linked,
+            sas_code: status.sas_code,
+            peer_muted: status.peer_muted,
+            peer_camera_on: status.peer_camera_on,
+            keyframe_wanted: status.keyframe_wanted,
+            video_bitrate_bps: status.video_bitrate_bps,
+            outgoing_signals: status.outgoing_signals,
+        }
+    }
 }
+
+/// See [`blackhawk_rtc::CallEngine`].
+pub struct CallEngine(blackhawk_rtc::CallEngine);
 
 impl CallEngine {
     pub fn new(config: RtcEngineConfig) -> Result<Self, RtcEngineError> {
-        let (rtc_cfg, turn_creds) = config.into_call_config();
-        let session = LiveCallSession::new(rtc_cfg, turn_creds)?;
-        Ok(Self {
-            inner: Mutex::new(session),
-        })
+        let (config, turn) = config.into_call_config();
+        Ok(Self(blackhawk_rtc::CallEngine::new(config, turn.as_ref())?))
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_loopback(config: RtcEngineConfig) -> Result<Self, RtcEngineError> {
-        let (mut rtc_cfg, _) = config.into_call_config();
-        rtc_cfg.relay_proxy = None;
-        let session = LiveCallSession::new_with_bind_ip(
-            rtc_cfg,
-            None,
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        )?;
-        Ok(Self {
-            inner: Mutex::new(session),
-        })
+    pub fn start_outgoing(&self, call_id: String, video: bool) -> Result<(), RtcEngineError> {
+        Ok(self.0.start_outgoing(&call_id, video)?)
     }
 
-    pub fn local_dtls_fingerprint_hex(&self) -> String {
-        self.lock_inner().local_dtls_fingerprint_hex().to_string()
+    pub fn accept_incoming(&self, video: bool) -> Result<(), RtcEngineError> {
+        Ok(self.0.accept_incoming(video)?)
     }
 
-    pub fn local_ice_ufrag(&self) -> String {
-        self.lock_inner().local_ice_ufrag().to_string()
+    pub fn apply_signal(&self, wire: String) -> Result<(), RtcEngineError> {
+        Ok(self.0.apply_signal(&wire)?)
     }
 
-    pub fn start_outgoing(
-        &self,
-        call_id: String,
-        now_unix_s: u64,
-        video: bool,
-    ) -> Result<String, RtcEngineError> {
-        Ok(self
-            .lock_inner()
-            .start_outgoing(call_id, now_unix_s, video)?)
+    pub fn poll(&self) -> RtcCallStatus {
+        self.0.poll().into()
     }
 
-    pub fn accept_incoming(
-        &self,
-        now_unix_s: u64,
-        accept_video: bool,
-    ) -> Result<Option<String>, RtcEngineError> {
-        match self.lock_inner().accept_incoming(now_unix_s, accept_video) {
-            Ok(answer) => Ok(Some(answer)),
-            Err(LiveSessionError::Signal(blackhawk_rtc::SignalError::Malformed)) => Ok(None),
-            Err(e) => Err(e.into()),
+    pub fn push_audio(&self, pcm: Vec<u8>) -> Result<(), RtcEngineError> {
+        let (samples, odd) = pcm.as_chunks::<2>();
+        if !odd.is_empty() {
+            return Err(CallError::InvalidPcmFrame.into());
         }
+        let samples: Vec<i16> = samples.iter().map(|s| i16::from_le_bytes(*s)).collect();
+        Ok(self.0.push_audio(&samples)?)
     }
 
-    pub fn apply_signal(
-        &self,
-        wire: String,
-        now_unix_s: u64,
-    ) -> Result<Vec<String>, RtcEngineError> {
-        Ok(self.lock_inner().apply_signal(&wire, now_unix_s)?)
+    pub fn pull_audio(&self) -> Option<Vec<u8>> {
+        let samples = self.0.pull_audio()?;
+        Some(samples.iter().flat_map(|s| s.to_le_bytes()).collect())
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.lock_inner().set_muted(muted);
-    }
-
-    pub fn set_video_enabled(&self, enabled: bool) {
-        self.lock_inner().set_video_enabled(enabled);
-    }
-
-    pub fn push_pcm_20ms(
-        &self,
-        samples: Vec<i16>,
-        timestamp_ms: u64,
-    ) -> Result<(), RtcEngineError> {
-        Ok(self.lock_inner().push_pcm_20ms(&samples, timestamp_ms)?)
-    }
-
-    pub fn pop_pcm_20ms(&self) -> Option<Vec<i16>> {
-        self.lock_inner().pop_pcm_20ms()
-    }
-
-    pub fn push_encoded_video(&self, frame: RtcVideoFrame) -> Result<(), RtcEngineError> {
-        Ok(self.lock_inner().push_encoded_video(VideoFrameEncoded {
-            codec: frame.codec.into(),
+    pub fn push_video(&self, frame: RtcVideoFrame) -> Result<(), RtcEngineError> {
+        Ok(self.0.push_video(EncodedVideoFrame {
             keyframe: frame.keyframe,
-            timestamp_90khz: frame.timestamp_90khz,
+            timestamp_us: frame.timestamp_us,
+            rotation: frame.rotation.into(),
             payload: frame.payload,
         })?)
     }
 
-    pub fn pop_encoded_video(&self) -> Option<RtcVideoFrame> {
-        self.lock_inner()
-            .pop_encoded_video()
-            .map(|f| RtcVideoFrame {
-                codec: f.codec.into(),
-                keyframe: f.keyframe,
-                timestamp_90khz: f.timestamp_90khz,
-                payload: f.payload,
-            })
+    pub fn pop_video(&self) -> Option<RtcVideoFrame> {
+        self.0.pop_video().map(|frame| RtcVideoFrame {
+            keyframe: frame.keyframe,
+            timestamp_us: frame.timestamp_us,
+            rotation: frame.rotation.into(),
+            payload: frame.payload,
+        })
     }
 
-    pub fn poll(&self, now_unix_s: u64) -> RtcPollResult {
-        let res = self.lock_inner().poll(now_unix_s);
-        RtcPollResult {
-            state: res.state.into(),
-            media_linked: res.media_linked,
-            outgoing_signals: res.outgoing_signals,
-            sas_code: res.sas_code,
-            remote_ufrag: res.remote_ufrag,
-            remote_dtls_fp_hex: res.remote_dtls_fp_hex,
-            remote_candidate_count: res.remote_candidate_count as u32,
-            audio_tx_frames: res.audio_tx_frames,
-            audio_rx_frames: res.audio_rx_frames,
-            video_tx_frames: res.video_tx_frames,
-            video_rx_frames: res.video_rx_frames,
-        }
+    pub fn set_muted(&self, muted: bool) {
+        self.0.set_muted(muted);
     }
 
-    pub fn end(&self, now_unix_s: u64) -> Option<String> {
-        self.lock_inner().end(now_unix_s)
+    pub fn set_camera_on(&self, on: bool) {
+        self.0.set_camera_on(on);
     }
 
-    pub fn regather_ice(&self, now_unix_s: u64) -> Vec<String> {
-        self.lock_inner().regather_ice(now_unix_s)
+    pub fn regather_ice(&self) {
+        self.0.regather_ice();
     }
 
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, LiveCallSession> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn end(&self) -> Option<String> {
+        self.0.end()
     }
 }
 
@@ -428,150 +334,109 @@ pub fn rtc_engine_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-pub fn derive_call_sas(call_id: String, fp_a: String, fp_b: String) -> Option<String> {
-    core_derive_call_sas(&call_id, &fp_a, &fp_b)
-}
-
 uniffi::include_scaffolding!("blackhawk_rtc");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
+    /// Two engines on loopback, driven only through the bindings' own types.
     #[test]
-    fn ffi_call_engine_default_constructor_produces_real_dtls_fingerprint() {
-        let cfg = RtcEngineConfig {
-            video: false,
-            ice_policy: RtcEngineIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            turn_credentials: None,
-            relay_socks_port: None,
-            relay_socks_username: None,
-            relay_socks_password: None,
+    fn ffi_call_carries_speech_and_video() {
+        let engine = || {
+            let config = RtcCallConfig {
+                ice_policy: RtcIcePolicy::AllowDirectWithWarning,
+                ..RtcCallConfig::default()
+            };
+            let localhost = std::net::Ipv4Addr::LOCALHOST.into();
+            CallEngine(blackhawk_rtc::CallEngine::with_bind_ip(config, None, localhost).unwrap())
         };
-        let engine = CallEngine::new(cfg).unwrap();
-        let fp = engine.local_dtls_fingerprint_hex();
-        assert_eq!(fp.len(), 64);
-        assert_ne!(fp, "00".repeat(32));
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let offer = engine
-            .start_outgoing("0123456789abcdef".into(), now_s, false)
+        let (caller, callee) = (engine(), engine());
+        caller
+            .start_outgoing("fedcba9876543210".into(), true)
             .unwrap();
-        assert!(offer.starts_with("NHCALL1:O|0123456789abcdef|"));
-        let res = engine.poll(now_s);
-        assert_eq!(res.outgoing_signals.len(), 1);
-        assert!(res.outgoing_signals[0].starts_with("NHCALL1:C|0123456789abcdef|"));
-    }
-
-    #[test]
-    fn ffi_call_engine_end_to_end_audio_and_video() {
-        let cfg = RtcEngineConfig {
-            video: true,
-            ice_policy: RtcEngineIcePolicy::AllowDirectWithWarning,
-            ice_servers: Vec::new(),
-            disable_direct_connection: false,
-            turn_credentials: None,
-            relay_socks_port: None,
-            relay_socks_username: None,
-            relay_socks_password: None,
-        };
-        let caller = CallEngine::new_loopback(cfg.clone()).unwrap();
-        let callee = CallEngine::new_loopback(cfg).unwrap();
-
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let offer = caller
-            .start_outgoing("fedcba9876543210".into(), now_s, true)
-            .unwrap();
-        let p_c = caller.poll(now_s);
-        assert_eq!(p_c.outgoing_signals.len(), 1);
-
-        let ringing = callee.apply_signal(offer, now_s).unwrap();
-        assert_eq!(ringing.len(), 1);
-        let _ = callee
-            .apply_signal(p_c.outgoing_signals[0].clone(), now_s)
-            .unwrap();
-        let answer = callee.accept_incoming(now_s, true).unwrap().unwrap();
-        let p_b = callee.poll(now_s);
-        assert_eq!(p_b.outgoing_signals.len(), 1);
-
-        let _ = caller.apply_signal(ringing[0].clone(), now_s).unwrap();
-        let _ = caller.apply_signal(answer, now_s).unwrap();
-        let _ = caller
-            .apply_signal(p_b.outgoing_signals[0].clone(), now_s)
-            .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let r1 = caller.poll(now_s);
-            let r2 = callee.poll(now_s);
-            if r1.media_linked && r2.media_linked {
-                assert_eq!(r1.sas_code, r2.sas_code);
-                assert!(r1.sas_code.is_some());
-                break;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut at_caller, mut at_callee) = (caller.poll(), callee.poll());
+        while !(at_caller.media_linked && at_callee.sas_code.is_some()) {
+            assert!(Instant::now() < deadline, "{at_caller:?} {at_callee:?}");
+            for wire in at_caller.outgoing_signals {
+                callee.apply_signal(wire).unwrap();
+            }
+            for wire in at_callee.outgoing_signals {
+                caller.apply_signal(wire).unwrap();
+            }
+            if at_callee.state == RtcEngineCallState::Ringing {
+                callee.accept_incoming(true).unwrap();
             }
             std::thread::sleep(Duration::from_millis(5));
+            (at_caller, at_callee) = (caller.poll(), callee.poll());
         }
+        assert_eq!(at_caller.sas_code, at_callee.sas_code);
+        assert!(at_callee.video_bitrate_bps > 0);
 
-        assert!(caller.poll(now_s).media_linked);
-        assert!(callee.poll(now_s).media_linked);
-
-        let pcm = vec![1200i16; 960];
-        for i in 0..5u64 {
-            caller.push_pcm_20ms(pcm.clone(), i * 20).unwrap();
-            let _ = caller.poll(now_s);
-            let _ = callee.poll(now_s);
-        }
-        assert!(caller.poll(now_s).audio_tx_frames >= 5);
-
-        let idr = RtcVideoFrame {
-            codec: RtcVideoCodec::H264,
+        // A 1 kHz square wave, as the apps' audio code hands it over.
+        let pcm: Vec<u8> = (0..960)
+            .flat_map(|i| (if i / 24 % 2 == 0 { 8_000i16 } else { -8_000 }).to_le_bytes())
+            .collect();
+        let sent = RtcVideoFrame {
             keyframe: true,
-            timestamp_90khz: 90_000,
-            payload: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21],
+            timestamp_us: 1_000_000,
+            rotation: RtcVideoRotation::Deg270,
+            payload: vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1,
+                0x65, 0x88, 0x84, 0x21,
+            ],
         };
-        caller.push_encoded_video(idr.clone()).unwrap();
-        let mut rx_vid = None;
-        for _ in 0..40 {
-            let _ = caller.poll(now_s);
-            let _ = callee.poll(now_s);
-            if let Some(v) = callee.pop_encoded_video() {
-                rx_vid = Some(v);
-                break;
-            }
+        caller.push_video(sent.clone()).unwrap();
+        let mut loudest = 0;
+        for _ in 0..30 {
+            caller.push_audio(pcm.clone()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let heard = callee.pull_audio().unwrap();
+            assert_eq!(heard.len(), pcm.len());
+            let peak = heard
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i16::from_le_bytes(*s).unsigned_abs());
+            loudest = loudest.max(peak.max().unwrap());
+        }
+        assert!(loudest > 4_000, "heard only {loudest}");
+        let got = callee.pop_video().expect("the picture");
+        assert_eq!(
+            (got.keyframe, got.rotation, got.payload),
+            (true, sent.rotation, sent.payload)
+        );
+
+        for bad in [vec![0u8; 1919], vec![0; 1918], Vec::new()] {
+            assert!(matches!(
+                caller.push_audio(bad),
+                Err(RtcEngineError::MediaError(_))
+            ));
+        }
+
+        assert!(caller.end().is_some());
+        while callee.poll().state != RtcEngineCallState::Ended {
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(rx_vid.unwrap().payload, idr.payload);
-        let initial_sas = caller.poll(now_s).sas_code;
-        let regathered = caller.regather_ice(now_s + 2);
-        assert!(!regathered.is_empty());
-        assert!(regathered[0].starts_with("NHCALL1:C|"));
-        assert!(caller.poll(now_s + 2).media_linked);
-        assert_eq!(caller.poll(now_s + 2).sas_code, initial_sas);
-        assert!(caller.end(now_s).is_some());
+        assert_eq!(callee.poll().end_reason, Some(RtcCallEndReason::PeerHungUp));
+        assert_eq!(callee.pull_audio(), None);
     }
 
     fn relay_cfg(port: u16, user: Option<&str>, pass: Option<&str>) -> RtcEngineConfig {
         RtcEngineConfig {
-            video: false,
             ice_policy: RtcEngineIcePolicy::TurnRelayOnly,
             ice_servers: vec!["turns:turn.test:5349?transport=tcp".into()],
             disable_direct_connection: false,
             turn_credentials: Some(RtcTurnCredentials {
                 username: "1700003600:nhuser".into(),
                 credential: "c29tZS1obWFjLXNlY3JldA==".into(),
-                ttl_s: 600,
             }),
             relay_socks_port: Some(port),
-            relay_socks_username: user.map(str::to_owned),
-            relay_socks_password: pass.map(str::to_owned),
+            relay_socks_username: user.map(SecretString::from),
+            relay_socks_password: pass.map(SecretString::from),
         }
     }
 
@@ -628,7 +493,7 @@ mod tests {
     fn ffi_debug_output_never_contains_secrets() {
         let mut cfg = relay_cfg(9150, Some("socks-user-77"), Some("socks-pass-88"));
         cfg.ice_servers
-            .push("turn:uriuser:uripass@turn.test:3478".into());
+            .push("turn:uriuser:uri?pass/9@x@turn.test:3478".into());
         let shown = format!("{cfg:?}");
         for secret in [
             "socks-user-77",
@@ -636,7 +501,8 @@ mod tests {
             "nhuser",
             "c29tZS1obWFjLXNlY3JldA",
             "uriuser",
-            "uripass",
+            "uri?pass",
+            "pass/9",
         ] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");
         }
@@ -665,16 +531,12 @@ mod tests {
             "turns:<redacted>@turn.test:443?transport=tcp"
         );
         assert_eq!(
-            redact_uri_userinfo("turn://a@turn.test"),
-            "turn://<redacted>@turn.test"
+            redact_uri_userinfo("turn:a:p?q@r/s@turn.test"),
+            "turn:<redacted>@turn.test"
         );
         assert_eq!(
             redact_uri_userinfo("turn:turn.test:3478"),
             "turn:turn.test:3478"
-        );
-        assert_eq!(
-            redact_uri_userinfo("turn:turn.test/path@x"),
-            "turn:turn.test/path@x"
         );
     }
 }

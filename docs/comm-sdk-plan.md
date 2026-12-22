@@ -24,8 +24,8 @@ The pieces exist, but only the Nighthawk apps can put them together:
 |---|---|---|
 | Identity, contact cards, safety numbers | `blackhawk::nhid` (UniFFI) | The root comes only from a 22-word **wallet** seed. No way to create, back up or restore an identity without a DarkFi wallet. |
 | Encrypted P2P DMs | `blackhawk::darkirc_daemon` (UniFFI, feature `darkirc`) | Process-wide singleton with a stringly callback. Contacts are addressed by a local nickname, not by `nhid1…`, and are not persisted; the app must re-register every contact on each start. |
-| Call engine | `blackhawk-rtc` / `CallEngine` (separate UniFFI library) | Knows nothing about DarkIRC. The app must route `NHCALL1:` frames, run the poll loop, queue frames until the DAG syncs, and manage one engine per contact. |
-| Glue | Re-written in every client | Android: `NhCallSignal`, `NhCallSession`, `PendingCallSignalQueue`, `EarlyCallCandidateBuffer` (~730 lines of Kotlin). iOS: `NhCallSignal.swift` plus `NhRtcMediaController.swift` (~1,380 lines). Desktop: its own `NHCALL1` parsing and reject logic in `commands/mod.rs`. |
+| Call engine | `blackhawk-rtc` / `CallEngine` (separate UniFFI library) | Knows nothing about DarkIRC. The app must route `NHCALL2:` frames, move the media, queue frames until the DAG syncs, and manage one engine per contact. |
+| Glue | Re-written in every client | Android: `NhCallSignal`, `NhCallSession`, `CallMedia`, `EarlyCallCandidateBuffer`. iOS: `NhCallSignal.swift` and `NhRtcMediaController.swift`. Desktop: its own call frame parsing and reject logic in `commands/mod.rs`. |
 | Non-Rust, non-mobile access | None | No daemon, no RPC, no Python bindings, nothing an AI agent can drive. |
 
 The duplicated glue is the strongest argument for this work. Moving it into
@@ -70,7 +70,7 @@ Rules the SDK enforces, so each integrator does not have to:
 
 - Contacts are addressed by `nhid1…`. Only cards with a valid signature are
   accepted. Unknown senders cannot reach the app.
-- `NHCALL1:` frames are never surfaced as messages (candidate frames carry IPs).
+- `NHCALL2:` frames are never surfaced as messages (candidate frames carry IPs).
 - Outgoing frames wait until the DAG has synced; early candidates wait for
   their offer; one engine per contact; the poll loop runs on an SDK thread.
 - An incoming call rings until the host app calls `accept()`. Nothing
@@ -131,7 +131,7 @@ calls unless the operator configured it to.
 - DM router on top of the DarkIRC daemon: NHID addressing, card exchange,
   ratchet upgrade, and a send queue until the DAG syncs (today's
   `PendingCallSignalQueue`).
-- Call router: one `LiveCallSession` per contact, `NHCALL1` routing, an SDK
+- Call router: one `CallEngine` per call, `NHCALL2` routing, an SDK
   poll thread, events.
 - Turn the DarkIRC daemon's global state into an owned handle that
   `Communicator` holds (needed for tests and for more than one identity per
@@ -160,10 +160,10 @@ calls unless the operator configured it to.
 
 ### Phase 5: hardening and a stable protocol
 
-- Interop test vectors for contact cards, `NHDR1` and `NHCALL1`, so other
+- Interop test vectors for contact cards, `NHDR1` and `NHCALL2`, so other
   implementations can be checked.
-- Fuzzing of every decoder (cards, `NHCALL1`, ratchet headers).
-- Written protocol specs, then a versioned `NHCALL2` if anything changes.
+- Fuzzing of every decoder (cards, `NHCALL2`, ratchet headers).
+- Written protocol specs.
 - A security review before calling the protocol stable.
 
 ## 5. Decisions needed

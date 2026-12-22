@@ -87,6 +87,8 @@ Shared behavior:
 
 ### Signaling (`NHCALL1:` on NHDR1 DM)
 
+Shipped as text frames and since replaced by `NHCALL2:`, see the [API guide](../blackhawk-rtc-api.md#nhcall2-wire-format).
+
 - Compact binary TLV in privmsg (offer/answer ~272 B); trickle `C:`; hangup `H:`; chunk `F:` if needed.
 - TTL + `terminated_call_ids` for EventGraph replay.
 - Mid-call control on SCTP DataChannel `nh-call-ctrl` (camera, mute, keyframe).

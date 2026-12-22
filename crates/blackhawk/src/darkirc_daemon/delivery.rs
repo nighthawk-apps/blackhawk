@@ -19,8 +19,6 @@ pub(super) const ACK_PREFIX: &str = "NHACK1:";
 /// Event-id prefix the app sees for every copy of an acknowledged message.
 pub(super) const EVENT_ID_PREFIX: &str = "nhmsg:";
 const ID_HEX_LEN: usize = 16;
-/// `blackhawk_rtc::SIGNALING_PREFIX`; a test keeps the two in step.
-const CALL_FRAME_PREFIX: &str = "NHCALL1:";
 
 /// What a decrypted ratchet plaintext carries.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,7 +72,18 @@ pub(super) fn is_message_id(id: &str) -> bool {
 
 /// Envelope only texts to ratchet contacts; call frames keep their own expiry.
 pub(super) fn wants_ack(message: &str, ratchet: bool) -> bool {
-    ratchet && !message.starts_with(CALL_FRAME_PREFIX)
+    ratchet && !is_call_frame(message)
+}
+
+/// `blackhawk_rtc::signaling::is_call_frame`; a test keeps the two in step.
+fn is_call_frame(message: &str) -> bool {
+    message
+        .trim_start()
+        .strip_prefix("NHCALL")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(version, _)| {
+            !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// How long to wait before resend number `attempt` (0 = the first resend).
@@ -122,8 +131,26 @@ mod tests {
     }
 
     #[test]
-    fn call_frame_prefix_matches_blackhawk_rtc() {
-        assert_eq!(CALL_FRAME_PREFIX, blackhawk_rtc::SIGNALING_PREFIX);
+    fn call_frames_are_the_ones_of_blackhawk_rtc() {
+        for message in [
+            blackhawk_rtc::signaling::PREFIX,
+            "NHCALL1:X|aabbccddeeff0011|1700000000|0|-|-",
+            "NHCALL10:O",
+            "NHCALL: later?",
+            "NHCALLx:O",
+            "hello",
+        ] {
+            assert_eq!(
+                is_call_frame(message),
+                blackhawk_rtc::signaling::is_call_frame(message),
+                "{message}"
+            );
+        }
+        // Desktop declines calls of older apps in their own version.
+        assert!(!wants_ack(
+            "NHCALL1:X|aabbccddeeff0011|1700000000|0|-|-",
+            true
+        ));
     }
 
     #[test]
@@ -131,7 +158,7 @@ mod tests {
         assert!(wants_ack("hello", true));
         assert!(!wants_ack("hello", false));
         assert!(!wants_ack(
-            &format!("{}O...", blackhawk_rtc::SIGNALING_PREFIX),
+            &format!("{}O...", blackhawk_rtc::signaling::PREFIX),
             true
         ));
     }

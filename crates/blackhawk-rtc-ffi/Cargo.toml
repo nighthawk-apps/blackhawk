@@ -22,11 +22,11 @@ path = "src/bin/uniffi-bindgen.rs"
 blackhawk-rtc = { path = "../blackhawk-rtc", version = "0.4.8" }
 log = "0.4"
 thiserror = "2"
-uniffi = { version = "0.32.2", features = ["scaffolding-ffi-buffer-fns", "cli"] }
+uniffi = { version = "0.33.0", features = ["scaffolding-ffi-buffer-fns", "cli"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
-uniffi = { version = "0.32.2", features = ["build", "scaffolding-ffi-buffer-fns"] }
+uniffi = { version = "0.33.0", features = ["build", "scaffolding-ffi-buffer-fns"] }
 
 [lints.rust]
 warnings = "deny"

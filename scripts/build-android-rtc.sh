@@ -219,6 +219,7 @@ if [[ "${SKIP_UNIFFI_BINDGEN:-0}" != "1" && "${FDROID_BUILD:-0}" != "1" ]]; then
       crates/blackhawk-rtc-ffi/src/blackhawk_rtc.udl \
       --language kotlin \
       --crate blackhawk_rtc \
+      --config crates/blackhawk-rtc-ffi/uniffi-bindgen.toml \
       --metadata-no-deps \
       --out-dir "$ROOT/darkfi-android-sdk/src/main/java" \
       --no-format

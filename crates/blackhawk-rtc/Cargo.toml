@@ -12,11 +12,11 @@ publish = false
 [dependencies]
 blackhawk-pq = { path = "../blackhawk-pq" }
 opus-pure = "0.2.6"
-rand = "0.8.5"
+rand = "0.10.5"
 # TLS for TURN over a Tor/Nym stream (`turns:`); same versions as blackhawk.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 thiserror = "2"
 # Wipe TURN/SOCKS credentials from memory on drop.

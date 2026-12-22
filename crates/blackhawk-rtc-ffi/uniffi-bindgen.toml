@@ -1,0 +1,5 @@
+# For `uniffi-bindgen generate --config`. This library and the `blackhawk-rtc`
+# package answer to the same name, and UniFFI would look for uniffi.toml in the
+# other one.
+[crate-roots]
+blackhawk_rtc = "."

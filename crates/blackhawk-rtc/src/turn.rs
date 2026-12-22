@@ -6,24 +6,26 @@
 //! long-term credentials (`REALM` + `NONCE` + `MESSAGE-INTEGRITY`), verified
 //! `MESSAGE-INTEGRITY` on Allocate success responses, `Refresh` and
 //! `CreatePermission` with `438 Stale Nonce` retries, `Send Indication`
-//! wrapping, and `Data Indication` unwrapping over the call's shared
-//! non-blocking UDP socket.
+//! wrapping, and `Data Indication` unwrapping over the call's shared UDP
+//! socket. [`StunBinding`] asks a server for the call's public address, which
+//! direct calls need to get through a home router.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
+use rand::RngExt;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::media::TurnCredentials;
-use crate::signaling::{IceCandidateFrame, IceCandidateType, IceTransport};
 use crate::turn_stream::{StreamTarget, REDACTED};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_HEADER_LEN: usize = 20;
 
+const MSG_BINDING_REQ: u16 = 0x0001;
+const MSG_BINDING_RES: u16 = 0x0101;
 const MSG_ALLOCATE_REQ: u16 = 0x0003;
 const MSG_ALLOCATE_RES: u16 = 0x0103;
 const MSG_ALLOCATE_ERR: u16 = 0x0113;
@@ -45,12 +47,16 @@ const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
+const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_LIFETIME: u16 = 0x000D;
 const ATTR_FINGERPRINT: u16 = 0x8028;
 
 const TRANSPORT_UDP_BYTES: [u8; 4] = [17, 0, 0, 0];
 
 const ERR_UNAUTHORIZED: u16 = 401;
+/// The server has no allocation for our address (Refresh, CreatePermission), or
+/// already has one (Allocate).
+const ERR_ALLOCATION_MISMATCH: u16 = 437;
 const ERR_STALE_NONCE: u16 = 438;
 const MESSAGE_INTEGRITY_LEN: usize = 20;
 /// RFC 5389 §15.7 / §15.8: REALM and NONCE are under 128 characters.
@@ -58,14 +64,25 @@ const MAX_REALM_NONCE_BYTES: usize = 763;
 /// Permissions expire after 300 s (RFC 5766 §8) and Send indications do not
 /// extend them, so they are refreshed well before.
 const PERMISSION_REFRESH: Duration = Duration::from_secs(180);
+/// How long the server keeps an allocation that is not refreshed.
+const ALLOCATION_LIFETIME_S: u32 = 600;
 /// Outstanding CreatePermission transactions remembered to match responses.
 const MAX_PERMISSION_TXNS: usize = 64;
 
-/// Parsed TURN server endpoint + optional embedded credentials.
+/// Gap between Binding requests while no answer has come.
+const BINDING_RETRY: Duration = Duration::from_millis(500);
+/// NATs forget an idle UDP mapping after as little as 30 s.
+const BINDING_REFRESH: Duration = Duration::from_secs(20);
+/// Requests without an answer before the server is given up on.
+const MAX_BINDING_ATTEMPTS: u32 = 20;
+
+/// Parsed STUN or TURN server endpoint + optional embedded credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ParsedTurnUri {
     pub(crate) host: String,
     pub(crate) port: u16,
+    /// A `turn:`/`turns:` relay, not a `stun:` server that only reports addresses.
+    pub(crate) is_relay: bool,
     pub(crate) is_tls: bool,
     /// `?transport=tcp` was requested (TURN over TCP, RFC 6062 / RFC 5766 §2.1).
     pub(crate) wants_tcp: bool,
@@ -77,24 +94,28 @@ impl ParsedTurnUri {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        let (is_tls, rest) = if lower.starts_with("turns:") {
-            (true, &trimmed[6..])
-        } else if lower.starts_with("turn:") {
-            (false, &trimmed[5..])
-        } else {
-            return None;
+        let (scheme, _) = lower.split_once(':')?;
+        let (is_relay, is_tls) = match scheme {
+            "turn" => (true, false),
+            "turns" => (true, true),
+            "stun" => (false, false),
+            "stuns" => (false, true),
+            _ => return None,
         };
+        let rest = &trimmed[scheme.len() + 1..];
         let rest = rest.strip_prefix("//").unwrap_or(rest);
-        let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
+        // Split the credentials off first: a password may hold any character,
+        // `?` and `@` included.
+        let (userinfo, rest) = match rest.rsplit_once('@') {
+            Some((u, r)) => (Some(u), r),
+            None => (None, rest),
+        };
+        let (hostport, query) = rest.split_once('?').unwrap_or((rest, ""));
         let wants_tcp = query.split('&').any(|kv| {
             kv.split_once('=').is_some_and(|(k, v)| {
                 k.eq_ignore_ascii_case("transport") && v.eq_ignore_ascii_case("tcp")
             })
         });
-        let (userinfo, hostport) = match authority.rsplit_once('@') {
-            Some((u, h)) => (Some(u), h),
-            None => (None, authority),
-        };
         let (username, password) = match userinfo {
             Some(u) => match u.split_once(':') {
                 Some((user, pass)) => (Some(user.to_string()), Some(pass.to_string())),
@@ -122,6 +143,7 @@ impl ParsedTurnUri {
         Some(Self {
             host,
             port,
+            is_relay,
             is_tls,
             wants_tcp,
             username,
@@ -129,21 +151,39 @@ impl ParsedTurnUri {
         })
     }
 
-    /// This client only speaks plain UDP TURN on the call's shared socket.
-    /// `turns:` (TLS over TCP) and `?transport=tcp` need a stream transport we
-    /// do not have, so they must never be sent as cleartext UDP.
+    /// Only plain UDP goes over the call's shared socket. `turns:` (TLS over
+    /// TCP) and `?transport=tcp` need a stream, so they must never be sent as
+    /// cleartext UDP.
     pub(crate) fn is_plain_udp(&self) -> bool {
         !self.is_tls && !self.wants_tcp
     }
 
+    /// The server's address: one this device has a route to, IPv4 before IPv6.
     pub(crate) fn resolve_socket_addr(&self) -> Option<SocketAddr> {
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             return Some(SocketAddr::new(ip, self.port));
         }
         (self.host.as_str(), self.port)
             .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.find(|a| a.is_ipv4()).or_else(|| it.next()))
+            .ok()?
+            .min_by_key(|addr| (source_ip(*addr).is_none(), addr.is_ipv6()))
+    }
+}
+
+/// The local address the OS would send from to reach `to`; `None` without a
+/// route. Connecting a UDP socket sends nothing.
+pub(crate) fn source_ip(to: SocketAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind(SocketAddr::new(any_ip(to.is_ipv6()), 0)).ok()?;
+    socket.connect(to).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+pub(crate) fn any_ip(v6: bool) -> IpAddr {
+    if v6 {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
     }
 }
 
@@ -152,6 +192,7 @@ impl fmt::Debug for ParsedTurnUri {
         f.debug_struct("ParsedTurnUri")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("is_relay", &self.is_relay)
             .field("is_tls", &self.is_tls)
             .field("wants_tcp", &self.wants_tcp)
             .field("username", &self.username.as_ref().map(|_| REDACTED))
@@ -180,6 +221,8 @@ pub(crate) struct TurnClient {
     allocate_nonce_gen: u64,
     /// Whether the outstanding Allocate was signed with our credentials.
     allocate_signed: bool,
+    /// The server holds an older allocation for our address: give that up first.
+    allocation_leftover: bool,
     /// The outstanding Refresh and its nonce generation.
     refresh_txn: Option<([u8; 12], u64)>,
     permitted_peers: HashSet<SocketAddr>,
@@ -231,7 +274,7 @@ impl TurnClient {
             // nonce, MESSAGE-INTEGRITY) in cleartext where TLS was configured, and a
             // TLS-only listener never answers, so the relay would silently fail.
             // Skip those before any DNS lookup and use the next UDP `turn:` entry.
-            if !parsed.is_plain_udp() {
+            if !parsed.is_relay || !parsed.is_plain_udp() {
                 continue;
             }
             let Some(server_addr) = parsed.resolve_socket_addr() else {
@@ -255,7 +298,7 @@ impl TurnClient {
         let pick = ice_servers
             .iter()
             .filter_map(|raw| ParsedTurnUri::parse(raw))
-            .find(|p| p.is_tls)?;
+            .find(|p| p.is_relay && p.is_tls)?;
         let target = StreamTarget {
             host: pick.host.clone(),
             port: pick.port,
@@ -280,8 +323,6 @@ impl TurnClient {
         };
         parsed.username.zeroize();
         parsed.password.zeroize();
-        let mut txn_id = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut txn_id);
         Self {
             server_addr,
             stream_target,
@@ -295,12 +336,13 @@ impl TurnClient {
             nonce_gen: 0,
             allocate_nonce_gen: 0,
             allocate_signed: false,
+            allocation_leftover: false,
             refresh_txn: None,
             permitted_peers: HashSet::new(),
             permission_txns: VecDeque::new(),
             permission_retries: Vec::new(),
             last_permission_refresh: None,
-            txn_id,
+            txn_id: random_txn(),
         }
     }
 
@@ -317,10 +359,9 @@ impl TurnClient {
         self.relayed_addr
     }
 
-    /// The transport to the TURN server was replaced (a new TCP/TLS stream
-    /// after a Tor circuit or Nym route dropped). The old allocation died with
-    /// the old connection (RFC 5766 §5), so Allocate again from scratch; a
-    /// Refresh on the new 5-tuple would only earn `437 Allocation Mismatch`.
+    /// The server knows us under a new address: a new TCP/TLS stream after a Tor
+    /// circuit or Nym route dropped, or another network. The allocation belonged
+    /// to the old one (RFC 5766 §5), so Allocate again from scratch.
     pub(crate) fn reset_allocation(&mut self) {
         self.relayed_addr = None;
         self.nonce = None;
@@ -329,8 +370,8 @@ impl TurnClient {
     }
 
     /// Refresh the existing allocation now and forget permissions so the
-    /// caller re-permits every remote candidate. The allocation is kept: on
-    /// the same 5-tuple a new Allocate would get `437 Allocation Mismatch`.
+    /// caller re-permits every remote candidate. If the server sees a new
+    /// address, it answers `437` and [`Self::reset_allocation`] follows.
     pub(crate) fn trigger_regather(&mut self) {
         self.last_allocate_tx = None;
         self.last_refresh_tx = None;
@@ -341,24 +382,11 @@ impl TurnClient {
         self.last_permission_refresh = None;
     }
 
-    pub(crate) fn build_relay_candidate(
-        &self,
-        call_id: &str,
-        unix_s: u64,
-        ufrag: &str,
-        pwd: &str,
-    ) -> Option<IceCandidateFrame> {
-        let addr = self.relayed_addr?;
-        Some(IceCandidateFrame {
-            call_id: call_id.to_string(),
-            unix_s,
-            candidate_type: IceCandidateType::Relay,
-            transport: IceTransport::Udp,
-            address: addr.ip(),
-            port: addr.port(),
-            ice_ufrag: ufrag.to_string(),
-            ice_pwd: pwd.to_string(),
-        })
+    /// A Refresh that ends the allocation, so the server frees the relay port
+    /// as soon as the call is over.
+    pub(crate) fn release(&mut self) -> Option<Vec<u8>> {
+        self.relayed_addr.take()?;
+        Some(self.build_refresh_packet(0))
     }
 
     /// Returns outbound TURN control packets to send: Allocate, Refresh, and
@@ -372,7 +400,11 @@ impl TurnClient {
             };
             if due {
                 self.last_allocate_tx = Some(now);
-                out.push(self.build_allocate_packet());
+                out.push(if std::mem::take(&mut self.allocation_leftover) {
+                    self.build_refresh_packet(0)
+                } else {
+                    self.build_allocate_packet()
+                });
             }
             return out;
         }
@@ -382,7 +414,7 @@ impl TurnClient {
         };
         if due {
             self.last_refresh_tx = Some(now);
-            out.push(self.build_refresh_packet(600));
+            out.push(self.build_refresh_packet(ALLOCATION_LIFETIME_S));
         }
         let mut peers = std::mem::take(&mut self.permission_retries);
         peers.retain(|p| self.permitted_peers.contains(p));
@@ -414,8 +446,7 @@ impl TurnClient {
     }
 
     fn create_permission_packet(&mut self, peer: SocketAddr) -> Vec<u8> {
-        let mut txn = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut txn);
+        let txn = random_txn();
         if self.permission_txns.len() >= MAX_PERMISSION_TXNS {
             self.permission_txns.pop_front();
         }
@@ -431,8 +462,7 @@ impl TurnClient {
 
     pub(crate) fn wrap_send_indication(&self, peer: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let mut attrs = Vec::new();
-        let mut txn = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut txn);
+        let txn = random_txn();
         if !push_attr(
             &mut attrs,
             ATTR_XOR_PEER_ADDRESS,
@@ -494,6 +524,7 @@ impl TurnClient {
             }
             MSG_ALLOCATE_ERR => {
                 self.take_realm_nonce(&attrs);
+                self.allocation_leftover = error_code(&attrs) == Some(ERR_ALLOCATION_MISMATCH);
                 let retry = match error_code(&attrs) {
                     // The challenge to our first, unsigned request. A 401 to a
                     // signed one means the credentials are wrong: a server that
@@ -520,7 +551,9 @@ impl TurnClient {
                     return Some(Err(false));
                 };
                 self.refresh_txn = None;
-                if msg_type == MSG_REFRESH_ERR && self.stale_nonce_retry(&attrs, sent_gen) {
+                if error_code(&attrs) == Some(ERR_ALLOCATION_MISMATCH) {
+                    self.reset_allocation();
+                } else if msg_type == MSG_REFRESH_ERR && self.stale_nonce_retry(&attrs, sent_gen) {
                     // Coturn nonces expire (~10 min): refresh again now with the
                     // new one, before the allocation lapses.
                     self.last_refresh_tx = None;
@@ -532,7 +565,9 @@ impl TurnClient {
                     return Some(Err(false));
                 };
                 if let Some((_, peer, sent_gen)) = self.permission_txns.remove(pos) {
-                    if msg_type == MSG_CREATE_PERM_ERR
+                    if error_code(&attrs) == Some(ERR_ALLOCATION_MISMATCH) {
+                        self.reset_allocation();
+                    } else if msg_type == MSG_CREATE_PERM_ERR
                         && self.stale_nonce_retry(&attrs, sent_gen)
                         && !self.permission_retries.contains(&peer)
                     {
@@ -557,7 +592,7 @@ impl TurnClient {
     }
 
     fn build_allocate_packet(&mut self) -> Vec<u8> {
-        rand::thread_rng().fill_bytes(&mut self.txn_id);
+        self.txn_id = random_txn();
         self.allocate_nonce_gen = self.nonce_gen;
         self.allocate_signed = self.nonce.is_some() && self.auth_key().is_some();
         let mut attrs = Vec::new();
@@ -566,8 +601,7 @@ impl TurnClient {
     }
 
     fn build_refresh_packet(&mut self, lifetime_s: u32) -> Vec<u8> {
-        let mut txn = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut txn);
+        let txn = random_txn();
         self.refresh_txn = Some((txn, self.nonce_gen));
         let mut attrs = Vec::new();
         push_attr(&mut attrs, ATTR_LIFETIME, &lifetime_s.to_be_bytes());
@@ -644,6 +678,104 @@ impl TurnClient {
     }
 }
 
+/// Asks a STUN or TURN server which public address the call's UDP socket has.
+/// Behind a router, that is the only address a direct peer can reach. The
+/// answer must carry the random transaction id of our last request, and media
+/// is encrypted end to end, so a forged one can do no more than break the call.
+#[derive(Debug)]
+pub(crate) struct StunBinding {
+    server_addr: SocketAddr,
+    txn_id: [u8; 12],
+    last_tx: Option<Instant>,
+    unanswered: u32,
+    mapped: Option<SocketAddr>,
+}
+
+impl StunBinding {
+    /// The first server reachable by plain UDP; TURN servers answer Binding
+    /// requests too (RFC 8656 §5).
+    pub(crate) fn from_config(ice_servers: &[String]) -> Option<Self> {
+        let server_addr = ice_servers
+            .iter()
+            .filter_map(|raw| ParsedTurnUri::parse(raw))
+            .filter(ParsedTurnUri::is_plain_udp)
+            .find_map(|p| p.resolve_socket_addr())?;
+        Some(Self {
+            server_addr,
+            txn_id: [0; 12],
+            last_tx: None,
+            unanswered: 0,
+            mapped: None,
+        })
+    }
+
+    pub(crate) fn server_addr(&self) -> SocketAddr {
+        self.server_addr
+    }
+
+    pub(crate) fn mapped_addr(&self) -> Option<SocketAddr> {
+        self.mapped
+    }
+
+    /// The network changed: ask again.
+    pub(crate) fn restart(&mut self) {
+        self.last_tx = None;
+        self.unanswered = 0;
+        self.mapped = None;
+    }
+
+    /// The Binding request to send now, if one is due.
+    pub(crate) fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let gap = if self.unanswered == 0 {
+            BINDING_REFRESH
+        } else {
+            BINDING_RETRY
+        };
+        let waiting = self
+            .last_tx
+            .is_some_and(|t| now.saturating_duration_since(t) < gap);
+        if waiting || self.unanswered >= MAX_BINDING_ATTEMPTS {
+            return None;
+        }
+        self.last_tx = Some(now);
+        self.unanswered += 1;
+        self.txn_id = random_txn();
+        Some(build_stun_packet(
+            MSG_BINDING_REQ,
+            self.txn_id,
+            &[],
+            None,
+            true,
+        ))
+    }
+
+    /// True when `packet` answers our request, whether or not it was usable.
+    pub(crate) fn handle_packet(&mut self, source: SocketAddr, packet: &[u8]) -> bool {
+        if source != self.server_addr
+            || self.unanswered == 0
+            || !is_stun_packet(packet)
+            || packet[8..STUN_HEADER_LEN] != self.txn_id
+        {
+            return false;
+        }
+        if u16::from_be_bytes([packet[0], packet[1]]) == MSG_BINDING_RES {
+            let mapped = parse_attrs(&packet[STUN_HEADER_LEN..])
+                .into_iter()
+                .find(|(t, _)| *t == ATTR_XOR_MAPPED_ADDRESS)
+                .and_then(|(_, v)| decode_xor_addr(v, &self.txn_id));
+            if let Some(addr) = mapped.filter(|a| a.port() != 0 && !a.ip().is_unspecified()) {
+                self.mapped = Some(addr);
+                self.unanswered = 0;
+            }
+        }
+        true
+    }
+}
+
+fn random_txn() -> [u8; 12] {
+    rand::rng().random()
+}
+
 /// RFC 5389 §15.4 long-term credential key: `MD5(username ":" realm ":" password)`.
 fn long_term_key(username: &str, realm: &str, password: &str) -> Zeroizing<[u8; 16]> {
     let mut input = Zeroizing::new(Vec::with_capacity(
@@ -713,7 +845,6 @@ pub fn fuzz_handle_packets(data: &[u8]) {
     let creds = TurnCredentials {
         username: "fuzz".into(),
         credential: "fuzz".into(),
-        ttl_s: 600,
     };
     let mut client = TurnClient::new(parsed, server, Some(&creds), None);
     let start = Instant::now();
@@ -1149,6 +1280,43 @@ pub(crate) mod test_support {
         build_stun_packet(MSG_ALLOCATE_RES, txn, &attrs, key.as_deref(), true)
     }
 
+    /// The answer to a Binding request: the client's public address.
+    pub(crate) fn answer_binding(req: &[u8], mapped: SocketAddr) -> Option<Vec<u8>> {
+        if !is_stun_packet(req) || msg_type_of(req) != MSG_BINDING_REQ {
+            return None;
+        }
+        let txn = txn_of(req);
+        let mut attrs = Vec::new();
+        push_attr(
+            &mut attrs,
+            ATTR_XOR_MAPPED_ADDRESS,
+            &encode_xor_addr(mapped, &txn),
+        );
+        Some(build_stun_packet(MSG_BINDING_RES, txn, &attrs, None, true))
+    }
+
+    /// What a client asks to have relayed, and to whom.
+    pub(crate) fn unwrap_send_indication(pkt: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+        if !is_stun_packet(pkt) || msg_type_of(pkt) != MSG_SEND_INDICATION {
+            return None;
+        }
+        let peer = decode_xor_addr(&attr_of(pkt, ATTR_XOR_PEER_ADDRESS)?, &txn_of(pkt))?;
+        Some((peer, attr_of(pkt, ATTR_DATA)?))
+    }
+
+    /// Data from `peer`, as the server hands it to the client.
+    pub(crate) fn data_indication(peer: SocketAddr, data: &[u8]) -> Vec<u8> {
+        let txn = random_txn();
+        let mut attrs = Vec::new();
+        push_attr(
+            &mut attrs,
+            ATTR_XOR_PEER_ADDRESS,
+            &encode_xor_addr(peer, &txn),
+        );
+        push_attr(&mut attrs, ATTR_DATA, data);
+        build_stun_packet(MSG_DATA_INDICATION, txn, &attrs, None, false)
+    }
+
     /// One step of a fake TURN server: an unauthenticated Allocate gets a 401
     /// challenge, an authenticated one a success signed with `user`/`pass`.
     /// `None` for anything that is not an Allocate.
@@ -1237,6 +1405,75 @@ mod tests {
         assert!(!tcp.is_plain_udp());
         let udp = ParsedTurnUri::parse("turn:relay.example?transport=udp").expect("udp turn");
         assert!(udp.is_plain_udp());
+    }
+
+    /// A generated TURN password may contain any character.
+    #[test]
+    fn credentials_with_uri_delimiters_parse() {
+        for password in ["a?b", "a@b", "a/b#c", "p?transport=tcp", "x:y"] {
+            let uri = format!("turn:alice:{password}@192.0.2.1:3479?transport=udp");
+            let parsed = ParsedTurnUri::parse(&uri).expect(password);
+            assert_eq!(parsed.password.as_deref(), Some(password));
+            assert_eq!((parsed.host.as_str(), parsed.port), ("192.0.2.1", 3479));
+            assert!(parsed.is_plain_udp(), "{password}");
+        }
+    }
+
+    #[test]
+    fn stun_entries_are_not_relays() {
+        let stun = ParsedTurnUri::parse("stun:192.0.2.1").unwrap();
+        assert!(!stun.is_relay && !stun.is_tls);
+        assert_eq!(stun.port, 3478);
+        let servers = ["stun:192.0.2.1".to_string(), "stuns:192.0.2.1".to_string()];
+        assert!(TurnClient::from_config(&servers, None).is_none());
+        assert!(TurnClient::from_config_for_stream(&servers, None).is_none());
+        assert!(ParsedTurnUri::parse("https:192.0.2.1").is_none());
+        assert!(ParsedTurnUri::parse("192.0.2.1").is_none());
+    }
+
+    #[test]
+    fn binding_learns_the_public_address_from_a_matching_answer_only() {
+        let servers = [
+            "turns:192.0.2.9:443".to_string(),
+            "stun:203.0.113.10:3478".to_string(),
+        ];
+        let mut stun = StunBinding::from_config(&servers).unwrap();
+        assert_eq!(stun.server_addr(), server());
+        let t0 = Instant::now();
+        let first = stun.poll(t0).expect("asks at once");
+        assert!(stun.poll(t0 + Duration::from_millis(499)).is_none());
+        let second = stun.poll(t0 + Duration::from_millis(500)).expect("retry");
+
+        let mapped: SocketAddr = "198.51.100.7:61000".parse().unwrap();
+        // The answer to a request we have given up on, or from elsewhere.
+        assert!(!stun.handle_packet(server(), &answer_binding(&first, mapped).unwrap()));
+        let answer = answer_binding(&second, mapped).unwrap();
+        assert!(!stun.handle_packet("127.0.0.1:9".parse().unwrap(), &answer));
+        assert_eq!(stun.mapped_addr(), None);
+        assert!(stun.handle_packet(server(), &answer));
+        assert_eq!(stun.mapped_addr(), Some(mapped));
+        assert!(!stun.handle_packet(server(), &answer), "answered twice");
+
+        // The mapping is kept alive, and asked for again on a new network.
+        assert!(stun.poll(t0 + Duration::from_secs(20)).is_none());
+        assert!(stun.poll(t0 + Duration::from_secs(21)).is_some());
+        stun.restart();
+        assert_eq!(stun.mapped_addr(), None);
+        let mut asked = 0;
+        for i in 0..100 {
+            asked += u32::from(stun.poll(t0 + Duration::from_secs(30 + i)).is_some());
+        }
+        assert_eq!(asked, MAX_BINDING_ATTEMPTS, "gives up on a silent server");
+    }
+
+    #[test]
+    fn release_ends_the_allocation_once() {
+        let mut client = authed_client(Some("198.51.100.9:40000".parse().unwrap()));
+        let packet = client.release().expect("a Refresh");
+        assert_eq!(msg_type_of(&packet), MSG_REFRESH_REQ);
+        assert_eq!(attr_of(&packet, ATTR_LIFETIME), Some(vec![0; 4]));
+        assert_eq!(client.relayed_addr(), None);
+        assert!(client.release().is_none());
     }
 
     #[test]
@@ -1499,6 +1736,52 @@ mod tests {
         assert!(client.poll_control(now).is_empty());
     }
 
+    /// The phone moved to another network, so the server sees a new address and
+    /// knows of no allocation there. Only a new Allocate helps.
+    #[test]
+    fn an_allocation_the_server_lost_is_made_again() {
+        let relayed: SocketAddr = "203.0.113.10:60000".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        for lost_on in [MSG_REFRESH_REQ, MSG_CREATE_PERM_REQ] {
+            let mut client = authed_client(Some(relayed));
+            let now = Instant::now();
+            let mut sent = client.poll_control(now);
+            sent.extend(client.build_create_permission(peer));
+            let request = sent.iter().find(|p| msg_type_of(p) == lost_on).unwrap();
+            let lost = error_response(lost_on | 0x0110, txn_of(request), 437, TEST_REALM, "n2");
+            assert_eq!(client.handle_packet(server(), &lost), Some(Err(false)));
+            assert_eq!(client.relayed_addr(), None);
+
+            let mut moved: SocketAddr = relayed;
+            moved.set_port(60_002);
+            for step in 1..=2 {
+                let sent = client.poll_control(now + Duration::from_secs(step));
+                let answer = answer_allocate(&sent[0], moved, "u", "p").unwrap();
+                client.handle_packet(server(), &answer);
+            }
+            assert_eq!(client.relayed_addr(), Some(moved));
+            assert!(client.build_create_permission(peer).is_some());
+        }
+    }
+
+    /// Back on the first network, the server still holds the allocation made
+    /// there and refuses another one until that is given up.
+    #[test]
+    fn a_leftover_allocation_is_given_up_first() {
+        let mut client = authed_client(None);
+        let now = Instant::now();
+        let allocate = client.poll_control(now).remove(0);
+        let taken = error_response(MSG_ALLOCATE_ERR, txn_of(&allocate), 437, TEST_REALM, "n2");
+        assert_eq!(client.handle_packet(server(), &taken), Some(Err(false)));
+
+        let next = client.poll_control(now + Duration::from_secs(1));
+        assert_eq!(msg_type_of(&next[0]), MSG_REFRESH_REQ);
+        assert_eq!(attr_of(&next[0], ATTR_LIFETIME).unwrap(), [0; 4]);
+        assert!(verify_message_integrity(&next[0], &key()[..]));
+        let next = client.poll_control(now + Duration::from_secs(2));
+        assert_eq!(msg_type_of(&next[0]), MSG_ALLOCATE_REQ);
+    }
+
     /// An unsigned or wrongly keyed success proves nothing: the request stays
     /// open, so the server's own answer (or its 438) still counts.
     #[test]
@@ -1601,7 +1884,6 @@ mod tests {
         let creds = TurnCredentials {
             username: "1700003600:nhuser".into(),
             credential: "c29tZS1obWFjLXNlY3JldA==".into(),
-            ttl_s: 600,
         };
         let servers = vec!["turn:192.0.2.3:3478".to_string()];
         let mut client = TurnClient::from_config(&servers, Some(&creds)).unwrap();

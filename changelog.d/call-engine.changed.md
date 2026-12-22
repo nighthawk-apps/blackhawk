@@ -1,0 +1,3 @@
+- **Breaking (calls):** `blackhawk-rtc` signals with `NHCALL2:` frames and has a new `CallEngine` API. Apps with `NHCALL1` cannot call apps with `NHCALL2`: update both sides.
+- Calls run on the engine's own network thread instead of the app's timer. Audio gets a playout buffer with loss concealment, video follows the measured bandwidth, and the engine reports the peer's mute, camera and hangup during the call.
+- A call through a UDP `turn:` server survives a change of network: the engine allocates a new relay address when the server no longer knows the old one. TURN servers that only have an IPv6 address work.

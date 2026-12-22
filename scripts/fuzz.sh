@@ -14,13 +14,11 @@ export RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4
 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
 -Cllvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing -Cdebug-assertions"
 TARGETS=$(sed -n 's/^name = "\(.*\)"/\1/p' Cargo.toml | grep -v '^blackhawk-fuzz$')
-# libFuzzer -max_len per target. A detection key is 30.03 MiB and an H.264
-# frame may reach 2 MiB, so a shared 4 KiB cap would stop both at their
-# length checks.
+# libFuzzer -max_len per target. A detection key is 30.03 MiB, so a shared
+# 4 KiB cap would stop it at its length check.
 max_len() {
   case "$1" in
     unifomr_detection_key) echo $((32 * 1024 * 1024)) ;;
-    h264_depacketizer) echo $((4 * 1024 * 1024)) ;;
     turn_handle_packet) echo $((256 * 1024)) ;;
     *) echo 4096 ;;
   esac

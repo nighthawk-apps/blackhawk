@@ -48,6 +48,7 @@ cargo run -p blackhawk-rtc-ffi --bin uniffi-bindgen -- generate \
     "$FFI_SRC/src/blackhawk_rtc.udl" \
     --language swift \
     --crate blackhawk_rtc \
+    --config "$FFI_SRC/uniffi-bindgen.toml" \
     --metadata-no-deps \
     --out-dir "$BINDGEN_OUT" \
     --no-format
