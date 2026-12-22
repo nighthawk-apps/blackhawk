@@ -1010,9 +1010,7 @@ pub(super) async fn run_darkirc_daemon(
         Arc::new(smol::lock::Mutex::new(BoundedIdSet::new(MAX_RELAYED_IDS)));
     // Delivery acknowledgements are published off the relay task.
     let (ack_tx, ack_rx) = ack_queue();
-    if let Ok(mut slot) = ACK_QUEUE.lock() {
-        *slot = Some(ack_tx);
-    }
+    install_ack_queue(&ack_tx);
     let ack_task = ex.spawn(run_ack_sender(ack_rx));
     let ev_sub = event_graph.event_pub.clone().subscribe().await;
     let cb_clone = callback.clone();
@@ -1274,7 +1272,7 @@ pub(super) async fn run_darkirc_daemon(
                 // `dag_insert` and never reaches `event_pub`. Peers still
                 // advertise it as a tip, so a current-DAG sync pulls it (and
                 // its parents) and the relay task delivers it. Without this a
-                // dropped DM or NHCALL1 frame only showed up after the hourly
+                // dropped DM or call frame only showed up after the hourly
                 // refresh, or never.
                 // Bounded: each run asks every peer for tips and, when a body is
                 // missing, re-fetches the current DAG's missing set. Capped by a
@@ -1331,9 +1329,7 @@ pub(super) async fn run_darkirc_daemon(
     }
     abandon_after("mesh.cancel", mesh_task.cancel()).await;
     abandon_after("relay.cancel", relay_task.cancel()).await;
-    if let Ok(mut slot) = ACK_QUEUE.lock() {
-        *slot = None;
-    }
+    remove_ack_queue(&ack_tx);
     abandon_after("acks.cancel", ack_task.cancel()).await;
 
     clear_session_if_owner(generation).await;

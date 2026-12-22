@@ -850,7 +850,11 @@ fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
     let mut offer = new_privmsg(
         "phoneB".into(),
         "nh_100147".into(),
-        "NHCALL1:O|aabbccddeeff0011|1700000000|0|Ab12cd34|".to_string() + &"ab".repeat(32),
+        format!(
+            "NHCALL2:O|aabbccddeeff0011|1700000000|0|Ab12cd34|PwdToken1234567890abcd|{}|{}",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ),
     );
     try_encrypt_privmsg(&mut offer).unwrap();
 
@@ -880,9 +884,9 @@ fn nhid_contact_card_dm_and_call_offer_route_to_contact_label() {
     assert_eq!(rx_warm.msg, "e2e-warm-1");
     assert!(!rx_warm.is_outgoing);
 
-    let rx_offer = present_privmsg(offer).expect("phoneB decrypts NHCALL1 offer on phoneA label");
+    let rx_offer = present_privmsg(offer).expect("phoneB decrypts the call offer on phoneA label");
     assert_eq!(rx_offer.channel, "phoneA");
-    assert!(rx_offer.msg.starts_with("NHCALL1:O|"));
+    assert!(rx_offer.msg.starts_with("NHCALL2:O|"));
     assert!(!rx_offer.is_outgoing);
 
     clear_dm_contacts();
@@ -945,4 +949,22 @@ fn live_catch_up_backs_off_when_idle_and_resets_on_activity() {
         next_catch_up_secs(LIVE_CATCH_UP_MAX_SECS, true),
         LIVE_CATCH_UP_SECS
     );
+}
+
+/// A daemon that is slow to stop can finish after its replacement has started.
+/// It must not take the replacement's acknowledgement queue away.
+#[test]
+fn a_stopped_daemon_leaves_the_next_ones_acknowledgements_alone() {
+    let _lifecycle = lock_daemon_lifecycle();
+    let (old, _old_acks) = ack_queue();
+    let (new, new_acks) = ack_queue();
+    install_ack_queue(&old);
+    install_ack_queue(&new);
+    remove_ack_queue(&old);
+    queue_ack("alice", "1");
+    assert_eq!(new_acks.len(), 1);
+
+    remove_ack_queue(&new);
+    queue_ack("alice", "2");
+    assert_eq!(new_acks.len(), 1);
 }

@@ -1,0 +1,3 @@
+- Nym: a tunnel that fails a connection at once is now also checked and replaced when it is dead. Before, only a connection that hung was checked.
+- Chat: stopping an old DarkIRC daemon no longer drops the acknowledgements of the one that replaced it, so a restart does not leave delivered messages marked as unsent.
+- A transaction the server broadcast, but whose detection clue it refused, keeps its coins and DAO records instead of being treated as never sent.

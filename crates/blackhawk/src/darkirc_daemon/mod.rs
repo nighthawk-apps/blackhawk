@@ -180,6 +180,21 @@ pub(super) fn ack_queue() -> AckQueue {
 /// Installed by the running daemon, which drains it into DMs.
 pub(super) static ACK_QUEUE: Mutex<Option<AckSender>> = Mutex::new(None);
 
+pub(super) fn install_ack_queue(queue: &AckSender) {
+    if let Ok(mut slot) = ACK_QUEUE.lock() {
+        *slot = Some(queue.clone());
+    }
+}
+
+/// Take `queue` out of use, unless a newer daemon has installed its own.
+pub(super) fn remove_ack_queue(queue: &AckSender) {
+    if let Ok(mut slot) = ACK_QUEUE.lock() {
+        if (slot.as_ref()).is_some_and(|current| Arc::ptr_eq(&current.pending, &queue.pending)) {
+            *slot = None;
+        }
+    }
+}
+
 fn queue_ack(contact: &str, id: &str) {
     let sender = ACK_QUEUE.lock().ok().and_then(|slot| slot.clone());
     if let Some(sender) = sender {

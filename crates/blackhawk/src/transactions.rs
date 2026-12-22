@@ -516,6 +516,9 @@ pub(crate) fn is_merkle_root_not_found_err(err: &str) -> bool {
         || lower.contains("custom(5)")
 }
 
+/// Start of every error about a transaction that lightwalletd did broadcast.
+pub(crate) const SENT_BUT: &str = "SendTransaction succeeded but";
+
 /// Timeouts and transport drops can happen after lightwalletd accepted the tx.
 pub(crate) fn send_may_have_landed(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -524,7 +527,8 @@ pub(crate) fn send_may_have_landed(err: &str) -> bool {
     if e.contains("pre-broadcast") {
         return false;
     }
-    e.contains("timeout")
+    err.contains(SENT_BUT)
+        || e.contains("timeout")
         || e.contains("timed out")
         || e.contains("deadline")
         || e.contains("unavailable")

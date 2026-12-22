@@ -587,17 +587,21 @@ async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
         }
     };
 
-    let connect = tokio::time::timeout(
-        TCP_CONNECT_TIMEOUT,
-        tunnel.tcp_connect(SocketAddr::new(ip, port)),
-    );
-    match unless_dead(connect, carries_traffic(tunnel.clone())).await {
-        Some(Ok(Ok(stream))) => {
-            mark_healthy(gen);
-            Ok(stream)
+    let connect = async {
+        let connect = tunnel.tcp_connect(SocketAddr::new(ip, port));
+        match tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect).await {
+            Ok(connected) => connected.map_err(|e| format!("mixnet TCP connect failed: {e}")),
+            Err(_) => Err("mixnet TCP connect timed out".to_string()),
         }
-        Some(Ok(Err(e))) => Err(format!("mixnet TCP connect failed: {e}")),
-        Some(Err(_)) => Err("mixnet TCP connect timed out".to_string()),
+    };
+    let probe = carries_traffic(tunnel.clone());
+    match unless_dead(connect, probe, tunnel_is_healthy(gen, &tunnel)).await {
+        Some(connected) => {
+            if connected.is_ok() {
+                mark_healthy(gen);
+            }
+            connected
+        }
         None => {
             invalidate_tunnel(gen).await;
             Err("Nym tunnel stopped forwarding traffic".to_string())
@@ -605,23 +609,28 @@ async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
     }
 }
 
-/// Wait for `connect`, but give up with `None` when it is slow and the tunnel
+/// Wait for `connect`, but answer `None` when it is slow or fails and the tunnel
 /// turns out to be dead. A connect that is slow or fails over a live tunnel only
 /// means that the destination is offline.
-async fn unless_dead<T>(
-    connect: impl std::future::Future<Output = T>,
+async fn unless_dead<T, E>(
+    connect: impl std::future::Future<Output = Result<T, E>>,
     tunnel_works: impl std::future::Future<Output = bool>,
-) -> Option<T> {
+    healthy_after_error: impl std::future::Future<Output = bool>,
+) -> Option<Result<T, E>> {
     let found_dead = async {
         tokio::time::sleep(TCP_CONNECT_SLOW).await;
         if tunnel_works.await {
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! {
-        connected = connect => Some(connected),
-        () = found_dead => None,
+    let connected = tokio::select! {
+        connected = connect => connected,
+        () = found_dead => return None,
+    };
+    if connected.is_err() && !healthy_after_error.await {
+        return None;
     }
+    Some(connected)
 }
 
 fn mark_healthy(gen: u64) {
@@ -1178,16 +1187,30 @@ mod tests {
     async fn a_slow_connect_ends_early_only_when_the_tunnel_is_dead() {
         let slow = || async {
             tokio::time::sleep(TCP_CONNECT_SLOW + Duration::from_secs(1)).await;
-            "connected"
+            Ok::<_, String>("connected")
         };
         let (dead, alive, quick) = tokio::join!(
-            unless_dead(slow(), async { false }),
-            unless_dead(slow(), async { true }),
-            unless_dead(async { "connected" }, async { false }),
+            unless_dead(slow(), async { false }, async { false }),
+            unless_dead(slow(), async { true }, async { true }),
+            unless_dead(
+                async { Ok::<_, String>("connected") },
+                async { false },
+                async { false }
+            ),
         );
         assert_eq!(dead, None);
-        assert_eq!(alive, Some("connected"));
-        assert_eq!(quick, Some("connected"));
+        assert_eq!(alive, Some(Ok("connected")));
+        assert_eq!(quick, Some(Ok("connected")));
+    }
+
+    /// A tunnel whose client is gone refuses every connect at once.
+    #[tokio::test]
+    async fn a_connect_that_fails_at_once_can_mean_a_dead_tunnel() {
+        let refused = || async { Err::<(), _>("refused") };
+        let dead = unless_dead(refused(), async { false }, async { false }).await;
+        assert_eq!(dead, None);
+        let offline = unless_dead(refused(), async { true }, async { true }).await;
+        assert_eq!(offline, Some(Err("refused")));
     }
 
     #[test]

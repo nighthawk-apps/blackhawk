@@ -1214,6 +1214,7 @@ struct MockLwdGrpcService {
     block_range_blocks: Arc<Vec<lightwallet_proto::CompactBlock>>,
     tree_state: Arc<Option<lightwallet_proto::TreeState>>,
     single_block: Arc<Option<lightwallet_proto::CompactBlock>>,
+    send_response: lightwallet_proto::SendResponse,
 }
 
 impl tonic::server::NamedService for MockLwdGrpcService {
@@ -1240,8 +1241,27 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
         let tree_state = Arc::clone(&self.tree_state);
         let single_block = Arc::clone(&self.single_block);
         let light_info = Arc::clone(&self.light_info);
+        let send_response = self.send_response.clone();
         Box::pin(async move {
             let resp = match path.as_str() {
+                "/darkfi.lightwallet.DarkFiLightWallet/SendTransaction" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    struct SendSvc(lightwallet_proto::SendResponse);
+                    impl tonic::server::UnaryService<lightwallet_proto::RawTransaction> for SendSvc {
+                        type Response = lightwallet_proto::SendResponse;
+                        type Future = std::future::Ready<
+                            Result<tonic::Response<lightwallet_proto::SendResponse>, tonic::Status>,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::RawTransaction>,
+                        ) -> Self::Future {
+                            std::future::ready(Ok(tonic::Response::new(self.0.clone())))
+                        }
+                    }
+                    grpc.unary(SendSvc(send_response), req).await
+                }
                 "/darkfi.lightwallet.DarkFiLightWallet/GetLightInfo" => {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                     struct InfoSvc(Arc<Option<lightwallet_proto::LightInfo>>);
@@ -1758,4 +1778,54 @@ fn cert_hostname_matches_never_falls_back_to_cn_when_any_san_exists() {
         "legacy.lightwalletd.com"
     ));
     assert!(!cert_hostname_matches(&cn_only_cert, "other.example.com"));
+}
+
+/// lightwalletd broadcasts first and reports a refused clue afterwards. The
+/// wallet must not take that for "never sent": it would free the inputs, and
+/// drop the only keys of a DAO that is on its way to the chain.
+#[tokio::test]
+async fn a_transaction_sent_without_its_clue_may_have_landed() {
+    use crate::transactions::send_may_have_landed;
+    let answer = |send_response| async {
+        let svc = MockLwdGrpcService {
+            send_response,
+            ..Default::default()
+        };
+        let (endpoint, handle) = spawn_mock_lwd(svc).await;
+        let sent = LightwalletClient::new(&endpoint)
+            .send_transaction(vec![1], vec![5; 8], Vec::new())
+            .await;
+        handle.abort();
+        sent
+    };
+    let hash = vec![7u8; 32];
+    let no_clue = answer(lightwallet_proto::SendResponse {
+        tx_hash: hash.clone(),
+        ..Default::default()
+    });
+    let err = no_clue.await.unwrap_err();
+    assert!(err.contains("clue_accepted=false"), "{err}");
+    assert!(send_may_have_landed(&err), "{err}");
+
+    let bad_hash = answer(lightwallet_proto::SendResponse {
+        clue_accepted: true,
+        ..Default::default()
+    });
+    let err = bad_hash.await.unwrap_err();
+    assert!(err.contains("tx_hash of 0 bytes"), "{err}");
+    assert!(send_may_have_landed(&err), "{err}");
+
+    let refused = answer(lightwallet_proto::SendResponse {
+        error: "Transaction broadcast failed".into(),
+        ..Default::default()
+    });
+    let err = refused.await.unwrap_err();
+    assert!(!send_may_have_landed(&err), "{err}");
+
+    let sent = answer(lightwallet_proto::SendResponse {
+        tx_hash: hash.clone(),
+        clue_accepted: true,
+        ..Default::default()
+    });
+    assert_eq!(sent.await, Ok(hash));
 }

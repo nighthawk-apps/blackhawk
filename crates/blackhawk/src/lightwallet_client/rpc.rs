@@ -1235,10 +1235,7 @@ impl LightwalletClient {
             let extra_try = extra_omr_clues.clone();
             let attempt_res: Result<Result<Vec<u8>, String>, (bool, String)> =
                 async_compat::Compat::new(async move {
-                    let channel = self
-                        .connect_channel()
-                        .await
-                        .map_err(|e| (false, e))?;
+                    let channel = self.connect_channel().await.map_err(|e| (false, e))?;
                     let mut client = lwd_client(channel);
                     let had_clue = !omr_clue_try.is_empty();
                     let resp = match client
@@ -1277,17 +1274,18 @@ impl LightwalletClient {
                     }
                     // Fail closed if a UnifOMR clue was supplied but not accepted.
                     if had_clue && !inner.clue_accepted {
-                        return Ok(Err(
-                            "SendTransaction succeeded but clue_accepted=false — UnifOMR hint not stored"
-                                .into(),
-                        ));
+                        return Ok(Err(format!(
+                            "{} clue_accepted=false — UnifOMR hint not stored",
+                            crate::transactions::SENT_BUT
+                        )));
                     }
                     // Finding 5.5: validate tx_hash encoding consistency.
                     // DarkFi returns raw 32-byte hash; reject if server sends
                     // hex-encoded (64 bytes) or empty response.
                     if inner.tx_hash.len() != 32 {
                         return Ok(Err(format!(
-                            "SendTransaction returned tx_hash of {} bytes (expected 32 raw bytes)",
+                            "{} returned tx_hash of {} bytes (expected 32 raw bytes)",
+                            crate::transactions::SENT_BUT,
                             inner.tx_hash.len()
                         )));
                     }
