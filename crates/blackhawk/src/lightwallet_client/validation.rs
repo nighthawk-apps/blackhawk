@@ -197,6 +197,137 @@ pub fn validate_block_range(start: u32, end: u32) -> Result<(), String> {
 }
 
 // =============================================================================
+// Stream Budgets & TreeState Validation
+// =============================================================================
+
+/// Upper bound on streamed block/height frames per range RPC.
+pub(crate) const MAX_STREAM_BLOCK_ITEMS: usize = 65_536;
+
+/// Upper bound on streamed `CompactOutputBody` rows per range RPC.
+pub(crate) const MAX_STREAM_OUTPUT_BODY_ITEMS: usize = 262_144;
+
+/// Upper bound on streamed `CompactDaoCall` rows per range RPC.
+pub(crate) const MAX_STREAM_DAO_CALL_ITEMS: usize = 65_536;
+
+/// Upper bound on streamed `GetCheckpointSnapshot` chunks (1 MiB each).
+pub(crate) const MAX_CHECKPOINT_STREAM_CHUNKS: usize = 128;
+
+/// Cumulative decoded protobuf byte budget across a single range stream (128 MiB).
+pub(crate) const MAX_STREAM_CUMULATIVE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cumulative decoded protobuf byte budget across a checkpoint snapshot stream (128 MiB).
+pub(crate) const MAX_CHECKPOINT_STREAM_BYTES: usize = 128 * 1024 * 1024;
+
+/// Upper bound on consecutive unchanged `SubscribeBlocks` notices before aborting.
+pub(crate) const MAX_SUBSCRIBE_UNCHANGED_FRAMES: usize = 1_024;
+
+/// Tracks streamed item count and cumulative protobuf byte size for one gRPC
+/// server-streaming call, aborting before unbounded memory accumulation.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamBudget {
+    label: &'static str,
+    max_items: usize,
+    max_bytes: usize,
+    items: usize,
+    bytes: usize,
+}
+
+impl StreamBudget {
+    pub(crate) fn new(label: &'static str, max_items: usize, max_bytes: usize) -> Self {
+        Self {
+            label,
+            max_items,
+            max_bytes,
+            items: 0,
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn record(&mut self, msg_bytes: usize) -> Result<(), String> {
+        let next_items = self.items.saturating_add(1);
+        if next_items > self.max_items {
+            return Err(format!(
+                "{} stream exceeded item cap ({} > {})",
+                self.label, next_items, self.max_items
+            ));
+        }
+        let next_bytes = self.bytes.saturating_add(msg_bytes);
+        if next_bytes > self.max_bytes {
+            return Err(format!(
+                "{} stream exceeded cumulative byte cap ({} > {} bytes)",
+                self.label, next_bytes, self.max_bytes
+            ));
+        }
+        self.items = next_items;
+        self.bytes = next_bytes;
+        Ok(())
+    }
+}
+
+/// Verify `GetTreeState` response consistency: height matches the request,
+/// `block_hash` is 32 bytes, `tree_data` is non-empty, and
+/// `blake3(tree_data) == state_root`.
+pub(crate) fn validate_tree_state(
+    requested_height: u32,
+    ts: lightwallet_proto::TreeState,
+) -> Result<AuthenticatedTreeState, String> {
+    if ts.height != requested_height {
+        return Err(format!(
+            "TreeState height mismatch: requested {requested_height}, got {}",
+            ts.height
+        ));
+    }
+    if ts.block_hash.len() != 32 {
+        return Err(format!(
+            "TreeState block_hash is {} bytes at height {requested_height} (expected 32)",
+            ts.block_hash.len()
+        ));
+    }
+    if ts.tree_data.is_empty() || ts.state_root.len() != 32 {
+        return Err(format!(
+            "TreeState missing valid 32-byte state_root at height {requested_height}"
+        ));
+    }
+    let computed_hash = blake3::hash(&ts.tree_data);
+    if computed_hash.as_bytes() != ts.state_root.as_slice() {
+        return Err(format!(
+            "TreeState state_root mismatch at height {requested_height}"
+        ));
+    }
+    Ok(AuthenticatedTreeState {
+        height: ts.height,
+        tree_data: ts.tree_data,
+        block_hash: ts.block_hash,
+        state_root: ts.state_root,
+        is_checkpoint: ts.is_checkpoint,
+    })
+}
+
+/// Reject conflicting `(hash, prev_hash)` metadata across `CompactOutputBodyDto`
+/// entries that claim the same block height before grouping them into blocks.
+pub fn validate_compact_output_bodies_headers(
+    bodies: &[CompactOutputBodyDto],
+) -> Result<(), String> {
+    let mut by_height: HashMap<u32, (&[u8], &[u8])> = HashMap::new();
+    for body in bodies {
+        if let Some(&(hash, prev_hash)) = by_height.get(&body.height) {
+            if hash != body.hash.as_slice() || prev_hash != body.prev_hash.as_slice() {
+                return Err(format!(
+                    "Conflicting block header metadata in CompactOutputBody stream at height {}",
+                    body.height
+                ));
+            }
+        } else {
+            by_height.insert(
+                body.height,
+                (body.hash.as_slice(), body.prev_hash.as_slice()),
+            );
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
 // UnifOMR response bounds
 // =============================================================================
 

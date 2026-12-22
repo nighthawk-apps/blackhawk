@@ -187,7 +187,12 @@ pub fn validate_chain_name_for_network(network: &str, chain_name: &str) -> Resul
         "mainnet" => {
             chain.contains("mainnet") && !chain.contains("testnet") && !chain.contains("localnet")
         }
-        "testnet" | "localnet" => chain.contains("testnet") || chain.contains("localnet"),
+        "testnet" => {
+            chain.contains("testnet") && !chain.contains("mainnet") && !chain.contains("localnet")
+        }
+        "localnet" => {
+            chain.contains("localnet") && !chain.contains("testnet") && !chain.contains("mainnet")
+        }
         other => {
             return Err(format!(
                 "unsupported network `{other}` (expected testnet, mainnet, or localnet)"
@@ -224,13 +229,15 @@ fn read_secret_value(
         return Ok(Some(Zeroizing::new(val)));
     }
     if let Some(path) = file_path {
-        let content = std::fs::read_to_string(path.trim())
-            .map_err(|e| format!("failed to read {file_name} ({}): {e}", path.trim()))?;
-        let trimmed = content.trim_end_matches(&['\r', '\n'][..]).to_string();
+        let content = Zeroizing::new(
+            std::fs::read_to_string(path.trim())
+                .map_err(|e| format!("failed to read {file_name} ({}): {e}", path.trim()))?,
+        );
+        let trimmed = Zeroizing::new(content.trim_end_matches(&['\r', '\n'][..]).to_string());
         if trimmed.is_empty() {
             return Err(format!("{file_name} file `{}` is empty", path.trim()));
         }
-        return Ok(Some(Zeroizing::new(trimmed)));
+        return Ok(Some(trimmed));
     }
     Ok(None)
 }
@@ -435,7 +442,7 @@ where
         }
         let words: Zeroizing<Vec<String>> =
             Zeroizing::new(raw_phrase.split_whitespace().map(str::to_string).collect());
-        if words.len() != 22 || !blackhawk::validate_darkfi_mnemonic(words.to_vec()) {
+        if words.len() != 22 || !blackhawk::validate_darkfi_mnemonic_words(&words) {
             return Err("wallet mnemonic must be a valid 22-word DarkFi seed phrase".to_string());
         }
         if birthday_height < -1 {
@@ -532,10 +539,27 @@ mod tests {
     fn validate_chain_name_matches_network() {
         assert!(validate_chain_name_for_network("testnet", "darkfi-testnet").is_ok());
         assert!(validate_chain_name_for_network("localnet", "darkfi-localnet").is_ok());
-        assert!(validate_chain_name_for_network("testnet", "darkfi-mainnet").is_err());
         assert!(validate_chain_name_for_network("mainnet", "darkfi-mainnet").is_ok());
-        assert!(validate_chain_name_for_network("mainnet", "darkfi-testnet").is_err());
-        assert!(validate_chain_name_for_network("mainnet", "darkfi-localnet").is_err());
+
+        for (network, bad_chain) in [
+            ("localnet", "darkfi-testnet"),
+            ("localnet", "darkfi-mainnet"),
+            ("localnet", "darkfi-localnet-testnet"),
+            ("testnet", "darkfi-mainnet"),
+            ("testnet", "darkfi-localnet"),
+            ("testnet", "darkfi-testnet-localnet"),
+            ("mainnet", "darkfi-testnet"),
+            ("mainnet", "darkfi-localnet"),
+            ("mainnet", "darkfi-mainnet-testnet"),
+            ("testnet", ""),
+            ("localnet", ""),
+            ("mainnet", ""),
+        ] {
+            assert!(
+                validate_chain_name_for_network(network, bad_chain).is_err(),
+                "expected network={network} to reject chain_name={bad_chain:?}"
+            );
+        }
     }
 
     #[test]

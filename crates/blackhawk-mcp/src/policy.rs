@@ -140,22 +140,29 @@ pub fn parse_drk_amount_atomic(amount: &str) -> Result<i64, String> {
     i64::try_from(total).map_err(|_| "amount exceeds i64 atomic limit".to_string())
 }
 
+/// Format unsigned atomic units (`10^-8`) into an exact base-10 decimal string without floats.
+pub fn format_u64_atomic_drk(atomic: u64) -> String {
+    if atomic == 0 {
+        return "0".to_string();
+    }
+    let unit = ATOMIC_PER_DRK as u64;
+    let whole = atomic / unit;
+    let frac = atomic % unit;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:08}");
+    let trimmed_frac = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed_frac}")
+}
+
 /// Format signed atomic units (`10^-8`) into an exact base-10 decimal string without floats.
 pub fn format_atomic_drk(atomic: i64) -> String {
     if atomic == 0 {
         return "0".to_string();
     }
     let sign = if atomic < 0 { "-" } else { "" };
-    let mag = atomic.unsigned_abs();
-    let unit = ATOMIC_PER_DRK as u64;
-    let whole = mag / unit;
-    let frac = mag % unit;
-    if frac == 0 {
-        return format!("{sign}{whole}");
-    }
-    let frac_str = format!("{frac:08}");
-    let trimmed_frac = frac_str.trim_end_matches('0');
-    format!("{sign}{whole}.{trimmed_frac}")
+    format!("{sign}{}", format_u64_atomic_drk(atomic.unsigned_abs()))
 }
 
 /// Decode a 64-character hex-encoded 32-byte transaction hash.
@@ -200,15 +207,9 @@ pub fn check_fee_covered(confirmed_drk_atomic: i64, fee_atomic: i64) -> Result<(
     Ok(())
 }
 
-/// Enforce every safety and balance invariant before building or broadcasting a transfer.
-pub fn check_spend_allowed(
-    policy: &SpendPolicy,
-    amount_str: &str,
-    token_id: Option<&str>,
-    sync: &SpendSyncCheck,
-    confirmed_drk_atomic: i64,
-    fee_atomic: i64,
-) -> Result<i64, String> {
+/// Fail-fast check for spend and custom-token spend capability flags before
+/// touching wallet state, sync snapshots, or fee estimators.
+pub fn check_spend_capability(policy: &SpendPolicy, token_id: Option<&str>) -> Result<(), String> {
     if !policy.allow_spend {
         return Err(
             "spending is disabled in read-only mode (restart with --allow-spend and --max-send-atomic to enable)"
@@ -223,6 +224,20 @@ pub fn check_spend_allowed(
                 .to_string(),
         );
     }
+    Ok(())
+}
+
+/// Enforce every safety and balance invariant before building or broadcasting a transfer.
+pub fn check_spend_allowed(
+    policy: &SpendPolicy,
+    amount_str: &str,
+    token_id: Option<&str>,
+    sync: &SpendSyncCheck,
+    confirmed_drk_atomic: i64,
+    fee_atomic: i64,
+) -> Result<i64, String> {
+    check_spend_capability(policy, token_id)?;
+    let normalized_token = token_id.map(str::trim).filter(|s| !s.is_empty());
 
     let amount_atomic = parse_drk_amount_atomic(amount_str)?;
     if policy.max_send_atomic <= 0 || amount_atomic > policy.max_send_atomic {
@@ -300,6 +315,16 @@ mod tests {
         assert_eq!(format_atomic_drk(1), "0.00000001");
         assert_eq!(format_atomic_drk(-150_000_000), "-1.5");
         assert!(!format_atomic_drk(i64::MIN).is_empty());
+
+        assert_eq!(format_u64_atomic_drk(0), "0");
+        assert_eq!(format_u64_atomic_drk(1), "0.00000001");
+        assert_eq!(format_u64_atomic_drk(5_420_000), "0.0542");
+        assert_eq!(format_u64_atomic_drk(100_000_000), "1");
+        assert_eq!(
+            format_u64_atomic_drk(i64::MAX as u64 + 1),
+            "92233720368.54775808"
+        );
+        assert_eq!(format_u64_atomic_drk(u64::MAX), "184467440737.09551615");
     }
 
     #[test]

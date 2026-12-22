@@ -1,11 +1,14 @@
 //! Runtime backend trait and live `blackhawk` implementation for `blackhawk-mcp`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use blackhawk::lightwallet_client::{
-    proto_major_mismatch, set_default_socks5_proxy, validate_compact_block, LightwalletClient,
-    CLIENT_PROTO_VERSION,
+    proto_major_mismatch, set_default_socks5_proxy, validate_compact_block, LightCompactBlock,
+    LightServerInfo, LightwalletClient, CLIENT_PROTO_VERSION,
 };
 use blackhawk::transactions::SCHEDULE_TRANSFER_FEE_ATOMIC;
 use blackhawk::{stop_arti_proxy, DarkfiWalletHandle, DrkBootstrapConfig};
@@ -13,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{validate_chain_name_for_network, validate_endpoint_and_pins, McpConfig};
 use crate::policy::{
-    check_fee_covered, check_spend_allowed, check_synced_for_onchain_op, decode_tx_hash_hex,
-    format_atomic_drk, SpendSyncCheck, MAX_TX_LIST_LIMIT,
+    check_fee_covered, check_spend_allowed, check_spend_capability, check_synced_for_onchain_op,
+    decode_tx_hash_hex, format_atomic_drk, format_u64_atomic_drk, SpendSyncCheck,
+    MAX_TX_LIST_LIMIT,
 };
 
 /// Non-secret summary of the active `blackhawk-mcp` runtime configuration.
@@ -519,6 +523,312 @@ pub trait DarkfiBackend {
     fn shutdown(&self) {}
 }
 
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` has no preconditions and returns the caller's effective UID.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_private_dir_metadata(
+    path: &Path,
+    is_symlink: bool,
+    is_dir: bool,
+    uid: u32,
+    expected_uid: u32,
+    mode: u32,
+) -> Result<(), String> {
+    if is_symlink {
+        return Err(format!(
+            "refusing symlink as private Tor cache directory: {}",
+            path.display()
+        ));
+    }
+    if !is_dir {
+        return Err(format!(
+            "Tor cache path is not a directory: {}",
+            path.display()
+        ));
+    }
+    if uid != expected_uid {
+        return Err(format!(
+            "refusing Tor cache directory {} owned by uid {uid} (expected {expected_uid})",
+            path.display()
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "refusing group/other-writable Tor cache directory {} (mode {:04o})",
+            path.display(),
+            mode & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// What to do with an owned Tor cache directory other users can read or enter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LooseMode {
+    /// A path the operator named: refuse it, never change its permissions.
+    Refuse,
+    /// A directory this program manages: tighten it to `0o700`.
+    Tighten,
+}
+
+fn verify_private_tor_dir(path: &Path, loose: LooseMode) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "failed to inspect Tor cache directory {}: {e}",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.mode();
+        validate_private_dir_metadata(
+            path,
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+            meta.uid(),
+            current_euid(),
+            mode,
+        )?;
+        if mode & 0o077 != 0 {
+            if loose == LooseMode::Refuse {
+                return Err(format!(
+                    "refusing Tor cache directory {} with mode {:04o}: other users can access it. \
+                     Run `chmod 700` on it, or choose a directory used only for this cache",
+                    path.display(),
+                    mode & 0o7777
+                ));
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    format!(
+                        "failed to tighten Tor cache directory {} permissions to 0700: {e}",
+                        path.display()
+                    )
+                },
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = loose;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink as private Tor cache directory: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Tor cache path is not a directory: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path, loose: LooseMode) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => verify_private_tor_dir(path, loose),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(path) {
+                Ok(()) => verify_private_tor_dir(path, loose),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    verify_private_tor_dir(path, loose)
+                }
+                Err(e) => Err(format!(
+                    "failed to create private Tor cache directory {}: {e}",
+                    path.display()
+                )),
+            }
+        }
+        Err(err) => Err(format!(
+            "failed to inspect Tor cache directory {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn create_unique_ephemeral_tor_dir(base: &Path) -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        let a = h1.finish();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        let b = h2.finish();
+        let candidate = base.join(format!("blackhawk-mcp-tor-{pid}-{a:016x}{b:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                // Bind a private lock sentinel using `create_new` inside the freshly
+                // created 0o700 directory so the directory cannot have been pre-planted.
+                let sentinel = candidate.join(".owner");
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(&sentinel).map_err(|e| {
+                    format!(
+                        "failed to initialize private Tor cache sentinel {}: {e}",
+                        sentinel.display()
+                    )
+                })?;
+                verify_private_tor_dir(&candidate, LooseMode::Tighten)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create unique private Tor cache directory in {}: {e}",
+                    base.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted attempts to create a unique private Tor cache directory in {}",
+        base.display()
+    ))
+}
+
+/// Resolve and prepare the walletless Tor cache directory.
+///
+/// Order of precedence:
+/// 1. Explicit `--tor-cache-dir` / `DARKFI_TOR_CACHE_DIR`
+/// 2. `$XDG_STATE_HOME/blackhawk-mcp/tor`
+/// 3. `$HOME/.local/state/blackhawk-mcp/tor`
+/// 4. Unique private `0o700` directory under `fallback_base` (never shared `/tmp/blackhawk-mcp-tor-cache`)
+///
+/// Returns `(dir_path, is_ephemeral_fallback)`.
+pub(crate) fn resolve_tor_cache_dir_with_env(
+    configured: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<String>,
+    fallback_base: &Path,
+) -> Result<(PathBuf, bool), String> {
+    if let Some(dir) = configured {
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create Tor cache parent directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        ensure_private_dir(dir, LooseMode::Refuse)?;
+        return Ok((dir.to_path_buf(), false));
+    }
+
+    let state_root = env_get("XDG_STATE_HOME")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env_get("HOME")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("state"))
+        });
+
+    if let Some(root) = state_root {
+        std::fs::create_dir_all(&root).map_err(|e| {
+            format!(
+                "failed to create user state directory {}: {e}",
+                root.display()
+            )
+        })?;
+        let app_dir = root.join("blackhawk-mcp");
+        ensure_private_dir(&app_dir, LooseMode::Tighten)?;
+        let tor_dir = app_dir.join("tor");
+        ensure_private_dir(&tor_dir, LooseMode::Tighten)?;
+        return Ok((tor_dir, false));
+    }
+
+    let unique = create_unique_ephemeral_tor_dir(fallback_base)?;
+    Ok((unique, true))
+}
+
+/// Run `start`, removing `ephemeral_dir` when it fails so a failed Tor start
+/// leaves nothing behind in the shared temporary directory.
+fn start_or_remove_dir<E: std::fmt::Display>(
+    ephemeral_dir: Option<&Path>,
+    start: impl FnOnce() -> Result<(), E>,
+) -> Result<(), String> {
+    start().map_err(|e| {
+        if let Some(dir) = ephemeral_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        format!("failed to start Arti Tor proxy: {e}")
+    })
+}
+
+/// Validate a compact block fetched for `requested_height` and summarize it for MCP output.
+pub fn summarize_compact_block(
+    requested_height: u32,
+    block: &LightCompactBlock,
+) -> Result<CompactBlockSummaryDto, String> {
+    validate_compact_block(block)?;
+    if block.height != requested_height {
+        return Err(format!(
+            "GetBlock height mismatch: requested {requested_height}, got {}",
+            block.height
+        ));
+    }
+    let mut total_outputs = 0usize;
+    let mut total_nullifiers = 0usize;
+    let mut txs = Vec::with_capacity(block.txs.len());
+    for tx in &block.txs {
+        total_outputs = total_outputs.saturating_add(tx.outputs.len());
+        total_nullifiers = total_nullifiers.saturating_add(tx.nullifiers.len());
+        txs.push(CompactTxSummaryDto {
+            tx_hash: hex::encode(&tx.tx_hash),
+            output_count: tx.outputs.len(),
+            nullifier_count: tx.nullifiers.len(),
+            fee_atomic: tx.fee,
+            fee_drk: format_u64_atomic_drk(tx.fee),
+        });
+    }
+    Ok(CompactBlockSummaryDto {
+        height: block.height,
+        hash: hex::encode(&block.hash),
+        prev_hash: hex::encode(&block.prev_hash),
+        timestamp: block.timestamp,
+        tx_count: txs.len(),
+        total_outputs,
+        total_nullifiers,
+        txs,
+    })
+}
+
 /// Live backend backed by `blackhawk::lightwallet_client::LightwalletClient`
 /// and optional `blackhawk::DarkfiWalletHandle`.
 pub struct LiveDarkfiBackend {
@@ -528,6 +838,8 @@ pub struct LiveDarkfiBackend {
     client: LightwalletClient,
     wallet: Mutex<Option<DarkfiWalletHandle>>,
     walletless_tor_started: AtomicBool,
+    ephemeral_tor_cache_dir: Mutex<Option<PathBuf>>,
+    server_verified: AtomicBool,
 }
 
 impl LiveDarkfiBackend {
@@ -540,13 +852,14 @@ impl LiveDarkfiBackend {
         blackhawk::lightwallet_client::remember_tls_pins(&config.lightwallet_url, &config.tls_pins);
 
         let mut walletless_tor_started = false;
+        let mut ephemeral_tor_cache_dir = None;
         let strict_omr_only = config
             .wallet
             .as_ref()
             .map(|w| w.strict_omr_only)
             .unwrap_or(false);
 
-        let handle = if let Some(w) = config.wallet.take() {
+        let handle = if let Some(mut w) = config.wallet.take() {
             std::fs::create_dir_all(&w.cache_path).map_err(|e| {
                 format!(
                     "failed to create wallet cache directory {}: {e}",
@@ -562,31 +875,43 @@ impl LiveDarkfiBackend {
                 })?;
             }
 
+            let tls_pin_bytes = if config.tls_pins.is_empty() {
+                None
+            } else {
+                Some(
+                    config
+                        .tls_pins
+                        .iter()
+                        .flat_map(|p| p.iter().copied())
+                        .collect(),
+                )
+            };
+            let wallet_db_path = w.wallet_db_path.to_string_lossy().into_owned();
+            let cache_path = w.cache_path.to_string_lossy().into_owned();
+            let birthday_height = w.birthday_height;
+            let strict_omr = w.strict_omr_only;
+            // Move secret buffers out of `WalletConfig` directly into `DrkBootstrapConfig`
+            // (which `DarkfiWalletHandle::new` wraps in `ZeroizeConfigGuard`) so no extra
+            // heap copies of the mnemonic or passphrase are created.
+            let mnemonic = std::mem::take(&mut *w.mnemonic);
+            let wallet_pass = std::mem::take(&mut *w.wallet_pass);
+            drop(w);
+
             let bootstrap = DrkBootstrapConfig {
                 network: config.network.clone(),
-                mnemonic: w.mnemonic.to_vec(),
-                wallet_db_path: w.wallet_db_path.to_string_lossy().into_owned(),
-                cache_path: w.cache_path.to_string_lossy().into_owned(),
-                wallet_pass: w.wallet_pass.to_string(),
+                mnemonic,
+                wallet_db_path,
+                cache_path,
+                wallet_pass,
                 lightwallet_server_url: config.lightwallet_url.clone(),
-                birthday_height: w.birthday_height,
-                lightwallet_tls_pin_sha256: if config.tls_pins.is_empty() {
-                    None
-                } else {
-                    Some(
-                        config
-                            .tls_pins
-                            .iter()
-                            .flat_map(|p| p.iter().copied())
-                            .collect(),
-                    )
-                },
+                birthday_height,
+                lightwallet_tls_pin_sha256: tls_pin_bytes,
                 use_tor: config.use_tor,
                 tor_socks_port: config.tor_socks_port,
                 use_nym: false,
                 nym_socks_port: 1080,
                 darkfid_rpc_url: None,
-                strict_omr_only: w.strict_omr_only,
+                strict_omr_only: strict_omr,
             };
 
             let opened = DarkfiWalletHandle::new(bootstrap)
@@ -598,20 +923,19 @@ impl LiveDarkfiBackend {
                     .map_err(|e| format!("invalid lightwallet URL: {e}"))?;
                 let host = parsed.host_str().unwrap_or_default();
                 if !blackhawk::lightwallet_client::is_loopback_host(host) {
-                    let tor_dir = match &config.tor_cache_dir {
-                        Some(d) => d.clone(),
-                        None => std::env::temp_dir().join("blackhawk-mcp-tor-cache"),
-                    };
-                    std::fs::create_dir_all(&tor_dir).map_err(|e| {
-                        format!(
-                            "failed to create Tor cache directory {}: {e}",
-                            tor_dir.display()
-                        )
-                    })?;
+                    let (tor_dir, is_ephemeral) = resolve_tor_cache_dir_with_env(
+                        config.tor_cache_dir.as_deref(),
+                        |k| std::env::var(k).ok(),
+                        &std::env::temp_dir(),
+                    )?;
+                    if is_ephemeral {
+                        ephemeral_tor_cache_dir = Some(tor_dir.clone());
+                    }
                     blackhawk::set_network_storage_dir(tor_dir.to_string_lossy().into_owned());
                     let socks_listen = format!("127.0.0.1:{}", config.tor_socks_port);
-                    blackhawk::start_arti_proxy(socks_listen)
-                        .map_err(|e| format!("failed to start Arti Tor proxy: {e}"))?;
+                    start_or_remove_dir(ephemeral_tor_cache_dir.as_deref(), || {
+                        blackhawk::start_arti_proxy(socks_listen).map(|_newly_started| ())
+                    })?;
                     set_default_socks5_proxy(Some((
                         "127.0.0.1".to_string(),
                         config.tor_socks_port,
@@ -648,7 +972,41 @@ impl LiveDarkfiBackend {
             client,
             wallet: Mutex::new(handle),
             walletless_tor_started: AtomicBool::new(walletless_tor_started),
+            ephemeral_tor_cache_dir: Mutex::new(ephemeral_tor_cache_dir),
+            server_verified: AtomicBool::new(false),
         })
+    }
+
+    fn verify_light_info(&self, info: &LightServerInfo) -> Result<(), String> {
+        if info.proto_version_mismatch
+            || proto_major_mismatch(&info.proto_version, CLIENT_PROTO_VERSION)
+        {
+            return Err(format!(
+                "lightwalletd proto_version `{}` is incompatible with client `{CLIENT_PROTO_VERSION}` (hard stop)",
+                info.proto_version
+            ));
+        }
+        validate_chain_name_for_network(&self.network, &info.chain_name)?;
+        self.server_verified.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Check the server's `proto_version` and `chain_name` once per process,
+    /// with or without a wallet. Wallet sync also accepts a localnet server for
+    /// a testnet wallet, so it does not replace this check.
+    pub(crate) fn ensure_server_verified_with(
+        &self,
+        fetch_info: impl FnOnce() -> Result<LightServerInfo, String>,
+    ) -> Result<(), String> {
+        if self.server_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let info = fetch_info()?;
+        self.verify_light_info(&info)
+    }
+
+    fn ensure_server_verified(&self) -> Result<(), String> {
+        self.ensure_server_verified_with(|| smol::block_on(self.client.get_light_info()))
     }
 
     fn with_wallet<T>(
@@ -667,6 +1025,7 @@ impl LiveDarkfiBackend {
     }
 
     fn check_wallet_ready_and_fee(&self, handle: &DarkfiWalletHandle) -> Result<(), String> {
+        self.ensure_server_verified()?;
         let light = handle.light_sync_snapshot();
         let snap = handle.sync_snapshot().map_err(|e| e.to_string())?;
         let sync_check = SpendSyncCheck {
@@ -696,15 +1055,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
 
     fn network_info(&self) -> Result<NetworkInfoDto, String> {
         let info = smol::block_on(self.client.get_light_info())?;
-        if info.proto_version_mismatch
-            || proto_major_mismatch(&info.proto_version, CLIENT_PROTO_VERSION)
-        {
-            return Err(format!(
-                "lightwalletd proto_version `{}` is incompatible with client `{CLIENT_PROTO_VERSION}` (hard stop)",
-                info.proto_version
-            ));
-        }
-        validate_chain_name_for_network(&self.network, &info.chain_name)?;
+        self.verify_light_info(&info)?;
         Ok(NetworkInfoDto {
             server_version: info.server_version,
             proto_version: info.proto_version,
@@ -721,6 +1072,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
     }
 
     fn chain_tip(&self) -> Result<ChainTipDto, String> {
+        self.ensure_server_verified()?;
         let tip = smol::block_on(self.client.get_chain_tip())?;
         Ok(ChainTipDto {
             height: tip.height,
@@ -731,6 +1083,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
     }
 
     fn omr_capabilities(&self) -> Result<OmrCapabilitiesDto, String> {
+        self.ensure_server_verified()?;
         let caps = smol::block_on(self.client.get_omr_capabilities())?;
         Ok(OmrCapabilitiesDto {
             enabled: caps.enabled,
@@ -741,37 +1094,14 @@ impl DarkfiBackend for LiveDarkfiBackend {
     }
 
     fn get_block(&self, height: u32) -> Result<CompactBlockSummaryDto, String> {
+        self.ensure_server_verified()?;
         let block = smol::block_on(self.client.get_block(height))?;
-        validate_compact_block(&block)?;
-        let mut total_outputs = 0usize;
-        let mut total_nullifiers = 0usize;
-        let mut txs = Vec::with_capacity(block.txs.len());
-        for tx in &block.txs {
-            total_outputs = total_outputs.saturating_add(tx.outputs.len());
-            total_nullifiers = total_nullifiers.saturating_add(tx.nullifiers.len());
-            let fee_i64 = i64::try_from(tx.fee).unwrap_or(i64::MAX);
-            txs.push(CompactTxSummaryDto {
-                tx_hash: hex::encode(&tx.tx_hash),
-                output_count: tx.outputs.len(),
-                nullifier_count: tx.nullifiers.len(),
-                fee_atomic: tx.fee,
-                fee_drk: format_atomic_drk(fee_i64),
-            });
-        }
-        Ok(CompactBlockSummaryDto {
-            height: block.height,
-            hash: hex::encode(&block.hash),
-            prev_hash: hex::encode(&block.prev_hash),
-            timestamp: block.timestamp,
-            tx_count: txs.len(),
-            total_outputs,
-            total_nullifiers,
-            txs,
-        })
+        summarize_compact_block(height, &block)
     }
 
     fn check_transaction(&self, tx_hash_hex: &str) -> Result<TransactionCheckDto, String> {
         let hash_bytes = decode_tx_hash_hex(tx_hash_hex)?;
+        self.ensure_server_verified()?;
         let found = smol::block_on(self.client.get_transaction(&hash_bytes))?;
         Ok(TransactionCheckDto {
             tx_hash: hex::encode(hash_bytes),
@@ -781,6 +1111,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
     }
 
     fn get_tree_state(&self, height: u32) -> Result<TreeStateSummaryDto, String> {
+        self.ensure_server_verified()?;
         let ts = smol::block_on(self.client.get_authenticated_tree_state(height))?;
         Ok(TreeStateSummaryDto {
             height: ts.height,
@@ -796,6 +1127,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         if trimmed.is_empty() {
             return Err("contract_id must not be empty".to_string());
         }
+        self.ensure_server_verified()?;
         let entries = smol::block_on(self.client.lookup_zkas(trimmed))?;
         Ok(entries
             .into_iter()
@@ -928,13 +1260,15 @@ impl DarkfiBackend for LiveDarkfiBackend {
         token_id: Option<&str>,
         payment_memo: Option<&str>,
     ) -> Result<TransferResultDto, String> {
+        let normalized_token = token_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        check_spend_capability(&self.spend_policy, normalized_token.as_deref())?;
         self.with_wallet(|handle| {
+            self.ensure_server_verified()?;
             let recipient_trimmed = recipient.trim();
             let amount_trimmed = amount.trim();
-            let normalized_token = token_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
             let normalized_memo = payment_memo
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1237,16 +1571,18 @@ impl DarkfiBackend for LiveDarkfiBackend {
                     .to_string(),
             );
         }
+        let normalized_token = token_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        check_spend_capability(&self.spend_policy, normalized_token.as_deref())?;
         let dao_trimmed = dao_name.trim();
         let amount_trimmed = amount.trim();
         if dao_trimmed.is_empty() {
             return Err("dao_name must not be empty".to_string());
         }
-        let normalized_token = token_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         self.with_wallet(|handle| {
+            self.ensure_server_verified()?;
             let light = handle.light_sync_snapshot();
             let snap = handle.sync_snapshot().map_err(|e| e.to_string())?;
             let sync_check = SpendSyncCheck {
@@ -1402,5 +1738,279 @@ impl DarkfiBackend for LiveDarkfiBackend {
             set_default_socks5_proxy(None);
             stop_arti_proxy();
         }
+        if let Ok(mut guard) = self.ephemeral_tor_cache_dir.lock() {
+            if let Some(dir) = guard.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use blackhawk::lightwallet_client::{
+        LightCompactBlock, LightCompactTx, LightServerInfo, CLIENT_PROTO_VERSION,
+    };
+
+    use super::*;
+    use crate::config::{McpConfig, DEFAULT_LOCALNET_URL};
+    use crate::policy::SpendPolicy;
+
+    #[test]
+    fn tor_cache_dir_defaults_to_private_per_user_or_unique_ephemeral() {
+        let xdg_root = tempfile::tempdir().unwrap();
+        let fallback_root = tempfile::tempdir().unwrap();
+
+        // 1. $XDG_STATE_HOME/blackhawk-mcp/tor
+        let (xdg_dir, is_eph) = resolve_tor_cache_dir_with_env(
+            None,
+            |k| {
+                if k == "XDG_STATE_HOME" {
+                    Some(xdg_root.path().to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            },
+            fallback_root.path(),
+        )
+        .unwrap();
+        assert!(!is_eph);
+        assert_eq!(xdg_dir, xdg_root.path().join("blackhawk-mcp").join("tor"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::symlink_metadata(&xdg_dir).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // 2. $HOME/.local/state/blackhawk-mcp/tor
+        let home_root = tempfile::tempdir().unwrap();
+        let (home_dir, is_eph) = resolve_tor_cache_dir_with_env(
+            None,
+            |k| {
+                if k == "HOME" {
+                    Some(home_root.path().to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            },
+            fallback_root.path(),
+        )
+        .unwrap();
+        assert!(!is_eph);
+        assert_eq!(
+            home_dir,
+            home_root
+                .path()
+                .join(".local")
+                .join("state")
+                .join("blackhawk-mcp")
+                .join("tor")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::symlink_metadata(&home_dir).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // 3. Fallback creates distinct private 0o700 dirs, never shared /tmp/blackhawk-mcp-tor-cache.
+        let (eph_a, is_eph_a) =
+            resolve_tor_cache_dir_with_env(None, |_| None, fallback_root.path()).unwrap();
+        let (eph_b, is_eph_b) =
+            resolve_tor_cache_dir_with_env(None, |_| None, fallback_root.path()).unwrap();
+        assert!(is_eph_a && is_eph_b);
+        assert_ne!(eph_a, eph_b);
+        assert_ne!(
+            eph_a.file_name().and_then(|s| s.to_str()),
+            Some("blackhawk-mcp-tor-cache")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&eph_a).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tor_cache_dir_rejects_symlink_group_writable_and_non_owner() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let real_target = root.path().join("real");
+        std::fs::create_dir(&real_target).unwrap();
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlink as explicit or default tor dir must fail closed.
+        let link_path = root.path().join("tor-link");
+        symlink(&real_target, &link_path).unwrap();
+        let err =
+            resolve_tor_cache_dir_with_env(Some(&link_path), |_| None, root.path()).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        // Group-writable directory must fail closed.
+        let group_writable = root.path().join("group-writable");
+        std::fs::create_dir(&group_writable).unwrap();
+        std::fs::set_permissions(&group_writable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let err = resolve_tor_cache_dir_with_env(Some(&group_writable), |_| None, root.path())
+            .unwrap_err();
+        assert!(err.contains("writable"), "{err}");
+
+        // An explicit directory others can read is refused and left as it was.
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = resolve_tor_cache_dir_with_env(Some(&shared), |_| None, root.path()).unwrap_err();
+        assert!(err.contains("chmod 700"), "{err}");
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an operator's directory must not be changed");
+
+        // A missing explicit directory is created private and accepted.
+        let created = root.path().join("nested").join("created");
+        let (dir, is_eph) =
+            resolve_tor_cache_dir_with_env(Some(&created), |_| None, root.path()).unwrap();
+        assert!(!is_eph);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // World-writable directory must fail closed.
+        let world_writable = root.path().join("world-writable");
+        std::fs::create_dir(&world_writable).unwrap();
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o702)).unwrap();
+        let err = resolve_tor_cache_dir_with_env(Some(&world_writable), |_| None, root.path())
+            .unwrap_err();
+        assert!(err.contains("writable"), "{err}");
+
+        // Non-owner metadata check fails closed.
+        let err = validate_private_dir_metadata(&real_target, false, true, 1000, 1001, 0o040700)
+            .unwrap_err();
+        assert!(err.contains("owned by uid"), "{err}");
+    }
+
+    #[test]
+    fn failed_tor_start_removes_only_the_ephemeral_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let (ephemeral, is_eph) =
+            resolve_tor_cache_dir_with_env(None, |_| None, root.path()).unwrap();
+        assert!(is_eph);
+
+        start_or_remove_dir(Some(&ephemeral), || Ok::<(), String>(())).unwrap();
+        assert!(ephemeral.is_dir(), "a successful start keeps the directory");
+
+        let err = start_or_remove_dir(Some(&ephemeral), || Err("no bootstrap")).unwrap_err();
+        assert!(err.contains("no bootstrap"), "{err}");
+        assert!(!ephemeral.exists(), "a failed start must not leak it");
+
+        let kept = root.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        start_or_remove_dir(None, || Err("no bootstrap")).unwrap_err();
+        assert!(kept.is_dir());
+    }
+
+    #[test]
+    fn summarize_compact_block_checks_height_and_formats_u64_max_fee() {
+        let block = LightCompactBlock {
+            height: 42,
+            hash: vec![0xAA; 32],
+            prev_hash: vec![0xBB; 32],
+            timestamp: 1_766_000_000,
+            txs: vec![LightCompactTx {
+                tx_hash: vec![0xCC; 32],
+                outputs: Vec::new(),
+                nullifiers: Vec::new(),
+                fee: u64::MAX,
+            }],
+        };
+        let err = summarize_compact_block(43, &block).unwrap_err();
+        assert!(err.contains("height mismatch"), "{err}");
+
+        let ok = summarize_compact_block(42, &block).unwrap();
+        assert_eq!(ok.height, 42);
+        assert_eq!(ok.txs[0].fee_atomic, u64::MAX);
+        assert_eq!(ok.txs[0].fee_drk, "184467440737.09551615");
+    }
+
+    #[test]
+    fn server_verification_rejects_mismatches_and_caches_success() {
+        check_server_verification(false);
+    }
+
+    /// A configured wallet must not switch the server check off.
+    #[test]
+    fn server_verification_also_runs_with_a_wallet_configured() {
+        check_server_verification(true);
+    }
+
+    fn check_server_verification(wallet_configured: bool) {
+        let mut backend = LiveDarkfiBackend::new(McpConfig {
+            network: "localnet".to_string(),
+            lightwallet_url: DEFAULT_LOCALNET_URL.to_string(),
+            tls_pins: Vec::new(),
+            use_tor: false,
+            tor_socks_port: 9050,
+            tor_cache_dir: None,
+            wallet: None,
+            spend_policy: SpendPolicy::default(),
+        })
+        .unwrap();
+        backend.summary.wallet_configured = wallet_configured;
+
+        let make_info = |chain_name: &str, proto_version: &str| LightServerInfo {
+            server_version: "0.3.23".into(),
+            chain_name: chain_name.into(),
+            chain_tip_height: 100,
+            block_target: 30,
+            omr_supported: true,
+            best_block_hash: vec![0u8; 32],
+            backend_version: "0.5.0".into(),
+            proto_version: proto_version.into(),
+            proto_version_mismatch: false,
+            tip_fetched_unix: 1_766_000_000,
+        };
+
+        // Wrong chain_name rejected and NOT cached.
+        let calls = AtomicUsize::new(0);
+        let err = backend
+            .ensure_server_verified_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_info("darkfi-testnet", CLIENT_PROTO_VERSION))
+            })
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Wrong proto major version rejected and NOT cached.
+        let err = backend
+            .ensure_server_verified_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_info("darkfi-localnet", "2.2.0"))
+            })
+            .unwrap_err();
+        assert!(err.contains("incompatible"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Matching localnet + proto 3.0.0 succeeds and caches verification.
+        backend
+            .ensure_server_verified_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_info("darkfi-localnet", CLIENT_PROTO_VERSION))
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Subsequent queries reuse cached result without another GetLightInfo RPC.
+        backend
+            .ensure_server_verified_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("should not be called once verified".into())
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

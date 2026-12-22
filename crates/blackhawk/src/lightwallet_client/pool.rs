@@ -61,8 +61,15 @@ impl SlidingWindowLimiter {
     }
 }
 
-/// Raise tonic's 4 MiB default for UnifOMR v2 detection-key uploads (~30 MiB each).
-pub(super) const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
+/// Default per-message gRPC decode/encode cap (16 MiB). Covers every non-PIR
+/// unary response and streamed frame (`CompactBlock`, `TreeState`,
+/// `OmrDigestResponse`, `ZkasResponse`, `RawTransaction`) while bounding
+/// pre-validation allocation from a hostile peer.
+pub(super) const MAX_GRPC_DECODING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Outbound gRPC encoding cap (160 MiB) reserved for `RegisterDetectionKey`
+/// UnifOMR v2 detection-key uploads (~30 MiB per key).
+pub(super) const MAX_GRPC_ENCODING_BYTES: usize = 160 * 1024 * 1024;
 
 pub(super) type LwdGrpcClient =
     lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient<
@@ -71,8 +78,8 @@ pub(super) type LwdGrpcClient =
 
 pub(super) fn lwd_client(channel: tonic::transport::Channel) -> LwdGrpcClient {
     lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::new(channel)
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_decoding_message_size(MAX_GRPC_DECODING_BYTES)
+        .max_encoding_message_size(MAX_GRPC_DECODING_BYTES)
 }
 
 /// Process-wide default SOCKS5 proxy for **remote** lightwalletd traffic.

@@ -176,6 +176,10 @@ pub(crate) struct TurnClient {
     /// generation they were signed with, so a `438 Stale Nonce` is retried
     /// only when we now hold a newer nonce than the request carried.
     nonce_gen: u64,
+    /// Nonce generation used when building the currently outstanding Allocate.
+    allocate_nonce_gen: u64,
+    /// Whether the outstanding Allocate was signed with our credentials.
+    allocate_signed: bool,
     /// The outstanding Refresh and its nonce generation.
     refresh_txn: Option<([u8; 12], u64)>,
     permitted_peers: HashSet<SocketAddr>,
@@ -289,6 +293,8 @@ impl TurnClient {
             last_allocate_tx: None,
             last_refresh_tx: None,
             nonce_gen: 0,
+            allocate_nonce_gen: 0,
+            allocate_signed: false,
             refresh_txn: None,
             permitted_peers: HashSet::new(),
             permission_txns: VecDeque::new(),
@@ -423,17 +429,21 @@ impl TurnClient {
         self.finalize_stun(MSG_CREATE_PERM_REQ, txn, attrs, true)
     }
 
-    pub(crate) fn wrap_send_indication(&self, peer: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn wrap_send_indication(&self, peer: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let mut attrs = Vec::new();
         let mut txn = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn);
-        push_attr(
+        if !push_attr(
             &mut attrs,
             ATTR_XOR_PEER_ADDRESS,
             &encode_xor_addr(peer, &txn),
-        );
-        push_attr(&mut attrs, ATTR_DATA, payload);
-        build_stun_packet(MSG_SEND_INDICATION, txn, &attrs, None, false)
+        ) {
+            return None;
+        }
+        if !push_attr(&mut attrs, ATTR_DATA, payload) {
+            return None;
+        }
+        try_build_stun_packet(MSG_SEND_INDICATION, txn, &attrs, None, false)
     }
 
     /// Inspect an inbound packet from `server_addr`.
@@ -484,8 +494,17 @@ impl TurnClient {
             }
             MSG_ALLOCATE_ERR => {
                 self.take_realm_nonce(&attrs);
-                if matches!(error_code(&attrs), Some(ERR_UNAUTHORIZED | ERR_STALE_NONCE)) {
-                    // Retry promptly on next poll with realm+nonce.
+                let retry = match error_code(&attrs) {
+                    // The challenge to our first, unsigned request. A 401 to a
+                    // signed one means the credentials are wrong: a server that
+                    // sends a fresh nonce each time must not make us spin.
+                    Some(ERR_UNAUTHORIZED) => !self.allocate_signed,
+                    Some(ERR_STALE_NONCE) => true,
+                    _ => false,
+                };
+                if retry && self.nonce_gen > self.allocate_nonce_gen {
+                    // Retry promptly on next poll only when the server supplied
+                    // a newer nonce; repeating the same nonce must not spin.
                     self.last_allocate_tx = None;
                 }
                 Some(Err(false))
@@ -539,6 +558,8 @@ impl TurnClient {
 
     fn build_allocate_packet(&mut self) -> Vec<u8> {
         rand::thread_rng().fill_bytes(&mut self.txn_id);
+        self.allocate_nonce_gen = self.nonce_gen;
+        self.allocate_signed = self.nonce.is_some() && self.auth_key().is_some();
         let mut attrs = Vec::new();
         push_attr(&mut attrs, ATTR_REQUESTED_TRANSPORT, &TRANSPORT_UDP_BYTES);
         self.finalize_stun(MSG_ALLOCATE_REQ, self.txn_id, attrs, true)
@@ -609,11 +630,13 @@ impl TurnClient {
         include_auth: bool,
     ) -> Vec<u8> {
         let auth_key = match (&self.realm, &self.nonce, self.auth_key()) {
-            (Some(realm), Some(nonce), Some(key)) if include_auth => {
-                push_attr(&mut attrs, ATTR_USERNAME, self.username.as_bytes());
-                push_attr(&mut attrs, ATTR_REALM, realm.as_bytes());
-                push_attr(&mut attrs, ATTR_NONCE, nonce.as_bytes());
-                Some(key)
+            (Some(realm), Some(nonce), Some(key))
+                if include_auth && self.username.len() <= MAX_REALM_NONCE_BYTES =>
+            {
+                let pushed = push_attr(&mut attrs, ATTR_USERNAME, self.username.as_bytes())
+                    && push_attr(&mut attrs, ATTR_REALM, realm.as_bytes())
+                    && push_attr(&mut attrs, ATTR_NONCE, nonce.as_bytes());
+                pushed.then_some(key)
             }
             _ => None,
         };
@@ -744,12 +767,57 @@ pub(crate) fn is_stun_packet(packet: &[u8]) -> bool {
         && u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]) == STUN_MAGIC_COOKIE
 }
 
-fn push_attr(buf: &mut Vec<u8>, attr_type: u16, value: &[u8]) {
+fn push_attr(buf: &mut Vec<u8>, attr_type: u16, value: &[u8]) -> bool {
+    let Ok(len) = u16::try_from(value.len()) else {
+        return false;
+    };
     buf.extend_from_slice(&attr_type.to_be_bytes());
-    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(value);
     let pad = (4 - (value.len() % 4)) % 4;
     buf.resize(buf.len() + pad, 0);
+    true
+}
+
+fn try_build_stun_packet(
+    msg_type: u16,
+    txn_id: [u8; 12],
+    attrs: &[u8],
+    integrity_key: Option<&[u8; 16]>,
+    fingerprint: bool,
+) -> Option<Vec<u8>> {
+    let mi_extra = if integrity_key.is_some() { 24 } else { 0 };
+    let fp_extra = if fingerprint { 8 } else { 0 };
+    let total_body = attrs.len().checked_add(mi_extra)?.checked_add(fp_extra)?;
+    u16::try_from(total_body).ok()?;
+    let initial_len = u16::try_from(attrs.len()).ok()?;
+
+    let mut pkt = Vec::with_capacity(STUN_HEADER_LEN + total_body);
+    pkt.extend_from_slice(&msg_type.to_be_bytes());
+    pkt.extend_from_slice(&initial_len.to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(&txn_id);
+    pkt.extend_from_slice(attrs);
+
+    if let Some(key) = integrity_key {
+        let len_with_mi = u16::try_from(pkt.len() - STUN_HEADER_LEN + 24).ok()?;
+        pkt[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
+        let mac = hmac_sha1(key, &pkt);
+        if !push_attr(&mut pkt, ATTR_MESSAGE_INTEGRITY, &mac) {
+            return None;
+        }
+    }
+
+    if fingerprint {
+        let len_with_fp = u16::try_from(pkt.len() - STUN_HEADER_LEN + 8).ok()?;
+        pkt[2..4].copy_from_slice(&len_with_fp.to_be_bytes());
+        let crc = crc32(&pkt) ^ 0x5354_554E;
+        if !push_attr(&mut pkt, ATTR_FINGERPRINT, &crc.to_be_bytes()) {
+            return None;
+        }
+    }
+
+    Some(pkt)
 }
 
 fn build_stun_packet(
@@ -759,28 +827,7 @@ fn build_stun_packet(
     integrity_key: Option<&[u8; 16]>,
     fingerprint: bool,
 ) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(STUN_HEADER_LEN + attrs.len() + 32);
-    pkt.extend_from_slice(&msg_type.to_be_bytes());
-    pkt.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
-    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-    pkt.extend_from_slice(&txn_id);
-    pkt.extend_from_slice(attrs);
-
-    if let Some(key) = integrity_key {
-        let len_with_mi = (pkt.len() - STUN_HEADER_LEN + 24) as u16;
-        pkt[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
-        let mac = hmac_sha1(key, &pkt);
-        push_attr(&mut pkt, ATTR_MESSAGE_INTEGRITY, &mac);
-    }
-
-    if fingerprint {
-        let len_with_fp = (pkt.len() - STUN_HEADER_LEN + 8) as u16;
-        pkt[2..4].copy_from_slice(&len_with_fp.to_be_bytes());
-        let crc = crc32(&pkt) ^ 0x5354_554E;
-        push_attr(&mut pkt, ATTR_FINGERPRINT, &crc.to_be_bytes());
-    }
-
-    pkt
+    try_build_stun_packet(msg_type, txn_id, attrs, integrity_key, fingerprint).unwrap_or_default()
 }
 
 fn parse_attrs(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {
@@ -1236,7 +1283,9 @@ mod tests {
     fn turn_send_and_data_indication_roundtrip() {
         let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
         let client = test_client(Some("203.0.113.10:60000".parse().unwrap()));
-        let mut ind = client.wrap_send_indication(peer, b"hello-dtls");
+        let mut ind = client
+            .wrap_send_indication(peer, b"hello-dtls")
+            .expect("valid send indication");
         // Rewrite Send Indication msg type (0x0016) to Data Indication (0x0017) as relay does.
         ind[0..2].copy_from_slice(&MSG_DATA_INDICATION.to_be_bytes());
         let mut rx_client = client;
@@ -1562,5 +1611,142 @@ mod tests {
         assert!(!shown.contains("nhuser"));
         assert!(!shown.contains("c29tZS1obWFjLXNlY3JldA"));
         assert!(!shown.contains("secret-nonce"));
+    }
+
+    #[test]
+    fn allocate_401_with_fresh_nonces_does_not_loop_on_bad_credentials() {
+        let mut client = test_client(None);
+        let now = Instant::now();
+        let first = client.poll_control(now).remove(0);
+        let challenge = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&first),
+            ERR_UNAUTHORIZED,
+            TEST_REALM,
+            "nonce-1",
+        );
+        client.handle_packet(server(), &challenge);
+        let signed = client.poll_control(now).remove(0);
+        assert!(attr_of(&signed, ATTR_MESSAGE_INTEGRITY).is_some());
+
+        // Wrong credentials: the server answers 401 with a new nonce each time.
+        let refused = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&signed),
+            ERR_UNAUTHORIZED,
+            TEST_REALM,
+            "nonce-2",
+        );
+        assert_eq!(client.handle_packet(server(), &refused), Some(Err(false)));
+        assert!(
+            client.poll_control(now).is_empty(),
+            "a 401 to a signed Allocate must wait for the normal retry interval"
+        );
+
+        // The normal interval still retries, with the newest nonce.
+        let later = client.poll_control(now + Duration::from_secs(60));
+        assert_eq!(attr_of(&later[0], ATTR_NONCE).unwrap(), b"nonce-2");
+
+        // A new stream starts over, so its first challenge is answered at once.
+        client.reset_allocation();
+        let fresh = client.poll_control(now + Duration::from_secs(61)).remove(0);
+        assert!(attr_of(&fresh, ATTR_MESSAGE_INTEGRITY).is_none());
+        let challenge = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&fresh),
+            ERR_UNAUTHORIZED,
+            TEST_REALM,
+            "nonce-3",
+        );
+        client.handle_packet(server(), &challenge);
+        assert_eq!(client.poll_control(now + Duration::from_secs(61)).len(), 1);
+    }
+
+    #[test]
+    fn allocate_error_with_same_nonce_does_not_loop() {
+        let mut client = test_client(None);
+        let now = Instant::now();
+        // Initial unauthenticated Allocate.
+        let first = client.poll_control(now);
+        assert_eq!(first.len(), 1);
+        assert!(client.poll_control(now).is_empty(), "throttled until error");
+
+        // First 401 delivers a fresh nonce -> immediate authenticated retry.
+        let c1 = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&first[0]),
+            ERR_UNAUTHORIZED,
+            TEST_REALM,
+            "nonce-1",
+        );
+        assert_eq!(client.handle_packet(server(), &c1), Some(Err(false)));
+        let second = client.poll_control(now);
+        assert_eq!(second.len(), 1);
+        assert_eq!(attr_of(&second[0], ATTR_NONCE).unwrap(), b"nonce-1");
+
+        // Consecutive 401 or 438 repeating the SAME nonce must NOT clear
+        // `last_allocate_tx` or spin an immediate retry loop.
+        for code in [ERR_UNAUTHORIZED, ERR_STALE_NONCE] {
+            let same = error_response(
+                MSG_ALLOCATE_ERR,
+                txn_of(&second[0]),
+                code,
+                TEST_REALM,
+                "nonce-1",
+            );
+            assert_eq!(client.handle_packet(server(), &same), Some(Err(false)));
+            assert!(
+                client.poll_control(now).is_empty(),
+                "error {code} with repeated nonce must not immediately retry"
+            );
+        }
+
+        // A genuinely newer nonce DOES trigger one immediate retry, and
+        // repeating that newer nonce stops again.
+        let fresh = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&second[0]),
+            ERR_STALE_NONCE,
+            TEST_REALM,
+            "nonce-2",
+        );
+        assert_eq!(client.handle_packet(server(), &fresh), Some(Err(false)));
+        let third = client.poll_control(now);
+        assert_eq!(third.len(), 1);
+        assert_eq!(attr_of(&third[0], ATTR_NONCE).unwrap(), b"nonce-2");
+
+        let repeated_fresh = error_response(
+            MSG_ALLOCATE_ERR,
+            txn_of(&third[0]),
+            ERR_STALE_NONCE,
+            TEST_REALM,
+            "nonce-2",
+        );
+        assert_eq!(
+            client.handle_packet(server(), &repeated_fresh),
+            Some(Err(false))
+        );
+        assert!(client.poll_control(now).is_empty());
+    }
+
+    #[test]
+    fn push_attr_and_send_indication_reject_oversized_values() {
+        let mut buf = Vec::new();
+        let too_large = vec![0xAAu8; usize::from(u16::MAX) + 1];
+        assert!(!push_attr(&mut buf, ATTR_DATA, &too_large));
+        assert!(buf.is_empty(), "oversized attribute must not mutate buffer");
+
+        let exact_max = vec![0xBBu8; usize::from(u16::MAX)];
+        assert!(push_attr(&mut buf, ATTR_DATA, &exact_max));
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), u16::MAX);
+
+        let peer: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        let client = test_client(Some("203.0.113.10:60000".parse().unwrap()));
+        assert!(client.wrap_send_indication(peer, &too_large).is_none());
+        // Even below u16::MAX, payload + XOR-PEER-ADDRESS overflows the 16-bit STUN body length.
+        let overflows_stun_body = vec![0xCCu8; usize::from(u16::MAX) - 4];
+        assert!(client
+            .wrap_send_indication(peer, &overflows_stun_body)
+            .is_none());
     }
 }

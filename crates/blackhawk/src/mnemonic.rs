@@ -13,19 +13,22 @@ use rand::rngs::OsRng;
 use sha2::Sha512;
 use thiserror::Error;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const DERIVE_CONTEXT: &str = "nighthawk-drk-v1";
 
 /// Derive a [`SecretKey`] from wallet mnemonic words (deterministic per phrase).
 ///
-/// Intermediate seed material is zeroized before return.
+/// Intermediate fixed seed arrays and per-word lowercase buffers are scrubbed
+/// on a best-effort basis before return (transient `String` reallocations
+/// cannot be guaranteed wiped).
 pub fn secret_key_from_mnemonic(mnemonic: &[String]) -> Result<SecretKey, String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DERIVE_CONTEXT.as_bytes());
     hasher.update(&[0]);
     for word in mnemonic {
-        hasher.update(word.trim().to_lowercase().as_bytes());
+        let lower = Zeroizing::new(word.trim().to_lowercase());
+        hasher.update(lower.as_bytes());
         hasher.update(&[0]);
     }
     let seed = hasher.finalize();
@@ -52,7 +55,8 @@ pub fn derivation_seed_from_mnemonic(mnemonic: &[String]) -> [u8; 32] {
     hasher.update(DERIVE_CONTEXT.as_bytes());
     hasher.update(&[0]);
     for word in mnemonic {
-        hasher.update(word.trim().to_lowercase().as_bytes());
+        let lower = Zeroizing::new(word.trim().to_lowercase());
+        hasher.update(lower.as_bytes());
         hasher.update(&[0]);
     }
     *hasher.finalize().as_bytes()
@@ -187,7 +191,8 @@ impl DarkfiMnemonic {
         let mnemonic = normalize_text(mnemonic);
         let passphrase = normalize_text(passphrase.unwrap_or(""));
 
-        let mut salt = String::from("darkfi");
+        let mut salt = Zeroizing::new(String::with_capacity("darkfi".len() + passphrase.len()));
+        salt.push_str("darkfi");
         salt.push_str(&passphrase);
 
         let mut key = [0u8; 64];
@@ -281,23 +286,35 @@ impl DarkfiMnemonic {
 /// 1. Exactly 22 whitespace-separated words
 /// 2. All words exist in the wordlist
 /// 3. Matches the DarkFi standard seed version prefix (HMAC-SHA512("Seed version", seed)[0] == 0x01)
+///
+/// Intermediate normalized buffers and the fixed HMAC output array are scrubbed
+/// on a best-effort basis before return (transient heap reallocations during
+/// Unicode normalization and `String` construction cannot be guaranteed wiped).
 pub fn is_valid_darkfi_seed(seed: &str) -> bool {
     let normalized = normalize_text(seed);
-    if normalized.split_whitespace().count() != 22 {
-        return false;
-    }
+    let mut word_count = 0usize;
     let mnemonic_engine = DarkfiMnemonic::default();
-    if mnemonic_engine.mnemonic_decode(&normalized).is_err() {
+    for word in normalized.split_whitespace() {
+        word_count += 1;
+        if mnemonic_engine.wordlist.index_from_word(word).is_none() {
+            return false;
+        }
+    }
+    if word_count != 22 {
         return false;
     }
     is_new_seed(&normalized, SeedPrefix::Standard)
 }
 
-fn hmac_oneshot(key: &[u8], msg: &[u8]) -> Vec<u8> {
+fn hmac_oneshot(key: &[u8], msg: &[u8]) -> Zeroizing<[u8; 64]> {
     use hmac::Mac;
     let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(msg);
-    mac.finalize().into_bytes().to_vec()
+    let mut bytes = mac.finalize().into_bytes();
+    let mut out = Zeroizing::new([0u8; 64]);
+    out.copy_from_slice(&bytes);
+    bytes.as_mut_slice().zeroize();
+    out
 }
 
 fn has_duplicate_words(seed: &str) -> bool {
@@ -307,8 +324,8 @@ fn has_duplicate_words(seed: &str) -> bool {
 
 fn is_new_seed(seed: &str, prefix: SeedPrefix) -> bool {
     let seed = normalize_text(seed);
-    let seed = hmac_oneshot("Seed version".as_bytes(), seed.as_bytes());
-    seed[0] == prefix as u8
+    let digest = hmac_oneshot("Seed version".as_bytes(), seed.as_bytes());
+    digest.first().copied() == Some(prefix as u8)
 }
 
 const CJK_INTERVALS: &[(u32, u32, &str)] = &[
@@ -353,28 +370,34 @@ fn is_cjk(c: char) -> bool {
     false
 }
 
-fn normalize_text(seed: &str) -> String {
-    let seed: String = seed.nfkd().collect();
-    let seed = seed.to_lowercase();
-    let seed: String = seed.chars().filter(|&c| !is_combining_mark(c)).collect();
-    let seed: String = seed.split_whitespace().collect::<Vec<&str>>().join(" ");
-    let chars: Vec<char> = seed.chars().collect();
-    let seed: String = chars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| {
-            if c.is_whitespace() && i > 0 && i < chars.len() - 1 {
-                if is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
-                    None
+fn normalize_text(seed: &str) -> Zeroizing<String> {
+    let nfkd: Zeroizing<String> = Zeroizing::new(seed.nfkd().collect());
+    let lower: Zeroizing<String> = Zeroizing::new(nfkd.to_lowercase());
+    let stripped: Zeroizing<String> =
+        Zeroizing::new(lower.chars().filter(|&c| !is_combining_mark(c)).collect());
+    let joined: Zeroizing<String> =
+        Zeroizing::new(stripped.split_whitespace().collect::<Vec<&str>>().join(" "));
+    let mut chars: Vec<char> = joined.chars().collect();
+    let out: Zeroizing<String> = Zeroizing::new(
+        chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| {
+                if c.is_whitespace() && i > 0 && i < chars.len() - 1 {
+                    if is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
+                        None
+                    } else {
+                        Some(c)
+                    }
                 } else {
                     Some(c)
                 }
-            } else {
-                Some(c)
-            }
-        })
-        .collect();
-    seed
+            })
+            .collect(),
+    );
+    chars.fill('\0');
+    std::hint::black_box(&chars);
+    out
 }
 
 #[cfg(test)]

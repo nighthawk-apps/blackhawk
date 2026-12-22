@@ -107,6 +107,7 @@ where
         });
     }
     let bodies = fetch_bodies().await?;
+    crate::lightwallet_client::validate_compact_output_bodies_headers(&bodies)?;
     let blocks = crate::lightwallet_client::compact_bodies_to_blocks(bodies);
     if let Some(block) = blocks
         .iter()
@@ -360,6 +361,7 @@ pub(super) async fn prepare_omr_window(
         trial_decrypt_all,
     )
     .await?;
+    let mut extra_heights = Vec::new();
     if !trial_decrypt_all {
         let bodies = client
             .get_compact_outputs_by_func(
@@ -368,26 +370,35 @@ pub(super) async fn prepare_omr_window(
                 crate::note_batch::MONEY_FUNC_TOKEN_MINT,
             )
             .await?;
+        if let Some(bad) = bodies
+            .iter()
+            .find(|b| b.func_code != crate::note_batch::MONEY_FUNC_TOKEN_MINT)
+        {
+            return Err(format!(
+                "GetCompactOutputsByFunc returned unexpected func_code {} at height {} (expected {})",
+                bad.func_code,
+                bad.height,
+                crate::note_batch::MONEY_FUNC_TOKEN_MINT
+            ));
+        }
+        crate::lightwallet_client::validate_compact_output_bodies_headers(&bodies)?;
         let extra = crate::lightwallet_client::compact_bodies_to_blocks(bodies);
-        merge_compact_blocks(&mut blocks, extra);
+        extra_heights.extend(extra.iter().map(|b| b.height));
+        let window_end = window.end_hash.map(|hash| (padded_end, hash));
+        merge_compact_blocks(&mut blocks, extra, window_end)?;
     }
     let (dao_calls, func_events) =
         contract_records_for_range(client, commit_start, commit_end).await?;
-    let matching_set: std::collections::HashSet<u32> = matching_heights.iter().copied().collect();
-    let precomputed_hits =
-        if !wallet_secrets.is_empty() && (trial_decrypt_all || !matching_heights.is_empty()) {
-            Some(precompute_window_note_hits(
-                wallet_secrets,
-                &blocks,
-                scan_start,
-                scan_end,
-                birthday,
-                trial_decrypt_all,
-                &matching_set,
-            ))
-        } else {
-            None
-        };
+    let precomputed_hits = precompute_omr_window_hits(
+        wallet_secrets,
+        &blocks,
+        scan_start,
+        scan_end,
+        birthday,
+        trial_decrypt_all,
+        &matching_heights,
+        &extra_heights,
+    );
     Ok(Some(PreparedOmrWindow {
         scan_start,
         scan_end,
@@ -403,36 +414,166 @@ pub(super) async fn prepare_omr_window(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn precompute_omr_window_hits(
+    wallet_secrets: &[darkfi_sdk::crypto::SecretKey],
+    blocks: &[crate::lightwallet_client::LightCompactBlock],
+    scan_start: u32,
+    scan_end: u32,
+    birthday: u32,
+    trial_decrypt_all: bool,
+    matching_heights: &[u32],
+    extra_heights: &[u32],
+) -> Option<DecryptedHitMap> {
+    if wallet_secrets.is_empty() {
+        return None;
+    }
+    if !trial_decrypt_all && matching_heights.is_empty() && extra_heights.is_empty() {
+        return None;
+    }
+    let mut decrypt_heights: std::collections::HashSet<u32> =
+        matching_heights.iter().copied().collect();
+    decrypt_heights.extend(extra_heights.iter().copied());
+    Some(precompute_window_note_hits(
+        wallet_secrets,
+        blocks,
+        scan_start,
+        scan_end,
+        birthday,
+        trial_decrypt_all,
+        &decrypt_heights,
+    ))
+}
+
+/// The parts of a merged output, other than its coin, that must agree between
+/// the PIR copy and the `GetCompactOutputsByFunc` copy.
+#[derive(PartialEq, Eq)]
+struct SeenOutput {
+    tx_hash: Vec<u8>,
+    encrypted_note: Vec<u8>,
+    func_code: u32,
+}
+
+impl SeenOutput {
+    fn new(tx_hash: &[u8], output: &crate::lightwallet_client::LightCompactOutput) -> Self {
+        Self {
+            tx_hash: tx_hash.to_vec(),
+            encrypted_note: output.encrypted_note.clone(),
+            func_code: output.func_code,
+        }
+    }
+}
+
 pub(super) fn merge_compact_blocks(
     blocks: &mut Vec<crate::lightwallet_client::LightCompactBlock>,
     extra: Vec<crate::lightwallet_client::LightCompactBlock>,
-) {
-    use std::collections::HashMap;
+    window_end: Option<(u32, [u8; 32])>,
+) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+
+    crate::lightwallet_client::validate_compact_block_batch(&extra)?;
+    if let Some((end_height, expected_hash)) = window_end {
+        for block in blocks.iter().chain(extra.iter()) {
+            if block.height == end_height && block.hash.as_slice() != expected_hash.as_slice() {
+                return Err(format!(
+                    "Compact block at window end height {end_height} hash does not match Round-1 window_end_hash"
+                ));
+            }
+        }
+    }
+
     let mut index: HashMap<u32, usize> = HashMap::new();
+    // Track PIR outputs per height by coin.
+    // Intra-source duplicates in either PIR or `extra` are always rejected, while
+    // a legitimate clued token mint present in both PIR and `GetCompactOutputsByFunc`
+    // is deduplicated iff `(height, tx_hash, coin, encrypted_note, func_code)` match
+    // identically.
+    let mut pir_coins_by_height: HashMap<u32, HashMap<Vec<u8>, SeenOutput>> = HashMap::new();
     for (i, block) in blocks.iter().enumerate() {
         index.insert(block.height, i);
+        let seen = pir_coins_by_height.entry(block.height).or_default();
+        for tx in &block.txs {
+            for output in &tx.outputs {
+                if seen
+                    .insert(output.coin.clone(), SeenOutput::new(&tx.tx_hash, output))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "Duplicate coin in compact block at height {}",
+                        block.height
+                    ));
+                }
+            }
+        }
     }
+
+    let mut extra_coins_by_height: HashMap<u32, HashSet<Vec<u8>>> = HashMap::new();
     for block in extra {
+        let extra_seen = extra_coins_by_height.entry(block.height).or_default();
         if let Some(&slot) = index.get(&block.height) {
             let dest = &mut blocks[slot];
-            for tx in block.txs {
-                if let Some(existing) = dest.txs.iter_mut().find(|row| row.tx_hash == tx.tx_hash) {
-                    for output in tx.outputs {
-                        if output.coin.len() == 32
-                            && !existing.outputs.iter().any(|have| have.coin == output.coin)
-                        {
-                            existing.outputs.push(output);
-                        }
+            if dest.hash != block.hash {
+                return Err(format!(
+                    "Conflicting block hash while merging compact block at height {}",
+                    block.height
+                ));
+            }
+            if dest.prev_hash != block.prev_hash {
+                return Err(format!(
+                    "Conflicting block prev_hash while merging compact block at height {}",
+                    block.height
+                ));
+            }
+            let pir_seen = pir_coins_by_height.get(&block.height);
+            for mut tx in block.txs {
+                let mut kept_outputs = Vec::with_capacity(tx.outputs.len());
+                for output in tx.outputs {
+                    if !extra_seen.insert(output.coin.clone()) {
+                        return Err(format!(
+                            "Duplicate coin in extra compact block at height {}",
+                            block.height
+                        ));
                     }
+                    if let Some(pir_copy) = pir_seen.and_then(|map| map.get(&output.coin)) {
+                        if *pir_copy == SeenOutput::new(&tx.tx_hash, &output) {
+                            // Identical clued output already fetched via PIR; skip duplicate copy.
+                            continue;
+                        }
+                        return Err(format!(
+                            "Duplicate coin with conflicting transaction or payload while merging compact block at height {}",
+                            block.height
+                        ));
+                    }
+                    kept_outputs.push(output);
+                }
+                if kept_outputs.is_empty() {
+                    continue;
+                }
+                tx.outputs = kept_outputs;
+                if let Some(existing) = dest.txs.iter_mut().find(|row| row.tx_hash == tx.tx_hash) {
+                    existing.outputs.extend(tx.outputs);
                 } else {
                     dest.txs.push(tx);
                 }
             }
         } else {
+            for tx in &block.txs {
+                for output in &tx.outputs {
+                    if !extra_seen.insert(output.coin.clone()) {
+                        return Err(format!(
+                            "Duplicate coin in extra compact block at height {}",
+                            block.height
+                        ));
+                    }
+                }
+            }
             index.insert(block.height, blocks.len());
             blocks.push(block);
         }
     }
+
+    crate::lightwallet_client::validate_compact_block_batch(blocks)?;
+    Ok(())
 }
 
 /// Wallet money secrets merged with all imported DAOs' `notes_secret_key`s
@@ -1235,7 +1376,9 @@ pub(super) async fn apply_omr_sparse_window(
         let secrets = all_money_note_secrets(drk)
             .await
             .map_err(|e| format!("Failed to load wallet secrets: {e}"))?;
-        if (trial_decrypt_all || !matching_heights.is_empty()) && secrets.is_empty() {
+        if (trial_decrypt_all || !matching_heights.is_empty() || !blocks_by_height.is_empty())
+            && secrets.is_empty()
+        {
             return Err("No wallet secrets available for trial decryption".into());
         }
         owned_hits = window_note_hits(

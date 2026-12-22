@@ -1576,21 +1576,26 @@ pub fn generate_bip39_chat_mnemonic() -> Vec<String> {
     mnemonic.words().map(|s| s.to_string()).collect()
 }
 
-/// Validates a DarkFi mnemonic phrase.
-pub fn validate_darkfi_mnemonic(mut phrase: Vec<String>) -> bool {
-    use zeroize::Zeroize;
+/// Validates a DarkFi mnemonic phrase without taking ownership of the words.
+///
+/// Intermediate phrase buffers are wrapped in `Zeroizing` for best-effort
+/// scrubbing before return (transient `String` reallocations during joining
+/// and normalization cannot be guaranteed wiped).
+pub fn validate_darkfi_mnemonic_words(phrase: &[String]) -> bool {
     if phrase.len() != 22 {
-        for w in &mut phrase {
-            w.zeroize();
-        }
         return false;
     }
-    let mut phrase_str = zeroize::Zeroizing::new(phrase.join(" "));
+    let phrase_str = zeroize::Zeroizing::new(phrase.join(" "));
+    mnemonic::is_valid_darkfi_seed(&phrase_str)
+}
+
+/// Validates a DarkFi mnemonic phrase (UniFFI entrypoint; scrubs `phrase` before returning).
+pub fn validate_darkfi_mnemonic(mut phrase: Vec<String>) -> bool {
+    use zeroize::Zeroize;
+    let valid = validate_darkfi_mnemonic_words(&phrase);
     for w in &mut phrase {
         w.zeroize();
     }
-    let valid = mnemonic::is_valid_darkfi_seed(&phrase_str);
-    phrase_str.zeroize();
     valid
 }
 
@@ -1908,23 +1913,16 @@ mod tests {
 
     #[test]
     fn mnemonic_validation_accepts_valid() {
-        let phrase_str = generate_darkfi_mnemonic().join(" ");
-        assert!(validate_darkfi_mnemonic(
-            phrase_str
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect()
-        ));
+        let words = generate_darkfi_mnemonic();
+        assert!(validate_darkfi_mnemonic_words(&words));
+        assert!(validate_darkfi_mnemonic(words));
     }
 
     #[test]
     fn mnemonic_validation_rejects_garbage() {
-        assert!(!validate_darkfi_mnemonic(vec![
-            "this".into(),
-            "is".into(),
-            "not".into(),
-            "valid".into()
-        ]));
+        let garbage: Vec<String> = vec!["this".into(), "is".into(), "not".into(), "valid".into()];
+        assert!(!validate_darkfi_mnemonic_words(&garbage));
+        assert!(!validate_darkfi_mnemonic(garbage));
     }
 
     #[test]

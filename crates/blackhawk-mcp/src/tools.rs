@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::backend::DarkfiBackend;
-use crate::policy::DEFAULT_TX_LIST_LIMIT;
+use crate::policy::{DEFAULT_TX_LIST_LIMIT, MAX_TX_LIST_LIMIT};
 
 /// Result of dispatching an MCP `tools/call` invocation.
 #[derive(Debug, Clone, PartialEq)]
@@ -814,10 +814,10 @@ pub fn dispatch_tool<B: DarkfiBackend>(
                 Ok(l) => l,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),
             };
-            if limit == 0 {
-                return ToolDispatchResult::InvalidParams(
-                    "argument `limit` must be >= 1".to_string(),
-                );
+            if limit == 0 || limit > MAX_TX_LIST_LIMIT {
+                return ToolDispatchResult::InvalidParams(format!(
+                    "argument `limit` must be in 1..={MAX_TX_LIST_LIMIT}"
+                ));
             }
             serialize_result(backend.wallet_transactions(limit))
         }
@@ -1030,6 +1030,11 @@ pub fn dispatch_tool<B: DarkfiBackend>(
                 Ok(v) => v,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),
             };
+            if !(approval_ratio > 0.0 && approval_ratio <= 1.0) {
+                return ToolDispatchResult::InvalidParams(
+                    "argument `approval_ratio` must be in (0.0, 1.0]".to_string(),
+                );
+            }
             let gov_token_id = match require_string(args, "gov_token_id") {
                 Ok(s) => s,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),
@@ -1090,6 +1095,11 @@ pub fn dispatch_tool<B: DarkfiBackend>(
                 Ok(v) => v,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),
             };
+            if duration_blockwindows == 0 {
+                return ToolDispatchResult::InvalidParams(
+                    "argument `duration_blockwindows` must be >= 1".to_string(),
+                );
+            }
             let amount = match require_string(args, "amount") {
                 Ok(s) => s,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),

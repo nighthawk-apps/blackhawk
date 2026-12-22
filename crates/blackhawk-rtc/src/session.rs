@@ -940,13 +940,16 @@ impl LiveCallSession {
                     let sent_via_turn = if let Some(turn) = self.turn_client.as_ref() {
                         if let Some(relayed) = turn.relayed_addr() {
                             if tx.source == relayed || self.handle.config().requires_turn_relay() {
-                                let ind = turn.wrap_send_indication(tx.destination, &tx.contents);
-                                send_turn(
-                                    self.socket.as_ref(),
-                                    self.turn_stream.as_ref(),
-                                    turn.server_addr(),
-                                    &ind,
-                                );
+                                if let Some(ind) =
+                                    turn.wrap_send_indication(tx.destination, &tx.contents)
+                                {
+                                    send_turn(
+                                        self.socket.as_ref(),
+                                        self.turn_stream.as_ref(),
+                                        turn.server_addr(),
+                                        &ind,
+                                    );
+                                }
                                 true
                             } else {
                                 false

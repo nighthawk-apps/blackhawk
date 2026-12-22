@@ -388,6 +388,12 @@ fn socks5_connect<S: Read + Write>(
     s.write_all(&req)?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head)?;
+    if head[0] != 5 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("SOCKS5 connect reply has bad version {}", head[0]),
+        ));
+    }
     if head[1] != 0 {
         return Err(io::Error::new(
             ErrorKind::ConnectionRefused,
@@ -426,6 +432,12 @@ fn rfc1929_auth<S: Read + Write>(s: &mut S, user: &[u8], pass: &[u8]) -> io::Res
     s.write_all(&req)?;
     let mut status = [0u8; 2];
     s.read_exact(&mut status)?;
+    if status[0] != 1 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("SOCKS5 auth reply has bad version {}", status[0]),
+        ));
+    }
     if status[1] != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -822,5 +834,60 @@ mod tests {
             stream.send(&[0u8; 1200]);
         }
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn socks5_connect_and_rfc1929_reject_bad_reply_versions() {
+        // CONNECT reply with wrong SOCKS version [4, 0, ...] must fail closed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 4];
+            s.read_exact(&mut greet).unwrap();
+            s.write_all(&[5, 0x00]).unwrap();
+            let mut req_head = [0u8; 5];
+            s.read_exact(&mut req_head).unwrap();
+            let mut tail = vec![0u8; usize::from(req_head[4]) + 2];
+            s.read_exact(&mut tail).unwrap();
+            s.write_all(&[4, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        let err =
+            socks5_connect(&mut tcp, "turn.example.org", 443, SocksAuth::Isolation).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        server.join().unwrap();
+
+        // RFC 1929 auth reply with wrong version [0, 0] must fail closed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).unwrap();
+            s.write_all(&[5, 0x02]).unwrap();
+            let mut auth_head = [0u8; 2];
+            s.read_exact(&mut auth_head).unwrap();
+            let mut user = vec![0u8; usize::from(auth_head[1])];
+            s.read_exact(&mut user).unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            s.read_exact(&mut pass).unwrap();
+            s.write_all(&[0, 0]).unwrap();
+        });
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        let err = socks5_connect(
+            &mut tcp,
+            "turn.example.org",
+            443,
+            SocksAuth::Explicit {
+                username: "u",
+                password: "p",
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        server.join().unwrap();
     }
 }

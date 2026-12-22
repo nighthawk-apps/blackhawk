@@ -732,11 +732,24 @@ impl LightwalletClient {
                         }
                     };
 
-                    let expected_count = (request_end.saturating_sub(request_start) + 1) as usize;
+                    let expected_count =
+                        request_end.saturating_sub(request_start).saturating_add(1) as usize;
+                    let mut budget = StreamBudget::new(
+                        "GetBlockRange",
+                        expected_count.min(MAX_STREAM_BLOCK_ITEMS),
+                        MAX_STREAM_CUMULATIVE_BYTES,
+                    );
                     let mut blocks = Vec::with_capacity(expected_count.min(10_000));
                     loop {
                         match stream.message().await {
                             Ok(Some(proto_block)) => {
+                                use prost::Message;
+                                budget
+                                    .record(proto_block.encoded_len())
+                                    .map_err(|message| RpcAttemptErr {
+                                        message,
+                                        retryable: false,
+                                    })?;
                                 blocks.push(proto_compact_to_light(proto_block))
                             }
                             Ok(None) => break,
@@ -794,7 +807,17 @@ impl LightwalletClient {
                         return Err(self.handle_rpc_attempt_status("GetBlock RPC", status).await)
                     }
                 };
-                Ok(proto_compact_to_light(resp.into_inner()))
+                let block = proto_compact_to_light(resp.into_inner());
+                if block.height != height {
+                    return Err(RpcAttemptErr {
+                        message: format!(
+                            "GetBlock height mismatch: requested {height}, got {}",
+                            block.height
+                        ),
+                        retryable: false,
+                    });
+                }
+                Ok(block)
             })
             .await
         })
@@ -841,10 +864,22 @@ impl LightwalletClient {
                     {
                         Ok(response) => {
                             let mut stream = response.into_inner();
+                            let mut budget = StreamBudget::new(
+                                "GetCompactBlocksAtHeights",
+                                unique.len().min(MAX_STREAM_BLOCK_ITEMS),
+                                MAX_STREAM_CUMULATIVE_BYTES,
+                            );
                             let mut blocks = Vec::with_capacity(unique.len());
                             loop {
                                 match stream.message().await {
                                     Ok(Some(proto_block)) => {
+                                        use prost::Message;
+                                        budget.record(proto_block.encoded_len()).map_err(
+                                            |message| RpcAttemptErr {
+                                                message,
+                                                retryable: false,
+                                            },
+                                        )?;
                                         blocks.push(proto_compact_to_light(proto_block));
                                     }
                                     Ok(None) => break,
@@ -918,10 +953,26 @@ impl LightwalletClient {
                         }
                     };
 
+                    let expected_count =
+                        end_height.saturating_sub(start_height).saturating_add(1) as usize;
+                    let mut budget = StreamBudget::new(
+                        "GetNoteCommitments",
+                        expected_count.min(MAX_STREAM_BLOCK_ITEMS),
+                        MAX_STREAM_CUMULATIVE_BYTES,
+                    );
                     let mut out = Vec::new();
                     loop {
                         match stream.message().await {
-                            Ok(Some(update)) => out.push((update.height, update.coins)),
+                            Ok(Some(update)) => {
+                                use prost::Message;
+                                budget.record(update.encoded_len()).map_err(|message| {
+                                    RpcAttemptErr {
+                                        message,
+                                        retryable: false,
+                                    }
+                                })?;
+                                out.push((update.height, update.coins));
+                            }
                             Ok(None) => break,
                             Err(status) => {
                                 return Err(self
@@ -984,10 +1035,26 @@ impl LightwalletClient {
                         }
                     };
 
+                    let expected_count =
+                        end_height.saturating_sub(start_height).saturating_add(1) as usize;
+                    let mut budget = StreamBudget::new(
+                        "GetNullifiers",
+                        expected_count.min(MAX_STREAM_BLOCK_ITEMS),
+                        MAX_STREAM_CUMULATIVE_BYTES,
+                    );
                     let mut out = Vec::new();
                     loop {
                         match stream.message().await {
-                            Ok(Some(update)) => out.push((update.height, update.nullifiers)),
+                            Ok(Some(update)) => {
+                                use prost::Message;
+                                budget.record(update.encoded_len()).map_err(|message| {
+                                    RpcAttemptErr {
+                                        message,
+                                        retryable: false,
+                                    }
+                                })?;
+                                out.push((update.height, update.nullifiers));
+                            }
                             Ok(None) => break,
                             Err(status) => {
                                 return Err(self
@@ -1327,7 +1394,8 @@ impl LightwalletClient {
                                     message,
                                     retryable: false,
                                 })?;
-                        let mut client = lwd_client(channel);
+                        let mut client =
+                            lwd_client(channel).max_encoding_message_size(MAX_GRPC_ENCODING_BYTES);
                         let chunk_size = 1024 * 1024;
                         let stream = async_stream::stream! {
                             yield lightwallet_proto::DetectionKeyChunk {
@@ -1492,20 +1560,34 @@ impl LightwalletClient {
                             .await);
                     }
                 };
+                let mut budget = StreamBudget::new(
+                    "GetCompactOutputBodies",
+                    MAX_STREAM_OUTPUT_BODY_ITEMS,
+                    MAX_STREAM_CUMULATIVE_BYTES,
+                );
                 let mut out = Vec::new();
                 loop {
                     match stream.message().await {
-                        Ok(Some(body)) => out.push(CompactOutputBodyDto {
-                            height: body.height,
-                            hash: body.hash,
-                            prev_hash: body.prev_hash,
-                            coin: body.coin,
-                            encrypted_note: body.encrypted_note,
-                            omr_clue: body.omr_clue,
-                            omr_metadata_enc: body.omr_metadata_enc,
-                            tx_hash: body.tx_hash,
-                            func_code: body.func_code,
-                        }),
+                        Ok(Some(body)) => {
+                            use prost::Message;
+                            budget
+                                .record(body.encoded_len())
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                            out.push(CompactOutputBodyDto {
+                                height: body.height,
+                                hash: body.hash,
+                                prev_hash: body.prev_hash,
+                                coin: body.coin,
+                                encrypted_note: body.encrypted_note,
+                                omr_clue: body.omr_clue,
+                                omr_metadata_enc: body.omr_metadata_enc,
+                                tx_hash: body.tx_hash,
+                                func_code: body.func_code,
+                            });
+                        }
                         Ok(None) => break,
                         Err(status) => {
                             return Err(self
@@ -1559,20 +1641,34 @@ impl LightwalletClient {
                             .await);
                     }
                 };
+                let mut budget = StreamBudget::new(
+                    "GetCompactOutputsByFunc",
+                    MAX_STREAM_OUTPUT_BODY_ITEMS,
+                    MAX_STREAM_CUMULATIVE_BYTES,
+                );
                 let mut out = Vec::new();
                 loop {
                     match stream.message().await {
-                        Ok(Some(body)) => out.push(CompactOutputBodyDto {
-                            height: body.height,
-                            hash: body.hash,
-                            prev_hash: body.prev_hash,
-                            coin: body.coin,
-                            encrypted_note: body.encrypted_note,
-                            omr_clue: body.omr_clue,
-                            omr_metadata_enc: body.omr_metadata_enc,
-                            tx_hash: body.tx_hash,
-                            func_code: body.func_code,
-                        }),
+                        Ok(Some(body)) => {
+                            use prost::Message;
+                            budget
+                                .record(body.encoded_len())
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                            out.push(CompactOutputBodyDto {
+                                height: body.height,
+                                hash: body.hash,
+                                prev_hash: body.prev_hash,
+                                coin: body.coin,
+                                encrypted_note: body.encrypted_note,
+                                omr_clue: body.omr_clue,
+                                omr_metadata_enc: body.omr_metadata_enc,
+                                tx_hash: body.tx_hash,
+                                func_code: body.func_code,
+                            });
+                        }
                         Ok(None) => break,
                         Err(status) => {
                             return Err(self
@@ -1624,16 +1720,30 @@ impl LightwalletClient {
                             .await);
                     }
                 };
+                let mut budget = StreamBudget::new(
+                    "GetCompactDaoCalls",
+                    MAX_STREAM_DAO_CALL_ITEMS,
+                    MAX_STREAM_CUMULATIVE_BYTES,
+                );
                 let mut out = Vec::new();
                 loop {
                     match stream.message().await {
-                        Ok(Some(call)) => out.push(crate::dao_compact::CompactDaoCall {
-                            height: call.height,
-                            tx_hash: call.tx_hash,
-                            kind: call.kind,
-                            bulla: call.bulla,
-                            payload: call.payload,
-                        }),
+                        Ok(Some(call)) => {
+                            use prost::Message;
+                            budget
+                                .record(call.encoded_len())
+                                .map_err(|message| RpcAttemptErr {
+                                    message,
+                                    retryable: false,
+                                })?;
+                            out.push(crate::dao_compact::CompactDaoCall {
+                                height: call.height,
+                                tx_hash: call.tx_hash,
+                                kind: call.kind,
+                                bulla: call.bulla,
+                                payload: call.payload,
+                            });
+                        }
                         Ok(None) => break,
                         Err(status) => {
                             return Err(self
@@ -1697,6 +1807,7 @@ impl LightwalletClient {
                 }
             };
             let deadline = tokio::time::Instant::now() + wait;
+            let mut unchanged_frames = 0usize;
             loop {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if left.is_zero() {
@@ -1710,6 +1821,12 @@ impl LightwalletClient {
                             || notice.hash.as_slice() != last_hash.as_slice();
                         if lower || changed {
                             return Ok(Some(notice));
+                        }
+                        unchanged_frames = unchanged_frames.saturating_add(1);
+                        if unchanged_frames > MAX_SUBSCRIBE_UNCHANGED_FRAMES {
+                            return Err(format!(
+                                "SubscribeBlocks exceeded unchanged frame cap ({MAX_SUBSCRIBE_UNCHANGED_FRAMES})"
+                            ));
                         }
                     }
                     Ok(Ok(None)) => return Err("SubscribeBlocks ended".into()),
@@ -1914,10 +2031,22 @@ impl LightwalletClient {
                                     .await);
                             }
                         };
+                        let mut budget = StreamBudget::new(
+                            "FetchPirMessages",
+                            limbs,
+                            limbs.saturating_mul(pir_chunk_max_bytes(stripes)),
+                        );
                         let mut out = Vec::with_capacity(limbs);
                         loop {
                             match stream.message().await {
                                 Ok(Some(chunk)) => {
+                                    use prost::Message;
+                                    budget.record(chunk.encoded_len()).map_err(|message| {
+                                        RpcAttemptErr {
+                                            message,
+                                            retryable: false,
+                                        }
+                                    })?;
                                     validate_pir_chunk(&chunk, out.len(), stripes).map_err(
                                         |message| RpcAttemptErr {
                                             message,
@@ -1956,7 +2085,13 @@ impl LightwalletClient {
         result
     }
 
-    /// Retrieve and authenticate Merkle tree state at historical or tip height.
+    /// Retrieve Merkle tree state at historical or tip height and verify
+    /// response consistency (`ts.height == height`, 32-byte `block_hash`, and
+    /// `blake3(tree_data) == state_root`).
+    ///
+    /// Note: this checks self-consistency of the tree payload against the
+    /// `state_root` served by the TLS-pinned `lightwalletd`; it does not
+    /// independently verify a PoW block header chain.
     pub async fn get_authenticated_tree_state(
         &self,
         height: u32,
@@ -1979,25 +2114,7 @@ impl LightwalletClient {
                         .await);
                 }
             };
-            let ts = resp.into_inner();
-
-            if ts.tree_data.is_empty() || ts.state_root.len() != 32 {
-                return Err(format!(
-                    "TreeState missing valid 32-byte state_root at height {height}"
-                ));
-            }
-            let computed_hash = blake3::hash(&ts.tree_data);
-            if computed_hash.as_bytes() != ts.state_root.as_slice() {
-                return Err(format!("TreeState state_root mismatch at height {height}"));
-            }
-
-            Ok(AuthenticatedTreeState {
-                height: ts.height,
-                tree_data: ts.tree_data,
-                block_hash: ts.block_hash,
-                state_root: ts.state_root,
-                is_checkpoint: ts.is_checkpoint,
-            })
+            validate_tree_state(height, resp.into_inner())
         })
         .await;
         tracing::debug!(
@@ -2043,18 +2160,32 @@ impl LightwalletClient {
                                 .await);
                         }
                     };
+                    let mut budget = StreamBudget::new(
+                        "GetCheckpointSnapshot",
+                        MAX_CHECKPOINT_STREAM_CHUNKS,
+                        MAX_CHECKPOINT_STREAM_BYTES,
+                    );
                     let mut chunks = Vec::new();
                     loop {
                         match stream.message().await {
-                            Ok(Some(chunk)) => chunks.push(CheckpointSnapshotDto {
-                                height: chunk.height,
-                                block_hash: chunk.block_hash,
-                                state_root: chunk.state_root,
-                                tree_data: chunk.tree_data,
-                                nullifier_index: chunk.nullifier_index,
-                                scan_cursor: chunk.scan_cursor,
-                                snapshot_hash: chunk.snapshot_hash,
-                            }),
+                            Ok(Some(chunk)) => {
+                                use prost::Message;
+                                budget.record(chunk.encoded_len()).map_err(|message| {
+                                    RpcAttemptErr {
+                                        message,
+                                        retryable: false,
+                                    }
+                                })?;
+                                chunks.push(CheckpointSnapshotDto {
+                                    height: chunk.height,
+                                    block_hash: chunk.block_hash,
+                                    state_root: chunk.state_root,
+                                    tree_data: chunk.tree_data,
+                                    nullifier_index: chunk.nullifier_index,
+                                    scan_cursor: chunk.scan_cursor,
+                                    snapshot_hash: chunk.snapshot_hash,
+                                });
+                            }
                             Ok(None) => break,
                             Err(status) => {
                                 return Err(self

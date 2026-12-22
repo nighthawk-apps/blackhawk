@@ -426,7 +426,7 @@ fn stdio_protocol_covers_handshake_all_30_tools_resources_and_oversized_line_rec
         json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"darkfi_wallet_balance","arguments":{}}}).to_string(),
         json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"darkfi_wallet_addresses","arguments":{}}}).to_string(),
         json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"darkfi_wallet_new_address","arguments":{}}}).to_string(),
-        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"darkfi_wallet_transactions","arguments":{"limit":999}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"darkfi_wallet_transactions","arguments":{"limit":200}}}).to_string(),
         json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"darkfi_estimate_fee","arguments":{"recipient":"drk1dest","amount":"0.1"}}}).to_string(),
         json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"darkfi_send_transfer","arguments":{"recipient":"drk1dest","amount":"0.1","payment_memo":"hello"}}}).to_string(),
         json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"darkfi_dao_list","arguments":{}}}).to_string(),
@@ -696,9 +696,6 @@ fn live_backend_rejects_unpinned_remote_and_handles_walletless_loopback() {
     for res in [
         backend.wallet_sync_status().map(|_| ()),
         backend.wallet_balance().map(|_| ()),
-        backend
-            .wallet_send_transfer("drk1x", "0.1", None, None)
-            .map(|_| ()),
         backend.wallet_list_mint_authorities().map(|_| ()),
         backend.wallet_dao_treasury("d").map(|_| ()),
         backend.wallet_tx_memo(&"ab".repeat(32)).map(|_| ()),
@@ -709,11 +706,142 @@ fn live_backend_rejects_unpinned_remote_and_handles_walletless_loopback() {
             "unexpected error: {err}"
         );
     }
+    let send_err = backend
+        .wallet_send_transfer("drk1x", "0.1", None, None)
+        .unwrap_err();
+    assert!(
+        send_err.contains("spending is disabled"),
+        "expected fail-fast spend guard before wallet access, got: {send_err}"
+    );
     assert!(backend.wallet_token_generate(None).is_err());
     assert!(backend
         .wallet_dao_create("d", "1", "1", None, 0.5, "DRK")
         .is_err());
     backend.shutdown();
+}
+
+#[test]
+fn tool_param_bounds_return_invalid_params_32602() {
+    let server = McpServer::new(MockDarkfiBackend::default());
+
+    for (id, tool, args) in [
+        (301, "darkfi_wallet_transactions", json!({"limit": 0})),
+        (302, "darkfi_wallet_transactions", json!({"limit": 201})),
+        (303, "darkfi_wallet_transactions", json!({"limit": 999})),
+        (
+            304,
+            "darkfi_dao_create",
+            json!({"name":"d","proposer_limit":"1","quorum":"1","approval_ratio":0.0,"gov_token_id":"DRK"}),
+        ),
+        (
+            305,
+            "darkfi_dao_create",
+            json!({"name":"d","proposer_limit":"1","quorum":"1","approval_ratio":-0.25,"gov_token_id":"DRK"}),
+        ),
+        (
+            306,
+            "darkfi_dao_create",
+            json!({"name":"d","proposer_limit":"1","quorum":"1","approval_ratio":1.01,"gov_token_id":"DRK"}),
+        ),
+        (
+            307,
+            "darkfi_dao_propose_transfer",
+            json!({"dao_name":"d","duration_blockwindows":0,"amount":"1","recipient":"drk1x"}),
+        ),
+    ] {
+        let resp = server
+            .handle_message(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}})
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {tool} with {args}, got {resp}"
+        );
+    }
+
+    // Valid upper/lower boundaries succeed.
+    for (id, tool, args) in [
+        (311, "darkfi_wallet_transactions", json!({"limit": 1})),
+        (312, "darkfi_wallet_transactions", json!({"limit": 200})),
+        (
+            313,
+            "darkfi_dao_create",
+            json!({"name":"d","proposer_limit":"1","quorum":"1","approval_ratio":1.0,"gov_token_id":"DRK"}),
+        ),
+        (
+            314,
+            "darkfi_dao_propose_transfer",
+            json!({"dao_name":"d","duration_blockwindows":1,"amount":"1","recipient":"drk1x"}),
+        ),
+    ] {
+        let resp = server
+            .handle_message(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}})
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "expected success for {tool} with {args}, got {resp}"
+        );
+    }
+}
+
+#[test]
+fn spend_and_token_spend_policy_checked_at_top_of_send_and_dao_fund() {
+    // 1. DAO writes enabled, spending disabled -> dao_fund must fail on allow_spend before wallet access.
+    let dao_no_spend = LiveDarkfiBackend::new(McpConfig {
+        network: "localnet".to_string(),
+        lightwallet_url: DEFAULT_LOCALNET_URL.to_string(),
+        tls_pins: Vec::new(),
+        use_tor: false,
+        tor_socks_port: 9050,
+        tor_cache_dir: None,
+        wallet: None,
+        spend_policy: SpendPolicy {
+            allow_dao_write: true,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let err = dao_no_spend.wallet_dao_fund("dao", "1", None).unwrap_err();
+    assert!(err.contains("spending is disabled"), "{err}");
+
+    // 2. Spending enabled for DRK only -> custom token transfer & dao_fund must fail on allow_token_spend before wallet access.
+    let drk_only = LiveDarkfiBackend::new(McpConfig {
+        network: "localnet".to_string(),
+        lightwallet_url: DEFAULT_LOCALNET_URL.to_string(),
+        tls_pins: Vec::new(),
+        use_tor: false,
+        tor_socks_port: 9050,
+        tor_cache_dir: None,
+        wallet: None,
+        spend_policy: SpendPolicy {
+            allow_spend: true,
+            max_send_atomic: 100_000_000,
+            allow_token_spend: false,
+            allow_dao_write: true,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let err = drk_only
+        .wallet_send_transfer("drk1x", "0.1", Some("MYTOK"), None)
+        .unwrap_err();
+    assert!(err.contains("custom token transfers are disabled"), "{err}");
+
+    let err = drk_only
+        .wallet_dao_fund("dao", "0.1", Some("MYTOK"))
+        .unwrap_err();
+    assert!(err.contains("custom token transfers are disabled"), "{err}");
+
+    // Native DRK passes policy check and proceeds to wallet check.
+    let err = drk_only
+        .wallet_send_transfer("drk1x", "0.1", None, None)
+        .unwrap_err();
+    assert!(err.contains("wallet is not configured"), "{err}");
 }
 
 /// Live end-to-end verification against `https://testnet.lightwalletd.com:443` with an

@@ -6,6 +6,29 @@ pub(super) struct TrialBatch {
     window: PreparedOmrWindow,
 }
 
+/// Validate `CompactOutputBody` header consistency, group rows into blocks,
+/// filter to `[start, end]`, sort by height, and validate each compact block.
+pub(super) fn trial_blocks_from_bodies(
+    rows: Vec<crate::lightwallet_client::CompactOutputBodyDto>,
+    start: u32,
+    end: u32,
+) -> Result<Vec<crate::lightwallet_client::LightCompactBlock>, String> {
+    crate::lightwallet_client::validate_compact_output_bodies_headers(&rows)?;
+    let mut blocks = crate::lightwallet_client::compact_bodies_to_blocks(rows);
+    blocks.retain(|block| block.height >= start && block.height <= end);
+    blocks.sort_by_key(|block| block.height);
+    if let Some(block) = blocks
+        .iter()
+        .find(|block| crate::lightwallet_client::validate_compact_block(block).is_err())
+    {
+        return Err(format!(
+            "GetCompactOutputBodies returned a malformed block at height {}",
+            block.height
+        ));
+    }
+    Ok(blocks)
+}
+
 /// A finished `GetCompactOutputBodies` stream means every height in the padded
 /// range exists. Heights with no Money output are absent from the stream; that
 /// is not a hole.
@@ -26,18 +49,7 @@ pub(super) async fn prepare_trial_batch(
         .into_iter()
         .filter(|(height, _)| *height >= start && *height <= end)
         .collect();
-    let mut blocks = crate::lightwallet_client::compact_bodies_to_blocks(rows);
-    blocks.retain(|block| block.height >= start && block.height <= end);
-    blocks.sort_by_key(|block| block.height);
-    if let Some(block) = blocks
-        .iter()
-        .find(|block| crate::lightwallet_client::validate_compact_block(block).is_err())
-    {
-        return Err(format!(
-            "GetCompactOutputBodies returned a malformed block at height {}",
-            block.height
-        ));
-    }
+    let blocks = trial_blocks_from_bodies(rows, start, end)?;
     let reached = Some(end);
     let scan_end = end;
     let blocks_for_window: Vec<_> = blocks

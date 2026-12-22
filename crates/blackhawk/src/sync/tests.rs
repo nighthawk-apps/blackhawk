@@ -1220,3 +1220,335 @@ fn truncated_window_never_advances_past_covered_height() {
     assert_eq!(got.scan_end, 110);
     assert!(got.slots.is_empty());
 }
+
+fn make_omr_block(
+    height: u32,
+    hash: [u8; 32],
+    prev_hash: [u8; 32],
+    tx_hash: [u8; 32],
+    coin: [u8; 32],
+    encrypted_note: Vec<u8>,
+    func_code: u32,
+) -> crate::lightwallet_client::LightCompactBlock {
+    crate::lightwallet_client::LightCompactBlock {
+        height,
+        hash: hash.to_vec(),
+        prev_hash: prev_hash.to_vec(),
+        timestamp: 1_766_000_000,
+        txs: vec![crate::lightwallet_client::LightCompactTx {
+            tx_hash: tx_hash.to_vec(),
+            outputs: vec![crate::lightwallet_client::LightCompactOutput {
+                coin: coin.to_vec(),
+                encrypted_note,
+                value_commit: Vec::new(),
+                token_commit: Vec::new(),
+                omr_clue: Vec::new(),
+                omr_metadata_enc: Vec::new(),
+                func_code,
+            }],
+            nullifiers: Vec::new(),
+            fee: 0,
+        }],
+    }
+}
+
+#[test]
+fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
+    let h100 = [0x10u8; 32];
+    let h99 = [0x09u8; 32];
+    let tx1 = [0xA1u8; 32];
+    let tx2 = [0xA2u8; 32];
+    let coin1 = [0xC1u8; 32];
+    let coin2 = [0xC2u8; 32];
+    let note = vec![0x55u8; 64];
+
+    // 1. Malformed extra block (short hash) rejected by validate_compact_block_batch.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let mut bad_extra = make_omr_block(101, [0x11; 32], h100, tx2, coin2, note.clone(), 6);
+    bad_extra.hash = vec![0x11; 16];
+    let err = omr::merge_compact_blocks(&mut base, vec![bad_extra], None).unwrap_err();
+    assert!(err.contains("hash is 16 bytes"), "{err}");
+
+    // 2. Conflicting hash at same height rejected.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let conflict_hash = make_omr_block(100, [0xFF; 32], h99, tx2, coin2, note.clone(), 6);
+    let err = omr::merge_compact_blocks(&mut base, vec![conflict_hash], None).unwrap_err();
+    assert!(err.contains("Conflicting block hash"), "{err}");
+
+    // 3. Conflicting prev_hash at same height rejected.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let conflict_prev = make_omr_block(100, h100, [0xEE; 32], tx2, coin2, note.clone(), 6);
+    let err = omr::merge_compact_blocks(&mut base, vec![conflict_prev], None).unwrap_err();
+    assert!(err.contains("Conflicting block prev_hash"), "{err}");
+
+    // 4a. Identical clued token mint present in BOTH PIR and `extra` deduplicates cleanly to 1 output.
+    let mint_code = crate::note_batch::MONEY_FUNC_TOKEN_MINT;
+    let mut base = vec![make_omr_block(
+        100,
+        h100,
+        h99,
+        tx1,
+        coin1,
+        note.clone(),
+        mint_code,
+    )];
+    let identical_extra = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
+    omr::merge_compact_blocks(&mut base, vec![identical_extra], None).unwrap();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].txs.len(), 1);
+    assert_eq!(base[0].txs[0].outputs.len(), 1);
+    assert_eq!(base[0].txs[0].outputs[0].coin, coin1.to_vec());
+
+    // Identical clued mint alongside a second distinct output in the same tx keeps both once.
+    let mut base = vec![make_omr_block(
+        100,
+        h100,
+        h99,
+        tx1,
+        coin1,
+        note.clone(),
+        mint_code,
+    )];
+    let mut mixed_extra = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
+    mixed_extra.txs[0]
+        .outputs
+        .push(crate::lightwallet_client::LightCompactOutput {
+            coin: coin2.to_vec(),
+            encrypted_note: vec![0x66u8; 64],
+            value_commit: Vec::new(),
+            token_commit: Vec::new(),
+            omr_clue: Vec::new(),
+            omr_metadata_enc: Vec::new(),
+            func_code: mint_code,
+        });
+    omr::merge_compact_blocks(&mut base, vec![mixed_extra], None).unwrap();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].txs.len(), 1);
+    assert_eq!(base[0].txs[0].outputs.len(), 2);
+
+    // 4b. Matching (height, tx_hash, coin) with conflicting func_code or encrypted_note rejected.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let conflict_func = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
+    let err = omr::merge_compact_blocks(&mut base, vec![conflict_func], None).unwrap_err();
+    assert!(err.contains("Duplicate coin"), "{err}");
+
+    let mut base = vec![make_omr_block(
+        100,
+        h100,
+        h99,
+        tx1,
+        coin1,
+        note.clone(),
+        mint_code,
+    )];
+    let conflict_note = make_omr_block(100, h100, h99, tx1, coin1, vec![0x99u8; 64], mint_code);
+    let err = omr::merge_compact_blocks(&mut base, vec![conflict_note], None).unwrap_err();
+    assert!(err.contains("Duplicate coin"), "{err}");
+
+    // Matching coin in a different transaction rejected even if payload matches.
+    let mut base = vec![make_omr_block(
+        100,
+        h100,
+        h99,
+        tx1,
+        coin1,
+        note.clone(),
+        mint_code,
+    )];
+    let dup_other_tx = make_omr_block(100, h100, h99, tx2, coin1, note.clone(), mint_code);
+    let err = omr::merge_compact_blocks(&mut base, vec![dup_other_tx], None).unwrap_err();
+    assert!(err.contains("Duplicate coin"), "{err}");
+
+    // 4c. Intra-source duplicate within `extra` rejected (both with and without PIR overlap).
+    let mut base = Vec::new();
+    let mut dup_in_extra = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
+    let repeated = dup_in_extra.txs[0].outputs[0].clone();
+    dup_in_extra.txs[0].outputs.push(repeated);
+    let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra.clone()], None).unwrap_err();
+    assert!(err.contains("Duplicate coin in extra"), "{err}");
+
+    let mut base = vec![make_omr_block(
+        100,
+        h100,
+        h99,
+        tx1,
+        coin1,
+        note.clone(),
+        mint_code,
+    )];
+    let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra], None).unwrap_err();
+    assert!(err.contains("Duplicate coin in extra"), "{err}");
+
+    // Intra-source duplicate within PIR (`base`) rejected.
+    let mut dup_in_base = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
+    let repeated = dup_in_base.txs[0].outputs[0].clone();
+    dup_in_base.txs[0].outputs.push(repeated);
+    let mut base = vec![dup_in_base];
+    let err = omr::merge_compact_blocks(&mut base, Vec::new(), None).unwrap_err();
+    assert!(err.contains("Duplicate coin in compact block"), "{err}");
+
+    // 5. Broken adjacent chaining across merged blocks rejected.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let broken_chain = make_omr_block(101, [0x11; 32], [0xBB; 32], tx2, coin2, note.clone(), 6);
+    let err = omr::merge_compact_blocks(&mut base, vec![broken_chain], None).unwrap_err();
+    assert!(err.contains("parent-hash chaining"), "{err}");
+
+    // 6. Valid distinct coin at same height merges cleanly.
+    let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
+    let ok_extra = make_omr_block(100, h100, h99, tx2, coin2, note, 6);
+    omr::merge_compact_blocks(&mut base, vec![ok_extra], None).unwrap();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].txs.len(), 2);
+}
+
+#[test]
+fn trial_decrypt_paths_reject_conflicting_compact_output_body_headers() {
+    let make_body = |hash: [u8; 32],
+                     prev_hash: [u8; 32],
+                     coin: [u8; 32]|
+     -> crate::lightwallet_client::CompactOutputBodyDto {
+        crate::lightwallet_client::CompactOutputBodyDto {
+            height: 100,
+            hash: hash.to_vec(),
+            prev_hash: prev_hash.to_vec(),
+            coin: coin.to_vec(),
+            encrypted_note: vec![0x55u8; 64],
+            omr_clue: Vec::new(),
+            omr_metadata_enc: Vec::new(),
+            tx_hash: [0xA1u8; 32].to_vec(),
+            func_code: 3,
+        }
+    };
+
+    let conflicting_hash = vec![
+        make_body([0x10; 32], [0x09; 32], [0xC1; 32]),
+        make_body([0x11; 32], [0x09; 32], [0xC2; 32]),
+    ];
+    let conflicting_prev = vec![
+        make_body([0x10; 32], [0x09; 32], [0xC1; 32]),
+        make_body([0x10; 32], [0x08; 32], [0xC2; 32]),
+    ];
+
+    // Default trial-decrypt helper (`trial::trial_blocks_from_bodies`) rejects both conflicts.
+    let err = trial::trial_blocks_from_bodies(conflicting_hash.clone(), 100, 100).unwrap_err();
+    assert!(err.contains("Conflicting block header metadata"), "{err}");
+    let err = trial::trial_blocks_from_bodies(conflicting_prev.clone(), 100, 100).unwrap_err();
+    assert!(err.contains("Conflicting block header metadata"), "{err}");
+
+    // OMR non-strict `load_window_blocks_with(..., trial_decrypt_all=true)` rejects both conflicts.
+    smol::block_on(async {
+        let err = omr::load_window_blocks_with(
+            &[],
+            true,
+            true,
+            || async { Err("should not call pir".into()) },
+            || async { Err("should not call dummy pir".into()) },
+            || async { Ok(conflicting_hash) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Conflicting block header metadata"), "{err}");
+
+        let err = omr::load_window_blocks_with(
+            &[],
+            true,
+            true,
+            || async { Err("should not call pir".into()) },
+            || async { Err("should not call dummy pir".into()) },
+            || async { Ok(conflicting_prev) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Conflicting block header metadata"), "{err}");
+    });
+}
+
+#[test]
+fn merge_compact_blocks_verifies_window_end_hash() {
+    let h110 = [0x44u8; 32];
+    let wrong_end = [0x99u8; 32];
+    let h109 = [0x43u8; 32];
+    let note = vec![0x55u8; 64];
+
+    let mut blocks = Vec::new();
+    let extra = vec![make_omr_block(
+        110,
+        wrong_end,
+        h109,
+        [1u8; 32],
+        [2u8; 32],
+        note.clone(),
+        crate::note_batch::MONEY_FUNC_TOKEN_MINT,
+    )];
+    let err = omr::merge_compact_blocks(&mut blocks, extra, Some((110, h110))).unwrap_err();
+    assert!(err.contains("window_end_hash"), "{err}");
+
+    let mut blocks = Vec::new();
+    let extra_ok = vec![make_omr_block(
+        110,
+        h110,
+        h109,
+        [1u8; 32],
+        [2u8; 32],
+        note,
+        crate::note_batch::MONEY_FUNC_TOKEN_MINT,
+    )];
+    omr::merge_compact_blocks(&mut blocks, extra_ok, Some((110, h110))).unwrap();
+    assert_eq!(blocks.len(), 1);
+}
+
+#[test]
+fn precompute_omr_window_hits_includes_extra_mint_heights_when_matching_empty() {
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{note::AeadEncryptedNote, BaseBlind, FuncId, Keypair, ScalarBlind};
+    use darkfi_sdk::pasta::group::ff::Field;
+    use darkfi_sdk::pasta::pallas;
+    use darkfi_serial::serialize;
+    use rand::rngs::OsRng;
+
+    let kp = Keypair::random(&mut OsRng);
+    let note = MoneyNote {
+        value: 777_000,
+        token_id: *DARK_TOKEN_ID,
+        spend_hook: FuncId::none(),
+        user_data: pallas::Base::ZERO,
+        coin_blind: BaseBlind::random(&mut OsRng),
+        value_blind: ScalarBlind::random(&mut OsRng),
+        token_blind: BaseBlind::random(&mut OsRng),
+        memo: Vec::new(),
+    };
+    let coin = CoinAttributes {
+        public_key: kp.public,
+        value: note.value,
+        token_id: note.token_id,
+        spend_hook: note.spend_hook,
+        user_data: note.user_data,
+        blind: note.coin_blind,
+    }
+    .to_coin();
+    let enc_note = AeadEncryptedNote::encrypt(&note, &kp.public, &mut OsRng).unwrap();
+    let coin_bytes = coin.to_bytes();
+
+    let blocks = vec![make_omr_block(
+        105,
+        [0x55; 32],
+        [0x54; 32],
+        [0x77; 32],
+        coin_bytes,
+        serialize(&enc_note),
+        crate::note_batch::MONEY_FUNC_TOKEN_MINT,
+    )];
+
+    // Strict OMR (trial_decrypt_all=false) with EMPTY matching_heights, but
+    // extra_heights=[105] must still precompute and decrypt the token-mint note.
+    let hits =
+        omr::precompute_omr_window_hits(&[kp.secret], &blocks, 100, 110, 100, false, &[], &[105])
+            .expect(
+            "extra token-mint heights must trigger precompute even when matching_heights is empty",
+        );
+    let (decrypted, _) = hits
+        .get(coin_bytes.as_slice())
+        .expect("token-mint note must be present in precomputed hits");
+    assert_eq!(decrypted.value, 777_000);
+}

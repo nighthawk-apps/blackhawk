@@ -1184,3 +1184,507 @@ fn pir_chunk_decode_cap_fits_a_full_chunk() {
         assert!(pir_chunk_max_bytes(stripes) < stripes * (max + 64) + 64);
     }
 }
+
+// =========================================================================
+// BH-01: gRPC message caps & streaming item/byte caps
+// =========================================================================
+
+#[test]
+fn grpc_decode_cap_is_lowered_and_stream_budget_enforces_item_and_byte_caps() {
+    assert_eq!(MAX_GRPC_DECODING_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_GRPC_ENCODING_BYTES, 160 * 1024 * 1024);
+
+    let mut by_items = StreamBudget::new("TestStream", 2, 1024);
+    by_items.record(100).unwrap();
+    by_items.record(100).unwrap();
+    let err = by_items.record(100).unwrap_err();
+    assert!(err.contains("exceeded item cap"), "{err}");
+
+    let mut by_bytes = StreamBudget::new("TestStream", 10, 250);
+    by_bytes.record(150).unwrap();
+    let err = by_bytes.record(101).unwrap_err();
+    assert!(err.contains("exceeded cumulative byte cap"), "{err}");
+}
+
+/// Minimal real HTTP/2 gRPC loopback server for end-to-end `LightwalletClient`
+/// wire tests (BH-01 stream caps, decode cap, and BH-05 TreeState / GetBlock).
+#[derive(Clone)]
+struct MockLwdGrpcService {
+    block_range_blocks: Arc<Vec<lightwallet_proto::CompactBlock>>,
+    tree_state: Arc<Option<lightwallet_proto::TreeState>>,
+    single_block: Arc<Option<lightwallet_proto::CompactBlock>>,
+}
+
+impl tonic::server::NamedService for MockLwdGrpcService {
+    const NAME: &'static str = "darkfi.lightwallet.DarkFiLightWallet";
+}
+
+impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLwdGrpcService {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let path = req.uri().path().to_string();
+        let blocks = Arc::clone(&self.block_range_blocks);
+        let tree_state = Arc::clone(&self.tree_state);
+        let single_block = Arc::clone(&self.single_block);
+        Box::pin(async move {
+            let resp = match path.as_str() {
+                "/darkfi.lightwallet.DarkFiLightWallet/GetBlockRange" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    struct BlockRangeSvc(Arc<Vec<lightwallet_proto::CompactBlock>>);
+                    impl tonic::server::ServerStreamingService<lightwallet_proto::BlockRange> for BlockRangeSvc {
+                        type Response = lightwallet_proto::CompactBlock;
+                        type ResponseStream = std::pin::Pin<
+                            Box<
+                                dyn futures::Stream<
+                                        Item = Result<
+                                            lightwallet_proto::CompactBlock,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+                        type Future = std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = Result<
+                                            tonic::Response<Self::ResponseStream>,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::BlockRange>,
+                        ) -> Self::Future {
+                            let items = (*self.0).clone();
+                            let stream = futures::stream::iter(items.into_iter().map(Ok));
+                            Box::pin(async move {
+                                Ok(tonic::Response::new(
+                                    Box::pin(stream) as Self::ResponseStream
+                                ))
+                            })
+                        }
+                    }
+                    grpc.server_streaming(BlockRangeSvc(blocks), req).await
+                }
+                "/darkfi.lightwallet.DarkFiLightWallet/GetTreeState" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    struct TreeSvc(Arc<Option<lightwallet_proto::TreeState>>);
+                    impl tonic::server::UnaryService<lightwallet_proto::BlockHeight> for TreeSvc {
+                        type Response = lightwallet_proto::TreeState;
+                        type Future = std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = Result<
+                                            tonic::Response<lightwallet_proto::TreeState>,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::BlockHeight>,
+                        ) -> Self::Future {
+                            let val = (*self.0).clone();
+                            Box::pin(async move {
+                                match val {
+                                    Some(ts) => Ok(tonic::Response::new(ts)),
+                                    None => Err(tonic::Status::not_found("no tree state")),
+                                }
+                            })
+                        }
+                    }
+                    grpc.unary(TreeSvc(tree_state), req).await
+                }
+                "/darkfi.lightwallet.DarkFiLightWallet/GetBlock" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .max_encoding_message_size(MAX_GRPC_ENCODING_BYTES);
+                    struct BlockSvc(Arc<Option<lightwallet_proto::CompactBlock>>);
+                    impl tonic::server::UnaryService<lightwallet_proto::BlockHeight> for BlockSvc {
+                        type Response = lightwallet_proto::CompactBlock;
+                        type Future = std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = Result<
+                                            tonic::Response<lightwallet_proto::CompactBlock>,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::BlockHeight>,
+                        ) -> Self::Future {
+                            let val = (*self.0).clone();
+                            Box::pin(async move {
+                                match val {
+                                    Some(b) => Ok(tonic::Response::new(b)),
+                                    None => Err(tonic::Status::not_found("no block")),
+                                }
+                            })
+                        }
+                    }
+                    grpc.unary(BlockSvc(single_block), req).await
+                }
+                _ => {
+                    let mut resp = tonic::codegen::http::Response::new(tonic::body::Body::empty());
+                    *resp.status_mut() = tonic::codegen::http::StatusCode::NOT_FOUND;
+                    resp
+                }
+            };
+            Ok(resp)
+        })
+    }
+}
+
+async fn spawn_mock_lwd(svc: MockLwdGrpcService) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = async_stream::stream! {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => yield Ok::<_, std::io::Error>(stream),
+                Err(e) => {
+                    yield Err(e);
+                    break;
+                }
+            }
+        }
+    };
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn get_block_range_aborts_when_stream_exceeds_item_cap() {
+    let make_pb = |height: u32| lightwallet_proto::CompactBlock {
+        height,
+        hash: vec![height as u8; 32],
+        prev_hash: vec![0u8; 32],
+        timestamp: 1_700_000_000,
+        txs: Vec::new(),
+    };
+    // Request covers 2 heights (10..=11), but hostile server streams 3 blocks.
+    let svc = MockLwdGrpcService {
+        block_range_blocks: Arc::new(vec![make_pb(10), make_pb(11), make_pb(12)]),
+        tree_state: Arc::new(None),
+        single_block: Arc::new(None),
+    };
+    let (endpoint, handle) = spawn_mock_lwd(svc).await;
+    let client = LightwalletClient::new(&endpoint);
+    let err = client
+        .get_compact_block_range_exact(10, 11)
+        .await
+        .unwrap_err();
+    assert!(err.contains("exceeded item cap"), "unexpected err: {err}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn get_authenticated_tree_state_rejects_mismatched_height_and_bad_block_hash() {
+    let tree_data = b"serialized-money-merkle-tree".to_vec();
+    let state_root = blake3::hash(&tree_data).as_bytes().to_vec();
+
+    // 1. Mismatched height fails closed.
+    let bad_height = lightwallet_proto::TreeState {
+        height: 41,
+        tree_data: tree_data.clone(),
+        block_hash: vec![0xAA; 32],
+        state_root: state_root.clone(),
+        is_checkpoint: true,
+    };
+    let (ep, h1) = spawn_mock_lwd(MockLwdGrpcService {
+        block_range_blocks: Arc::new(Vec::new()),
+        tree_state: Arc::new(Some(bad_height)),
+        single_block: Arc::new(None),
+    })
+    .await;
+    let err = LightwalletClient::new(&ep)
+        .get_authenticated_tree_state(42)
+        .await
+        .unwrap_err();
+    assert!(err.contains("height mismatch"), "unexpected err: {err}");
+    h1.abort();
+
+    // 2. 31-byte block_hash fails closed.
+    let short_hash = lightwallet_proto::TreeState {
+        height: 42,
+        tree_data: tree_data.clone(),
+        block_hash: vec![0xAA; 31],
+        state_root: state_root.clone(),
+        is_checkpoint: true,
+    };
+    let (ep, h2) = spawn_mock_lwd(MockLwdGrpcService {
+        block_range_blocks: Arc::new(Vec::new()),
+        tree_state: Arc::new(Some(short_hash)),
+        single_block: Arc::new(None),
+    })
+    .await;
+    let err = LightwalletClient::new(&ep)
+        .get_authenticated_tree_state(42)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("block_hash is 31 bytes"),
+        "unexpected err: {err}"
+    );
+    h2.abort();
+
+    // 3. Valid height + 32-byte block_hash + matching blake3(tree_data) succeeds.
+    let good = lightwallet_proto::TreeState {
+        height: 42,
+        tree_data,
+        block_hash: vec![0xAA; 32],
+        state_root,
+        is_checkpoint: true,
+    };
+    let (ep, h3) = spawn_mock_lwd(MockLwdGrpcService {
+        block_range_blocks: Arc::new(Vec::new()),
+        tree_state: Arc::new(Some(good)),
+        single_block: Arc::new(Some(lightwallet_proto::CompactBlock {
+            height: 99,
+            hash: vec![1u8; 32],
+            prev_hash: vec![0u8; 32],
+            timestamp: 1,
+            txs: Vec::new(),
+        })),
+    })
+    .await;
+    let client = LightwalletClient::new(&ep);
+    let ok = client.get_authenticated_tree_state(42).await.unwrap();
+    assert_eq!(ok.height, 42);
+    assert_eq!(ok.block_hash.len(), 32);
+
+    // GetBlock also rejects mismatched height.
+    let blk_err = client.get_block(42).await.unwrap_err();
+    assert!(
+        blk_err.contains("height mismatch"),
+        "unexpected err: {blk_err}"
+    );
+    h3.abort();
+}
+
+#[tokio::test]
+async fn lwd_client_rejects_unary_response_exceeding_16_mib_decode_cap() {
+    // Construct a CompactBlock whose protobuf wire encoding exceeds MAX_GRPC_DECODING_BYTES (16 MiB).
+    let oversized_block = lightwallet_proto::CompactBlock {
+        height: 42,
+        hash: vec![1u8; MAX_GRPC_DECODING_BYTES + 1024],
+        prev_hash: vec![0u8; 32],
+        timestamp: 1,
+        txs: Vec::new(),
+    };
+    let svc = MockLwdGrpcService {
+        block_range_blocks: Arc::new(Vec::new()),
+        tree_state: Arc::new(None),
+        single_block: Arc::new(Some(oversized_block)),
+    };
+    let (endpoint, handle) = spawn_mock_lwd(svc).await;
+    let client = LightwalletClient::new(&endpoint);
+    let err = client.get_block(42).await.unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("length")
+            || err.to_ascii_lowercase().contains("too large")
+            || err.to_ascii_lowercase().contains("limit")
+            || err.contains("OutOfRange"),
+        "expected decode size limit rejection, got: {err}"
+    );
+    handle.abort();
+}
+
+// =========================================================================
+// BH-13: TLS SAN precedence over Subject CN
+// =========================================================================
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if content.len() < 0x80 {
+        out.push(content.len() as u8);
+    } else if content.len() <= 0xFF {
+        out.push(0x81);
+        out.push(content.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((content.len() >> 8) as u8);
+        out.push((content.len() & 0xFF) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_seq(items: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for item in items {
+        body.extend_from_slice(item);
+    }
+    der_tlv(0x30, &body)
+}
+
+/// Build a syntactically valid DER X.509v3 certificate with the given Subject CN
+/// and optional SAN entries (`dns_sans` and/or `ip_sans`) for testing
+/// `cert_hostname_matches` and `PinnedVerifier::verify_server_cert`.
+fn build_test_x509_der(
+    cn: &str,
+    dns_sans: Option<&[&str]>,
+    ip_sans: Option<&[[u8; 4]]>,
+) -> Vec<u8> {
+    // Version: [0] EXPLICIT INTEGER 2 (v3)
+    let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let serial = der_tlv(0x02, &[0x01]);
+    // ecdsa-with-SHA256: 1.2.840.10045.4.3.2
+    let sig_alg = der_seq(&[&der_tlv(
+        0x06,
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+    )]);
+    // Name with single CN (OID 2.5.4.3)
+    let name_cn = |val: &str| {
+        let atv = der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            &der_tlv(0x0C, val.as_bytes()),
+        ]);
+        der_seq(&[&der_tlv(0x31, &atv)])
+    };
+    let issuer = name_cn("Test CA");
+    let validity = der_seq(&[
+        &der_tlv(0x17, b"200101000000Z"),
+        &der_tlv(0x17, b"491231235959Z"),
+    ]);
+    let subject = name_cn(cn);
+    // SPKI: id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+    let spki_alg = der_seq(&[
+        &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+        &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+    ]);
+    let mut pubkey_bits = vec![0x00, 0x04];
+    pubkey_bits.extend_from_slice(&[0x11; 64]);
+    let spki = der_seq(&[&spki_alg, &der_tlv(0x03, &pubkey_bits)]);
+
+    let mut tbs_items: Vec<Vec<u8>> = vec![
+        version,
+        serial,
+        sig_alg.clone(),
+        issuer,
+        validity,
+        subject,
+        spki,
+    ];
+    if dns_sans.is_some() || ip_sans.is_some() {
+        let mut san_body = Vec::new();
+        if let Some(sans) = dns_sans {
+            for dns in sans {
+                // GeneralName::DNSName is context-specific implicit tag 2 (0x82).
+                san_body.extend_from_slice(&der_tlv(0x82, dns.as_bytes()));
+            }
+        }
+        if let Some(ips) = ip_sans {
+            for ip in ips {
+                // GeneralName::IPAddress is context-specific implicit tag 7 (0x87).
+                san_body.extend_from_slice(&der_tlv(0x87, ip));
+            }
+        }
+        let san_value = der_tlv(0x30, &san_body);
+        // OID 2.5.29.17 (subjectAltName)
+        let san_ext = der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x1D, 0x11]),
+            &der_tlv(0x04, &san_value),
+        ]);
+        let exts = der_seq(&[&san_ext]);
+        tbs_items.push(der_tlv(0xA3, &exts));
+    }
+    let refs: Vec<&[u8]> = tbs_items.iter().map(Vec::as_slice).collect();
+    let tbs = der_seq(&refs);
+    let sig_bits = der_tlv(
+        0x03,
+        &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+    );
+    der_seq(&[&tbs, &sig_alg, &sig_bits])
+}
+
+#[test]
+fn cert_hostname_matches_never_falls_back_to_cn_when_any_san_exists() {
+    use rustls::client::danger::ServerCertVerifier;
+    use sha2::{Digest, Sha256};
+
+    // 1. Cert has matching CN ("target.lightwalletd.com") but mismatched DNSName SAN ("other.example.com").
+    let der = build_test_x509_der(
+        "target.lightwalletd.com",
+        Some(&["other.example.com"]),
+        None,
+    );
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+    assert!(!cert_hostname_matches(&cert, "target.lightwalletd.com"));
+    assert!(cert_hostname_matches(&cert, "other.example.com"));
+
+    // Verify end-to-end through PinnedVerifier with the matching leaf SHA-256 pin.
+    let pin: [u8; 32] = Sha256::digest(&der).into();
+    let verifier = PinnedVerifier {
+        pinned_sha256: vec![pin],
+    };
+    let cert_der = rustls::pki_types::CertificateDer::from(der);
+    let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1_766_000_000));
+    let target_name = rustls::pki_types::ServerName::try_from("target.lightwalletd.com").unwrap();
+    let err = verifier
+        .verify_server_cert(&cert_der, &[], &target_name, &[], now)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+    );
+    let san_name = rustls::pki_types::ServerName::try_from("other.example.com").unwrap();
+    assert!(verifier
+        .verify_server_cert(&cert_der, &[], &san_name, &[], now)
+        .is_ok());
+
+    // 2. Cert has matching CN ("target.lightwalletd.com") and an IP-only SAN extension
+    // (no DNSName entries): must NOT fall back to Subject CN.
+    let ip_san_der = build_test_x509_der("target.lightwalletd.com", None, Some(&[[192, 0, 2, 1]]));
+    let (_, ip_san_cert) = x509_parser::parse_x509_certificate(&ip_san_der).unwrap();
+    assert!(!cert_hostname_matches(
+        &ip_san_cert,
+        "target.lightwalletd.com"
+    ));
+    let ip_pin: [u8; 32] = Sha256::digest(&ip_san_der).into();
+    let ip_verifier = PinnedVerifier {
+        pinned_sha256: vec![ip_pin],
+    };
+    let ip_cert_der = rustls::pki_types::CertificateDer::from(ip_san_der);
+    let err = ip_verifier
+        .verify_server_cert(&ip_cert_der, &[], &target_name, &[], now)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+    );
+
+    // 3. Without any SAN extension, Subject CN fallback still applies.
+    let cn_only_der = build_test_x509_der("legacy.lightwalletd.com", None, None);
+    let (_, cn_only_cert) = x509_parser::parse_x509_certificate(&cn_only_der).unwrap();
+    assert!(cert_hostname_matches(
+        &cn_only_cert,
+        "legacy.lightwalletd.com"
+    ));
+    assert!(!cert_hostname_matches(&cn_only_cert, "other.example.com"));
+}

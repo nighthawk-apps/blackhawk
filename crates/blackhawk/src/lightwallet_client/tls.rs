@@ -37,14 +37,17 @@ pub(super) fn cert_hostname_matches(
     host: &str,
 ) -> bool {
     use x509_parser::extensions::GeneralName;
-    if let Ok(Some(san)) = cert.subject_alternative_name() {
-        for name in &san.value.general_names {
-            if let GeneralName::DNSName(dns) = name {
-                if dns_name_matches(dns, host) {
-                    return true;
-                }
-            }
+    match cert.subject_alternative_name() {
+        Ok(Some(san)) => {
+            // Whenever any SAN extension is present (even IP-only or without
+            // DNSName entries), match strictly against its DNSName entries and
+            // never fall back to Subject CN.
+            return san.value.general_names.iter().any(
+                |name| matches!(name, GeneralName::DNSName(dns) if dns_name_matches(dns, host)),
+            );
         }
+        Ok(None) => {}
+        Err(_) => return false,
     }
     cert.subject().iter_common_name().any(|cn| {
         cn.as_str()
