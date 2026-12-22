@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use nym_smolmix::{TcpStream as MixTcpStream, Tunnel};
@@ -29,10 +30,12 @@ use tokio::sync::Mutex;
 /// Default localhost SOCKS5 port for the Nym proxy.
 pub const DEFAULT_NYM_SOCKS_PORT: u16 = 1080;
 
-/// Per-attempt DNS query timeout (a fresh socket is used for each attempt).
+/// Give up on a DNS lookup after this long, all resolvers together.
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
-/// Public resolvers tried in turn through the mixnet, so one slow resolver or
-/// exit path does not fail the lookup (and tear down the tunnel).
+/// How long one resolver has to answer before the next is asked as well.
+const RESOLVER_STAGGER: Duration = Duration::from_secs(2);
+/// Public resolvers asked through the mixnet, so one slow resolver or exit
+/// path does not fail the lookup (and tear down the tunnel).
 const DNS_RESOLVERS: [[u8; 4]; 3] = [[1, 1, 1, 1], [9, 9, 9, 9], [8, 8, 8, 8]];
 /// Looked up to tell a dead tunnel from an unreachable destination.
 const HEALTH_PROBE_HOST: &str = "nymtech.net";
@@ -44,9 +47,13 @@ const DNS_TTL: Duration = Duration::from_secs(300);
 const MAX_DNS_CACHE_ENTRIES: usize = 256;
 /// Give up on a TCP connect through the mixnet after this long.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Check the tunnel when a TCP connect has taken this long.
+const TCP_CONNECT_SLOW: Duration = Duration::from_secs(8);
 /// Give up on tunnel bootstrap after this long. The bootstrap holds the
 /// tunnel lock, so a hang here would otherwise block every caller forever.
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Tunnels to build before giving up. Each one picks an exit gateway at random.
+const TUNNEL_ATTEMPTS: usize = 3;
 
 const NYM_STOPPED: u8 = 0;
 const NYM_BOOTSTRAPPING: u8 = 1;
@@ -377,8 +384,8 @@ async fn wait_for_stop() {
     }
 }
 
-/// Minimal SOCKS5 CONNECT handler. Prefer RFC 1929 username/password when the
-/// client offers it, and still accept method 0x00 so existing callers work.
+/// Minimal SOCKS5 CONNECT handler. Callers must log in with this process's
+/// username and password (RFC 1929).
 async fn handle_socks_conn(mut inbound: TcpStream) -> Result<(), String> {
     accept_socks_greeting(&mut inbound).await?;
 
@@ -486,23 +493,16 @@ async fn get_tunnel() -> Result<(u64, Tunnel), String> {
     let start = Instant::now();
     let rebuilding = slot.next_gen > 0;
     NYM_REBUILDING.store(rebuilding, Ordering::SeqCst);
-    let built = tokio::time::timeout(BOOTSTRAP_TIMEOUT, Tunnel::builder().build()).await;
+    let built = first_working(build_tunnel, carries_traffic, |tunnel| {
+        tokio::spawn(async move { tunnel.shutdown().await });
+    })
+    .await;
     NYM_REBUILDING.store(false, Ordering::SeqCst);
-    let tunnel = match built {
-        Ok(Ok(tunnel)) => tunnel,
-        Ok(Err(e)) => {
-            if rebuilding {
-                NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
-            }
-            return Err(format!("failed to bootstrap Nym mixnet tunnel: {e}"));
+    let tunnel = built.inspect_err(|_| {
+        if rebuilding {
+            NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
         }
-        Err(_) => {
-            if rebuilding {
-                NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
-            }
-            return Err("Nym mixnet tunnel bootstrap timed out".to_string());
-        }
-    };
+    })?;
     tracing::info!("Nym mixnet tunnel ready in {:?}", start.elapsed());
     let gen = slot.next_gen;
     slot.next_gen += 1;
@@ -510,6 +510,44 @@ async fn get_tunnel() -> Result<(u64, Tunnel), String> {
     NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
     mark_healthy(gen);
     Ok((gen, tunnel))
+}
+
+async fn build_tunnel() -> Result<Tunnel, String> {
+    match tokio::time::timeout(BOOTSTRAP_TIMEOUT, Tunnel::builder().build()).await {
+        Ok(Ok(tunnel)) => Ok(tunnel),
+        Ok(Err(e)) => Err(format!("failed to bootstrap Nym mixnet tunnel: {e}")),
+        Err(_) => Err("Nym mixnet tunnel bootstrap timed out".to_string()),
+    }
+}
+
+/// The first tunnel that carries traffic. Some exit gateways accept a tunnel
+/// and then forward nothing. A caller given one of those waits for its own
+/// timeouts, over and over, before the tunnel is replaced.
+async fn first_working<T: Clone, B, P>(
+    build: impl Fn() -> B,
+    works: impl Fn(T) -> P,
+    discard: impl Fn(T),
+) -> Result<T, String>
+where
+    B: std::future::Future<Output = Result<T, String>>,
+    P: std::future::Future<Output = bool>,
+{
+    for attempt in 0..TUNNEL_ATTEMPTS {
+        let tunnel = build().await?;
+        if works(tunnel.clone()).await {
+            return Ok(tunnel);
+        }
+        tracing::warn!("Nym exit gateway forwards no traffic (attempt {attempt}); trying another");
+        discard(tunnel);
+    }
+    Err("no Nym exit gateway forwards traffic".to_string())
+}
+
+/// Whether a DNS lookup through `tunnel` gets an answer.
+async fn carries_traffic(tunnel: Tunnel) -> bool {
+    lookup(&tunnel, HEALTH_PROBE_HOST, RecordType::A)
+        .await
+        .is_ok()
 }
 
 /// Discard the cached tunnel if it is still generation `gen`, so the next
@@ -549,23 +587,41 @@ async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
         }
     };
 
-    let err = match tokio::time::timeout(
+    let connect = tokio::time::timeout(
         TCP_CONNECT_TIMEOUT,
         tunnel.tcp_connect(SocketAddr::new(ip, port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => {
+    );
+    match unless_dead(connect, carries_traffic(tunnel.clone())).await {
+        Some(Ok(Ok(stream))) => {
             mark_healthy(gen);
-            return Ok(stream);
+            Ok(stream)
         }
-        Ok(Err(e)) => format!("mixnet TCP connect failed: {e}"),
-        Err(_) => "mixnet TCP connect timed out".to_string(),
-    };
-    if !tunnel_is_healthy(gen, &tunnel).await {
-        invalidate_tunnel(gen).await;
+        Some(Ok(Err(e))) => Err(format!("mixnet TCP connect failed: {e}")),
+        Some(Err(_)) => Err("mixnet TCP connect timed out".to_string()),
+        None => {
+            invalidate_tunnel(gen).await;
+            Err("Nym tunnel stopped forwarding traffic".to_string())
+        }
     }
-    Err(err)
+}
+
+/// Wait for `connect`, but give up with `None` when it is slow and the tunnel
+/// turns out to be dead. A connect that is slow or fails over a live tunnel only
+/// means that the destination is offline.
+async fn unless_dead<T>(
+    connect: impl std::future::Future<Output = T>,
+    tunnel_works: impl std::future::Future<Output = bool>,
+) -> Option<T> {
+    let found_dead = async {
+        tokio::time::sleep(TCP_CONNECT_SLOW).await;
+        if tunnel_works.await {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        connected = connect => Some(connected),
+        () = found_dead => None,
+    }
 }
 
 fn mark_healthy(gen: u64) {
@@ -621,20 +677,11 @@ async fn tunnel_is_healthy(gen: u64, tunnel: &Tunnel) -> bool {
     if recent {
         return true;
     }
-    for resolver in DNS_RESOLVERS.iter().take(2) {
-        let probe = tokio::time::timeout(
-            DNS_TIMEOUT,
-            race_udp_tcp_dns(
-                dns_query(tunnel, HEALTH_PROBE_HOST, *resolver, RecordType::A),
-                dns_query_tcp(tunnel, HEALTH_PROBE_HOST, *resolver, RecordType::A),
-            ),
-        );
-        if matches!(probe.await, Ok(Ok(_))) {
-            mark_healthy(gen);
-            return true;
-        }
+    let healthy = carries_traffic(tunnel.clone()).await;
+    if healthy {
+        mark_healthy(gen);
     }
-    false
+    healthy
 }
 
 /// Resolve `host` through the mixnet unless it is an IP literal or freshly
@@ -649,68 +696,64 @@ async fn resolve_over_nym(tunnel: &Tunnel, host: &str) -> Result<Option<IpAddr>,
         return Ok(Some(ip));
     }
 
-    match query_resolvers_for_type(tunnel, host, RecordType::A).await {
-        Ok(Some(ip)) => {
+    for record_type in [RecordType::A, RecordType::AAAA] {
+        if let Some(ip) = lookup(tunnel, host, record_type).await? {
             dns_cache_put(host, ip);
             return Ok(Some(ip));
         }
-        Ok(None) => {}
-        Err(a_err) => {
-            // Fall back to AAAA before failing hard in case A returned an error or host is IPv6-only.
-            if let Ok(Some(ip)) = query_resolvers_for_type(tunnel, host, RecordType::AAAA).await {
-                dns_cache_put(host, ip);
-                return Ok(Some(ip));
-            }
-            return Err(a_err);
-        }
     }
-
-    match query_resolvers_for_type(tunnel, host, RecordType::AAAA).await {
-        Ok(Some(ip)) => {
-            dns_cache_put(host, ip);
-            Ok(Some(ip))
-        }
-        Ok(None) => Ok(None),
-        Err(e) => {
-            // Do not fail hard if A already succeeded with NXDomain/NODATA and AAAA had a resolver hiccup.
-            tracing::debug!("mixnet AAAA fallback failed: {e}");
-            Ok(None)
-        }
-    }
+    Ok(None)
 }
 
-async fn query_resolvers_for_type(
+/// One lookup through the mixnet, over UDP and TCP at once.
+async fn lookup(
     tunnel: &Tunnel,
     host: &str,
     record_type: RecordType,
 ) -> Result<Option<IpAddr>, String> {
-    let mut last_err = String::new();
-    // Race UDP and TCP per resolver. One 8s budget covers both transports so a
-    // blackholed UDP path cannot burn 3×8s before TCP is tried.
-    for (attempt, resolver) in DNS_RESOLVERS.iter().enumerate() {
-        let query = tokio::time::timeout(
-            DNS_TIMEOUT,
-            race_udp_tcp_dns(
-                dns_query(tunnel, host, *resolver, record_type),
-                dns_query_tcp(tunnel, host, *resolver, record_type),
-            ),
+    first_answer(|resolver| {
+        race_udp_tcp_dns(
+            dns_query(tunnel, host, resolver, record_type),
+            dns_query_tcp(tunnel, host, resolver, record_type),
         )
-        .await
-        .map_err(|_| "mixnet DNS lookup timed out".to_string())
-        .and_then(|r| r);
-        match query {
-            Ok(answer) => return Ok(answer),
-            Err(e) => {
-                tracing::warn!(
-                    "mixnet DNS {:?} lookup failed (attempt {attempt}): {}",
-                    record_type,
-                    crate::sync::redact_sync_error(&e)
-                );
-                last_err = e;
+    })
+    .await
+    .inspect_err(|e| {
+        tracing::warn!(
+            "mixnet DNS {record_type:?} lookup failed: {}",
+            crate::sync::redact_sync_error(e)
+        );
+    })
+}
+
+/// The first answer from [`DNS_RESOLVERS`]. A resolver that has not answered
+/// after [`RESOLVER_STAGGER`] stays in the race while the next one is asked.
+async fn first_answer<F, Q>(query: F) -> Result<Option<IpAddr>, String>
+where
+    F: Fn([u8; 4]) -> Q,
+    Q: std::future::Future<Output = Result<Option<IpAddr>, String>>,
+{
+    let query = &query;
+    let mut queries: FuturesUnordered<_> = (0u32..)
+        .zip(DNS_RESOLVERS)
+        .map(|(turn, resolver)| async move {
+            tokio::time::sleep(RESOLVER_STAGGER * turn).await;
+            query(resolver).await
+        })
+        .collect();
+    let first = async {
+        let mut last_err = String::new();
+        while let Some(answer) = queries.next().await {
+            match answer {
+                Ok(answer) => return Ok(answer),
+                Err(e) => last_err = e,
             }
         }
-    }
-    Err(last_err)
+        Err(last_err)
+    };
+    tokio::time::timeout(DNS_TIMEOUT, first)
+        .await
+        .unwrap_or_else(|_| Err("mixnet DNS lookup timed out".to_string()))
 }
 
 /// One DNS query to `resolver` over a fresh tunnel UDP socket.
@@ -1067,6 +1110,84 @@ mod tests {
         assert!(msg.metadata.recursion_desired);
         assert_eq!(msg.queries.len(), 1);
         assert_eq!(msg.queries[0].query_type(), RecordType::A);
+    }
+
+    const ANSWER: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+    /// A silent resolver costs one stagger, not its whole timeout.
+    #[tokio::test]
+    async fn a_silent_resolver_does_not_hold_up_the_lookup() {
+        let started = Instant::now();
+        let answer = first_answer(|resolver| async move {
+            if resolver == DNS_RESOLVERS[0] {
+                std::future::pending::<()>().await;
+            }
+            Ok(Some(ANSWER))
+        })
+        .await;
+        assert_eq!(answer, Ok(Some(ANSWER)));
+        assert!(started.elapsed() < RESOLVER_STAGGER * 2);
+    }
+
+    #[tokio::test]
+    async fn only_one_resolver_is_asked_when_it_answers() {
+        let asked = StdMutex::new(Vec::new());
+        let answer = first_answer(|resolver| {
+            asked.lock().unwrap().push(resolver);
+            async { Ok(None) }
+        })
+        .await;
+        assert_eq!(answer, Ok(None));
+        assert_eq!(*asked.lock().unwrap(), [DNS_RESOLVERS[0]]);
+    }
+
+    /// A dead tunnel is noticed after one timeout for all resolvers together.
+    #[tokio::test]
+    async fn a_dead_tunnel_is_noticed_after_one_timeout() {
+        let started = Instant::now();
+        let answer = first_answer(|_| std::future::pending()).await;
+        assert_eq!(answer, Err("mixnet DNS lookup timed out".to_string()));
+        assert!(started.elapsed() < DNS_TIMEOUT + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn an_exit_gateway_that_forwards_nothing_is_replaced() {
+        let built = AtomicU8::new(0);
+        let build = || async { Ok(built.fetch_add(1, Ordering::SeqCst)) };
+        let discarded = StdMutex::new(Vec::new());
+        let discard = |tunnel| discarded.lock().unwrap().push(tunnel);
+
+        let working = first_working(build, |tunnel| async move { tunnel == 2 }, discard).await;
+        assert_eq!(working, Ok(2));
+        assert_eq!(*discarded.lock().unwrap(), [0, 1]);
+
+        let none = first_working(build, |_| async { false }, discard).await;
+        assert!(none.is_err());
+        assert_eq!(built.load(Ordering::SeqCst), 3 + TUNNEL_ATTEMPTS as u8);
+
+        let failed = first_working(
+            || async { Err::<u8, _>("no gateway".to_string()) },
+            |_| async { true },
+            discard,
+        )
+        .await;
+        assert_eq!(failed, Err("no gateway".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_slow_connect_ends_early_only_when_the_tunnel_is_dead() {
+        let slow = || async {
+            tokio::time::sleep(TCP_CONNECT_SLOW + Duration::from_secs(1)).await;
+            "connected"
+        };
+        let (dead, alive, quick) = tokio::join!(
+            unless_dead(slow(), async { false }),
+            unless_dead(slow(), async { true }),
+            unless_dead(async { "connected" }, async { false }),
+        );
+        assert_eq!(dead, None);
+        assert_eq!(alive, Some("connected"));
+        assert_eq!(quick, Some("connected"));
     }
 
     #[test]

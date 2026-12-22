@@ -17,6 +17,7 @@ use std::sync::{
 
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
 use arti_client::{StreamPrefs, TorClient, TorClientConfig};
+use async_compat::CompatExt;
 use futures::{AsyncReadExt, AsyncWriteExt};
 use smol::net::{TcpListener, TcpStream};
 
@@ -288,8 +289,8 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Minimal SOCKS5 CONNECT handler. Prefer RFC 1929 username/password when the
-/// client offers it, and still accept method 0x00 so existing callers work.
+/// Minimal SOCKS5 CONNECT handler. Callers must log in with this process's
+/// username and password (RFC 1929).
 async fn handle_socks_conn(
     mut inbound: TcpStream,
     tor_client: Arc<TorClient<tor_rtcompat::PreferredRuntime>>,
@@ -381,21 +382,19 @@ async fn handle_socks_conn(
         .await
         .map_err(|e| e.to_string())?;
 
-    // --- Pipe bytes both ways until either side closes ---
-    let (mut tor_read, mut tor_write) = tor_stream.split();
-    let (mut in_read, mut in_write) = inbound.split();
-
-    let client_to_tor = async {
-        let _ = futures::io::copy(&mut in_read, &mut tor_write).await;
-        let _ = tor_write.close().await;
-    };
-    let tor_to_client = async {
-        let _ = futures::io::copy(&mut tor_read, &mut in_write).await;
-        let _ = in_write.close().await;
-    };
-
-    futures::future::join(client_to_tor, tor_to_client).await;
+    relay(inbound, tor_stream).await;
     Ok(())
+}
+
+/// Pipe bytes both ways until both sides are done. A Tor stream keeps a partly
+/// filled cell back until it is flushed, and `tokio`'s copy flushes whenever
+/// its source has nothing more to give; `futures::io::copy` only does at the
+/// end, which left every request waiting for an answer that never came.
+async fn relay(
+    inbound: impl futures::AsyncRead + futures::AsyncWrite + Unpin,
+    outbound: impl futures::AsyncRead + futures::AsyncWrite + Unpin,
+) {
+    let _ = tokio::io::copy_bidirectional(&mut inbound.compat(), &mut outbound.compat()).await;
 }
 
 async fn accept_socks_greeting(inbound: &mut TcpStream) -> Result<(), String> {
@@ -456,4 +455,106 @@ async fn accept_socks_greeting(inbound: &mut TcpStream) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{ready, Context, Poll};
+
+    /// Sends nothing until it is flushed, as an Arti `DataStream` does with a
+    /// partly filled cell.
+    struct HoldsUntilFlushed {
+        stream: TcpStream,
+        held: Vec<u8>,
+    }
+
+    impl futures::AsyncRead for HoldsUntilFlushed {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl futures::AsyncWrite for HoldsUntilFlushed {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.held.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while !this.held.is_empty() {
+                let sent = ready!(Pin::new(&mut this.stream).poll_write(cx, &this.held))?;
+                this.held.drain(..sent);
+            }
+            Pin::new(&mut this.stream).poll_flush(cx)
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.stream).poll_close(cx)
+        }
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    /// A TLS hello is not a whole number of Tor cells, and the client waits for
+    /// the answer before it sends more.
+    #[test]
+    fn a_request_is_answered_while_the_client_waits() {
+        smol::block_on(async {
+            let (mut client, inbound) = socket_pair().await;
+            let (stream, mut server) = socket_pair().await;
+            let piped = smol::spawn(relay(
+                inbound,
+                HoldsUntilFlushed {
+                    stream,
+                    held: Vec::new(),
+                },
+            ));
+            let talk = async {
+                for round in 0..3u8 {
+                    let request = [round; 1_237];
+                    client.write_all(&request).await.unwrap();
+                    let mut got = [0xffu8; 1_237];
+                    server.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, request);
+                    server.write_all(b"answer").await.unwrap();
+                    let mut answer = [0u8; 6];
+                    client.read_exact(&mut answer).await.unwrap();
+                    assert_eq!(&answer, b"answer");
+                }
+                // One side closing ends the other, and the relay with it.
+                client.close().await.unwrap();
+                assert_eq!(server.read(&mut [0u8; 1]).await.unwrap(), 0);
+                server.close().await.unwrap();
+                piped.await;
+                true
+            };
+            let too_long = async {
+                smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                false
+            };
+            assert!(
+                smol::future::or(talk, too_long).await,
+                "the request never got through"
+            );
+        });
+    }
 }

@@ -992,7 +992,38 @@ fn configure_lightwallet_route(
 /// How long [`lightwallet_chain_tip`] waits for a Nym or Tor route. Arti's
 /// first bootstrap can take about two minutes.
 const CHAIN_TIP_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
-const CHAIN_TIP_ATTEMPTS: u32 = 3;
+/// One [`lightwallet_chain_tip`] attempt, dial included. A connection opened
+/// right after the mixnet tunnel comes up can stall without an error, and the
+/// proxy dial and RPC deadlines add up to two minutes. The user is looking at
+/// "create wallet" meanwhile, so give up early and dial again.
+const CHAIN_TIP_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CHAIN_TIP_ATTEMPTS: u32 = 6;
+
+/// Read the chain tip, replacing the connection after each failed or stalled
+/// attempt.
+async fn read_chain_tip(
+    client: &crate::lightwallet_client::LightwalletClient,
+    attempts: u32,
+    attempt_timeout: std::time::Duration,
+) -> Result<u32, String> {
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            smol::Timer::after(std::time::Duration::from_secs(1)).await;
+        }
+        let answer = smol::future::or(async { client.get_light_info().await }, async {
+            smol::Timer::after(attempt_timeout).await;
+            Err("GetLightInfo timed out".to_string())
+        });
+        match answer.await {
+            Ok(info) => return Ok(info.chain_tip_height),
+            Err(e) => last_err = e,
+        }
+        // The wallet shares this pooled channel, so never leave a dead one.
+        client.evict_channel().await;
+    }
+    Err(last_err)
+}
 
 /// Current lightwalletd chain tip, read before a new wallet exists so the app
 /// can store a checkpoint birthday ([`checkpoint_birthday`]) and show it with
@@ -1051,19 +1082,11 @@ pub fn lightwallet_chain_tip(
             &lightwallet_server_url,
             &tls_pins,
         );
-        let mut last_err = String::new();
-        for attempt in 0..CHAIN_TIP_ATTEMPTS {
-            if attempt > 0 {
-                smol::Timer::after(std::time::Duration::from_secs(2u64 << attempt)).await;
-            }
-            match client.get_light_info().await {
-                Ok(info) => return Ok(info.chain_tip_height),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(DarkfiWalletNativeError::ConnectionFailed(
-            crate::sync::redact_sync_error(&last_err),
-        ))
+        read_chain_tip(&client, CHAIN_TIP_ATTEMPTS, CHAIN_TIP_ATTEMPT_TIMEOUT)
+            .await
+            .map_err(|e| {
+                DarkfiWalletNativeError::ConnectionFailed(crate::sync::redact_sync_error(&e))
+            })
     })
 }
 

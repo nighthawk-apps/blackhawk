@@ -1,0 +1,3 @@
+- Tor: requests no longer stall in the in-app proxy. It never flushed partly filled Tor cells, so a TLS handshake did not leave the device and the wallet could not connect.
+- Nym: a new tunnel must carry traffic before it is used, and a tunnel that stops forwarding is replaced within seconds instead of after about a minute.
+- Creating a wallet no longer hangs on a connection that goes silent while the chain height is read.

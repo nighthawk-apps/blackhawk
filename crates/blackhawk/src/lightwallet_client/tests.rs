@@ -1208,8 +1208,9 @@ fn grpc_decode_cap_is_lowered_and_stream_budget_enforces_item_and_byte_caps() {
 
 /// Minimal real HTTP/2 gRPC loopback server for end-to-end `LightwalletClient`
 /// wire tests (BH-01 stream caps, decode cap, and BH-05 TreeState / GetBlock).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct MockLwdGrpcService {
+    light_info: Arc<Option<lightwallet_proto::LightInfo>>,
     block_range_blocks: Arc<Vec<lightwallet_proto::CompactBlock>>,
     tree_state: Arc<Option<lightwallet_proto::TreeState>>,
     single_block: Arc<Option<lightwallet_proto::CompactBlock>>,
@@ -1238,8 +1239,32 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
         let blocks = Arc::clone(&self.block_range_blocks);
         let tree_state = Arc::clone(&self.tree_state);
         let single_block = Arc::clone(&self.single_block);
+        let light_info = Arc::clone(&self.light_info);
         Box::pin(async move {
             let resp = match path.as_str() {
+                "/darkfi.lightwallet.DarkFiLightWallet/GetLightInfo" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    struct InfoSvc(Arc<Option<lightwallet_proto::LightInfo>>);
+                    impl tonic::server::UnaryService<lightwallet_proto::Empty> for InfoSvc {
+                        type Response = lightwallet_proto::LightInfo;
+                        type Future = std::future::Ready<
+                            Result<tonic::Response<lightwallet_proto::LightInfo>, tonic::Status>,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::Empty>,
+                        ) -> Self::Future {
+                            std::future::ready(
+                                (*self.0)
+                                    .clone()
+                                    .map(tonic::Response::new)
+                                    .ok_or_else(|| tonic::Status::unavailable("no info")),
+                            )
+                        }
+                    }
+                    grpc.unary(InfoSvc(light_info), req).await
+                }
                 "/darkfi.lightwallet.DarkFiLightWallet/GetBlockRange" => {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                     struct BlockRangeSvc(Arc<Vec<lightwallet_proto::CompactBlock>>);
@@ -1356,11 +1381,22 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
 }
 
 async fn spawn_mock_lwd(svc: MockLwdGrpcService) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_mock_lwd_after(0, svc).await
+}
+
+/// Like [`spawn_mock_lwd`], but the first `silent` connections are accepted and
+/// never answered.
+async fn spawn_mock_lwd_after(
+    silent: usize,
+    svc: MockLwdGrpcService,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let incoming = async_stream::stream! {
+        let mut unanswered = Vec::new();
         loop {
             match listener.accept().await {
+                Ok((stream, _)) if unanswered.len() < silent => unanswered.push(stream),
                 Ok((stream, _)) => yield Ok::<_, std::io::Error>(stream),
                 Err(e) => {
                     yield Err(e);
@@ -1378,6 +1414,36 @@ async fn spawn_mock_lwd(svc: MockLwdGrpcService) -> (String, tokio::task::JoinHa
     (format!("http://{addr}"), handle)
 }
 
+/// Right after a mixnet tunnel comes up a connection can go silent without an
+/// error. "Create wallet" waits for this height, so the next attempt must use
+/// a new connection instead of the pooled one.
+#[tokio::test]
+async fn chain_tip_is_read_over_a_new_connection_when_the_first_goes_silent() {
+    let svc = MockLwdGrpcService {
+        light_info: Arc::new(Some(lightwallet_proto::LightInfo {
+            block_height: 99_889,
+            proto_version: CLIENT_PROTO_VERSION.into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let attempt_timeout = Duration::from_millis(400);
+
+    let (endpoint, handle) = spawn_mock_lwd_after(1, svc.clone()).await;
+    let client = LightwalletClient::new(&endpoint);
+    let started = Instant::now();
+    let tip = crate::read_chain_tip(&client, 3, attempt_timeout).await;
+    assert_eq!(tip, Ok(99_889));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    handle.abort();
+
+    let (endpoint, handle) = spawn_mock_lwd_after(9, svc).await;
+    let client = LightwalletClient::new(&endpoint);
+    let tip = crate::read_chain_tip(&client, 2, attempt_timeout).await;
+    assert_eq!(tip, Err("GetLightInfo timed out".to_string()));
+    handle.abort();
+}
+
 #[tokio::test]
 async fn get_block_range_aborts_when_stream_exceeds_item_cap() {
     let make_pb = |height: u32| lightwallet_proto::CompactBlock {
@@ -1392,6 +1458,7 @@ async fn get_block_range_aborts_when_stream_exceeds_item_cap() {
         block_range_blocks: Arc::new(vec![make_pb(10), make_pb(11), make_pb(12)]),
         tree_state: Arc::new(None),
         single_block: Arc::new(None),
+        ..Default::default()
     };
     let (endpoint, handle) = spawn_mock_lwd(svc).await;
     let client = LightwalletClient::new(&endpoint);
@@ -1420,6 +1487,7 @@ async fn get_authenticated_tree_state_rejects_mismatched_height_and_bad_block_ha
         block_range_blocks: Arc::new(Vec::new()),
         tree_state: Arc::new(Some(bad_height)),
         single_block: Arc::new(None),
+        ..Default::default()
     })
     .await;
     let err = LightwalletClient::new(&ep)
@@ -1441,6 +1509,7 @@ async fn get_authenticated_tree_state_rejects_mismatched_height_and_bad_block_ha
         block_range_blocks: Arc::new(Vec::new()),
         tree_state: Arc::new(Some(short_hash)),
         single_block: Arc::new(None),
+        ..Default::default()
     })
     .await;
     let err = LightwalletClient::new(&ep)
@@ -1471,6 +1540,7 @@ async fn get_authenticated_tree_state_rejects_mismatched_height_and_bad_block_ha
             timestamp: 1,
             txs: Vec::new(),
         })),
+        ..Default::default()
     })
     .await;
     let client = LightwalletClient::new(&ep);
@@ -1501,6 +1571,7 @@ async fn lwd_client_rejects_unary_response_exceeding_16_mib_decode_cap() {
         block_range_blocks: Arc::new(Vec::new()),
         tree_state: Arc::new(None),
         single_block: Arc::new(Some(oversized_block)),
+        ..Default::default()
     };
     let (endpoint, handle) = spawn_mock_lwd(svc).await;
     let client = LightwalletClient::new(&endpoint);
