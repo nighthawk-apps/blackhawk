@@ -7,6 +7,9 @@
 all-features = false
 
 [advisories]
+# Only crates this workspace depends on directly. Newer cargo-deny defaults to
+# this; older versions list every transitive crate, so say it here.
+unmaintained = "workspace"
 # Accepted unmaintained / transitive advisories tracked for future upstream
 # migrations. New advisories fail the check until triaged.
 ignore = [
