@@ -1354,7 +1354,7 @@ dependencies = [
  "arti-client",
  "async-compat",
  "async-stream",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bech32",
  "bip39 2.2.2",
  "blackhawk-pq",
