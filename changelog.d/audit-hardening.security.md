@@ -1,7 +1,0 @@
-- Cap gRPC decoding at 16 MiB and bound the item count and bytes of every streaming RPC.
-- Strict UnifOMR: validate the token-mint blocks merged with PIR results, reject conflicting hashes and duplicate coins, and still accept a mint that arrives through both.
-- Check block header consistency in the default trial-decrypt path, and tree state height and block hash everywhere.
-- TLS: never fall back to the certificate Common Name when a Subject Alternative Name is present.
-- TURN: stop immediate Allocate retries on repeated nonces and on refused credentials, and check SOCKS5 reply versions.
-- `blackhawk-mcp`: verify the server's protocol and chain with or without a wallet and before spending, keep Tor state in a private directory, and enforce tool argument bounds.
-- Wipe more intermediate mnemonic and passphrase buffers.

@@ -1,2 +1,0 @@
-- The six-digit call safety code now has a commitment. Before, someone relaying a call with stolen contact keys could try certificates until both phones showed the same code. A call becomes active only once it has its code, so nobody can hold the code back either.
-- Call frames of every version are kept out of chat and out of the acknowledged-message envelope. They hold IP addresses.

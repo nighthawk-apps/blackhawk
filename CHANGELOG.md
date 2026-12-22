@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.4.9 (2026-12-22)
+
+### Security
+
+- Cap gRPC decoding at 16 MiB and bound the item count and bytes of every streaming RPC.
+- Strict UnifOMR: validate the token-mint blocks merged with PIR results, reject conflicting hashes and duplicate coins, and still accept a mint that arrives through both.
+- Check block header consistency in the default trial-decrypt path, and tree state height and block hash everywhere.
+- TLS: never fall back to the certificate Common Name when a Subject Alternative Name is present.
+- TURN: stop immediate Allocate retries on repeated nonces and on refused credentials, and check SOCKS5 reply versions.
+- `blackhawk-mcp`: verify the server's protocol and chain with or without a wallet and before spending, keep Tor state in a private directory, and enforce tool argument bounds.
+- Wipe more intermediate mnemonic and passphrase buffers.
+- The six-digit call safety code now has a commitment. Before, someone relaying a call with stolen contact keys could try certificates until both phones showed the same code. A call becomes active only once it has its code, so nobody can hold the code back either.
+- Call frames of every version are kept out of chat and out of the acknowledged-message envelope. They hold IP addresses.
+
+### Added
+
+- `blackhawk-mcp --new-seed <FILE>` creates a wallet seed in a new private file, and `darkfi://config` reports `sync_method` (`trial-decryption`, the standard method).
+- `scripts/mcp-agent-e2e.py` lets a real AI agent operate `blackhawk-mcp` on the live testnet and checks its report against the recorded calls.
+- Add `blackhawk-mcp` stdio MCP server crate exposing 30 tools across pinned `LightwalletClient` network queries and opt-in, capability-gated `DarkfiWalletHandle` wallet, custom token admin, and DAO governance operations.
+
+### Changed
+
+- **Breaking (calls):** `blackhawk-rtc` signals with `NHCALL2:` frames and has a new `CallEngine` API. Apps with `NHCALL1` cannot call apps with `NHCALL2`: update both sides.
+- Calls run on the engine's own network thread instead of the app's timer. Audio gets a playout buffer with loss concealment, video follows the measured bandwidth, and the engine reports the peer's mute, camera and hangup during the call.
+- A call through a UDP `turn:` server survives a change of network: the engine allocates a new relay address when the server no longer knows the old one. TURN servers that only have an IPv6 address work.
+
+### Fixed
+
+- Nym: a tunnel that fails a connection at once is now also checked and replaced when it is dead. Before, only a connection that hung was checked.
+- Chat: stopping an old DarkIRC daemon no longer drops the acknowledgements of the one that replaced it, so a restart does not leave delivered messages marked as unsent.
+- A transaction the server broadcast, but whose detection clue it refused, keeps its coins and DAO records instead of being treated as never sent.
+- `blackhawk-mcp` list tools return `{ "circuits": [...] }`, `transactions`, `daos`, `proposals` or `authorities` instead of a bare array. MCP requires an object, and strict clients rejected the whole reply. Callers that read `structuredContent` as an array must read the named field.
+- `blackhawk-mcp` accepts JSON-RPC batches, which the MCP revision it advertised requires, and supports revisions `2025-06-18` and `2025-11-25`. Bad tool arguments are returned as tool errors the model can correct.
+- `blackhawk-mcp` treats `token_id: "DRK"` as native DRK instead of refusing it as a custom token.
+- `blackhawk-mcp` says after a failed broadcast that the payment may still have been sent, so an agent does not pay twice. It also reports that Tor is still starting instead of timing out, and refuses `--tor-socks-port 0`.
+- Tor: requests no longer stall in the in-app proxy. It never flushed partly filled Tor cells, so a TLS handshake did not leave the device and the wallet could not connect.
+- Nym: a new tunnel must carry traffic before it is used, and a tunnel that stops forwarding is replaced within seconds instead of after about a minute.
+- Creating a wallet no longer hangs on a connection that goes silent while the chain height is read.
+
+### Dependencies
+
+- DarkFi moves to `5d4ee050f` on `nighthawk-testnet`, which merges upstream `master` `28d5dfe67` and drops the fork's own Arti, zstd and `sapling_ka_agree` changes. `drk` now uses turso 0.8.4 (was 0.7.2).
+- `arti-client` and `tor-rtcompat` come from the Arti revision DarkFi pins (after 0.49.0), so the build holds one copy of Arti. The `rsa` 0.9 advisory (RUSTSEC-2023-0071) no longer applies.
+
 ## 0.4.8 (2026-12-21)
 
 ### Added
