@@ -4,11 +4,11 @@ Detailed workspace layout, trial decryption, consumption notes, UnifOMR policy, 
 
 ## Workspace layout
 
-`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule: [`nighthawk24/darkfi`](https://github.com/nighthawk24/darkfi) branch `nighthawk-testnet` at `4567ceb9b`.
+`crates/blackhawk` bundles DarkFi at `third_party/darkfi` as a git submodule: [`nighthawk24/darkfi`](https://github.com/nighthawk24/darkfi) branch `nighthawk-testnet` at `5d4ee050f`.
 
 ### DarkFi upstream policy
 
-`nighthawk-testnet` follows upstream [git.dark.fi](https://git.dark.fi/darkrenaissance/darkfi) `master`: upstream changes come in by merge, and the branch carries only Nighthawk's patches on top (Arti 0.49, iOS build fixes, the light-wallet `drk` fallbacks, payment memos, batched Sapling key agreement, dependency mirrors). Every consumer (this repo, Android `third_party/darkfi` and `third_party/blackhawk`, iOS, Desktop, Moonshine and `darkfi-lightwalletd` via `darkfi-nighthawk-testnet`) pins the same commit. Do not pin upstream `breaking-darkfid`: it has a different genesis and does not sync the live testnet.
+`nighthawk-testnet` follows upstream [git.dark.fi](https://git.dark.fi/darkrenaissance/darkfi) `master`: upstream changes come in by merge, and the branch carries only Nighthawk's patches on top (iOS build fixes, the light-wallet `drk` fallbacks, payment memos, blake3 1.8.3 for Nym, SOCKS5 authentication, dependency mirrors). Every consumer (this repo, Android `third_party/darkfi` and `third_party/blackhawk`, iOS, Desktop, Moonshine and `darkfi-lightwalletd` via `darkfi-nighthawk-testnet`) pins the same commit. Do not pin upstream `breaking-darkfid`: it has a different genesis and does not sync the live testnet.
 
 Sibling Nighthawk workspace layout:
 
@@ -91,7 +91,7 @@ blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag =
 
 ### 2. `blackhawk` Rust FFI crate
 
-`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`nighthawk-testnet`, `4567ceb9b`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
+`publish = false`. DarkFi is pinned as a submodule at `https://github.com/nighthawk24/darkfi.git` (`nighthawk-testnet`, `5d4ee050f`). Because Cargo ignores `[patch]` tables inside dependencies and this workspace patches `fjall` and `sysinfo` via local `vendor/` paths, Nighthawk Desktop, Android, and iOS build from a sibling checkout or from the Android `third_party/blackhawk` submodule.
 
 One wallet runtime per process: Transport, Arti, Nym, and DarkIRC are process-wide singletons.
 

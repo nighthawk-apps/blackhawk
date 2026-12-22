@@ -1,0 +1,2 @@
+- DarkFi moves to `5d4ee050f` on `nighthawk-testnet`, which merges upstream `master` `28d5dfe67` and drops the fork's own Arti, zstd and `sapling_ka_agree` changes. `drk` now uses turso 0.8.4 (was 0.7.2).
+- `arti-client` and `tor-rtcompat` come from the Arti revision DarkFi pins (after 0.49.0), so the build holds one copy of Arti. The `rsa` 0.9 advisory (RUSTSEC-2023-0071) no longer applies.
