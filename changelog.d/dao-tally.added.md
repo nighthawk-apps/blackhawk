@@ -1,0 +1,1 @@
+- DAO proposals now say how the vote stands (`DrkDaoProposalSummary.tally` and `DrkDaoProposalDetail.tally`, also in `blackhawk-mcp`): yes and no votes, quorum, what is still missing, whether it would pass now, and how this wallet voted. The value is empty when the wallet does not hold the DAO's votes key.

@@ -8,12 +8,13 @@ use drk::dao::{DaoRecord, ProposalRecord};
 use drk::money::BALANCE_BASE10_DECIMALS;
 use drk::Drk;
 
+use crate::dao_tally::Tallies;
 use crate::lightwallet_client::LightwalletClient;
 use crate::transactions::{
-    network_byte, parse_recipient, resolve_outgoing_omr_clue, resolve_token, send_may_have_landed,
-    send_reserved_and_confirm, HASH_MISMATCH, MEMPOOL_UNCONFIRMED,
+    network_byte, parse_positive_amount, parse_recipient, resolve_outgoing_omr_clue, resolve_token,
+    send_may_have_landed, send_reserved_and_confirm, HASH_MISMATCH, MEMPOOL_UNCONFIRMED,
 };
-use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary};
+use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary, DrkDaoTally};
 
 fn base_to_b58(base: pallas::Base) -> String {
     bs58::encode(base.to_repr()).into_string()
@@ -88,6 +89,7 @@ fn map_proposal(
     proposal: &ProposalRecord,
     dao_name: &str,
     network: darkfi_sdk::crypto::keypair::Network,
+    tally: Option<DrkDaoTally>,
 ) -> DrkDaoProposalSummary {
     let p = &proposal.proposal;
     DrkDaoProposalSummary {
@@ -101,6 +103,7 @@ fn map_proposal(
         exec_height: opt_height(proposal.exec_height),
         is_executed: proposal.exec_tx_hash.is_some(),
         summary_line: proposal_summary_line(proposal, dao_name, network),
+        tally,
     }
 }
 
@@ -108,8 +111,9 @@ fn map_proposal_detail(
     proposal: &ProposalRecord,
     dao_name: &str,
     network: darkfi_sdk::crypto::keypair::Network,
+    tally: Option<DrkDaoTally>,
 ) -> DrkDaoProposalDetail {
-    let summary = map_proposal(proposal, dao_name, network);
+    let summary = map_proposal(proposal, dao_name, network, tally);
     DrkDaoProposalDetail {
         proposal_bulla_b58: summary.proposal_bulla_b58,
         dao_name: summary.dao_name,
@@ -121,20 +125,20 @@ fn map_proposal_detail(
         exec_height: summary.exec_height,
         is_executed: summary.is_executed,
         summary_line: summary.summary_line,
+        tally: summary.tally,
         propose_tx_hash: proposal.tx_hash.as_ref().map(|t| t.to_string()),
         exec_tx_hash: proposal.exec_tx_hash.as_ref().map(|t| t.to_string()),
         has_plaintext_data: proposal.data.is_some(),
     }
 }
 
-async fn dao_name_for_bulla(drk: &Drk, dao_bulla_b58: &str) -> Result<String, String> {
-    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
-    for d in &daos {
-        if base_to_b58(d.bulla().inner()) == dao_bulla_b58 {
-            return Ok(d.name.clone());
-        }
-    }
-    Ok(String::from("(unknown DAO)"))
+fn dao_of<'a>(daos: &'a [DaoRecord], proposal: &ProposalRecord) -> Option<&'a DaoRecord> {
+    daos.iter()
+        .find(|dao| dao.bulla() == proposal.proposal.dao_bulla)
+}
+
+fn dao_name_or_unknown(dao: Option<&DaoRecord>) -> &str {
+    dao.map_or("(unknown DAO)", |dao| dao.name.as_str())
 }
 
 pub async fn list_daos(drk: &Drk) -> Result<Vec<DrkDaoSummary>, String> {
@@ -177,22 +181,22 @@ pub async fn list_proposals(
     };
 
     let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
-    let mut bulla_to_name = std::collections::HashMap::new();
-    for d in &daos {
-        bulla_to_name.insert(base_to_b58(d.bulla().inner()), d.name.clone());
+    let tallies = Tallies::load(drk, &daos).await?;
+    let mut rows = Vec::with_capacity(proposals.len());
+    for proposal in &proposals {
+        let dao = dao_of(&daos, proposal);
+        let tally = match dao {
+            Some(dao) => tallies.of(drk, dao, &proposal.bulla()).await?,
+            None => None,
+        };
+        rows.push(map_proposal(
+            proposal,
+            dao_name_or_unknown(dao),
+            drk.network,
+            tally,
+        ));
     }
-
-    Ok(proposals
-        .iter()
-        .map(|p| {
-            let dao_bulla = base_to_b58(p.proposal.dao_bulla.inner());
-            let name = bulla_to_name
-                .get(&dao_bulla)
-                .cloned()
-                .unwrap_or_else(|| "(unknown DAO)".to_string());
-            map_proposal(p, &name, drk.network)
-        })
-        .collect())
+    Ok(rows)
 }
 
 /// Broadcast a built transaction through lightwalletd.
@@ -296,6 +300,8 @@ pub async fn propose_transfer(
     recipient_address: &str,
     lwd: &LightwalletClient,
 ) -> Result<String, String> {
+    let amount = amount.trim();
+    parse_positive_amount("amount", amount)?;
     install_lightwallet_chain_context(lwd).await;
     let token = resolve_token(drk, token_id_str).await?;
     let recipient = *parse_recipient(drk, recipient_address)?.public_key();
@@ -393,9 +399,21 @@ pub async fn get_proposal(
         .await
         .map_err(|e| e.to_string())?;
 
-    let dao_bulla = base_to_b58(proposal.proposal.dao_bulla.inner());
-    let dao_name = dao_name_for_bulla(drk, &dao_bulla).await?;
-    Ok(map_proposal_detail(&proposal, &dao_name, drk.network))
+    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
+    let dao = dao_of(&daos, &proposal);
+    let tally = match dao {
+        Some(dao) => {
+            let tallies = Tallies::load(drk, std::slice::from_ref(dao)).await?;
+            tallies.of(drk, dao, &bulla).await?
+        }
+        None => None,
+    };
+    Ok(map_proposal_detail(
+        &proposal,
+        dao_name_or_unknown(dao),
+        drk.network,
+        tally,
+    ))
 }
 
 fn parse_proposal_bulla(proposal_bulla_b58: &str) -> Result<DaoProposalBulla, String> {
@@ -539,6 +557,12 @@ pub async fn exec_proposal(
         );
     }
     prepare_dao_spend(drk, lwd).await?;
+    // After the rebuild above, which also records votes the wallet had missed.
+    let tally = Tallies::load(drk, std::slice::from_ref(&dao))
+        .await?
+        .of(drk, &dao, &bulla)
+        .await?;
+    payout_allowed(tally.as_ref(), early)?;
     let tx = drk
         .dao_exec_transfer(&proposal, early)
         .await
@@ -546,6 +570,34 @@ pub async fn exec_proposal(
     let recipient = payout_output(&proposal, &tx).await;
     broadcast_wallet_tx(drk, &tx, recipient, lwd).await?;
     Ok(tx.hash().to_string())
+}
+
+/// Refuse a payout the network would reject. drk compares the yes share with a
+/// limit it rounds down to 0, so a proposal that lost gets as far as the proof.
+fn payout_allowed(tally: Option<&DrkDaoTally>, early: bool) -> Result<(), String> {
+    let tally = tally.ok_or("Paying out needs the key that reads the votes of this DAO")?;
+    if early && tally.passing && !tally.passing_early {
+        return Err(
+            "Paying out early needs more votes. Wait until voting ends, then pay out.".into(),
+        );
+    }
+    if if early {
+        tally.passing_early
+    } else {
+        tally.passing
+    } {
+        return Ok(());
+    }
+    if tally.missing_display != "0" {
+        return Err(format!(
+            "Not enough votes: {} more are needed",
+            tally.missing_display
+        ));
+    }
+    Err(format!(
+        "The proposal did not pass: {} % voted yes, {} % are needed",
+        tally.yes_percent, tally.needed_percent
+    ))
 }
 
 /// The payout output of an exec transaction, found by the coin the proposal commits to.
@@ -564,25 +616,23 @@ async fn payout_output(
     Some((attrs.public_key, index))
 }
 
-fn token_label(
+/// A name for a token that `get_token` can look up: its alias, or its full id.
+/// Apps pass it back to `dao_propose_transfer`, so it is never a shortened id.
+fn token_reference(
     token_id: &darkfi_money_contract::model::TokenId,
-    aliases: &std::collections::HashMap<String, String>,
+    aliases: &std::collections::HashMap<String, darkfi_money_contract::model::TokenId>,
 ) -> String {
-    use darkfi_money_contract::model::DARK_TOKEN_ID;
-    if *token_id == *DARK_TOKEN_ID {
-        return "DRK".to_string();
-    }
-    let id = token_id.to_string();
-    match aliases.get(&id) {
-        Some(alias) => alias.clone(),
-        None => {
-            let short: String = id.chars().take(8).collect();
-            format!("{short}…")
-        }
-    }
+    aliases
+        .iter()
+        .filter(|(_, named)| *named == token_id)
+        .map(|(alias, _)| alias)
+        .min()
+        .cloned()
+        .unwrap_or_else(|| token_id.to_string())
 }
 
-/// Balances held by this DAO's treasury, one line per token.
+/// Balances held by this DAO's treasury, one line per token: the amount, then
+/// the token's alias, or its full id when it has none.
 pub async fn treasury_lines(drk: &Drk, dao_name: &str) -> Result<String, String> {
     use std::collections::BTreeMap;
 
@@ -611,28 +661,29 @@ pub async fn treasury_lines(drk: &Drk, dao_name: &str) -> Result<String, String>
             "0 DRK".to_string()
         });
     }
-    let aliases = drk.get_aliases_mapped_by_token().await.unwrap_or_default();
+    let aliases = drk.get_aliases(None, None).await.unwrap_or_default();
     Ok(totals
         .values()
         .map(|(token_id, total)| {
             format!(
                 "{} {}",
                 encode_base10(*total, BALANCE_BASE10_DECIMALS),
-                token_label(token_id, &aliases)
+                token_reference(token_id, &aliases)
             )
         })
         .collect::<Vec<_>>()
         .join("\n"))
 }
 
-fn parse_positive_amount(label: &str, raw: &str) -> Result<u64, String> {
-    use darkfi::util::parse::decode_base10;
-    let value = decode_base10(raw.trim(), BALANCE_BASE10_DECIMALS, true)
-        .map_err(|e| format!("{label}: {e}"))?;
-    if value == 0 {
-        return Err(format!("{label} must be more than 0"));
+/// The yes share as the whole percent a DAO stores. Another value is refused,
+/// because rounding it would create a DAO with other rules than were asked for.
+fn whole_percent(ratio: f64) -> Result<u64, String> {
+    let percent = ratio * 100.0;
+    let whole = percent.round();
+    if !percent.is_finite() || !(1.0..=100.0).contains(&whole) || (percent - whole).abs() > 1e-6 {
+        return Err("yes share must be a whole percent, from 0.01 to 1".into());
     }
-    Ok(value)
+    Ok(whole as u64)
 }
 
 /// Create the DAO parameters and mint the DAO on chain.
@@ -659,9 +710,7 @@ pub async fn create_dao(
     if name.is_empty() {
         return Err("group name is empty".into());
     }
-    if !approval_ratio.is_finite() || approval_ratio <= 0.0 || approval_ratio > 1.0 {
-        return Err("yes share must be more than 0 and at most 1".into());
-    }
+    let approval_ratio_quot = whole_percent(approval_ratio)?;
     let proposer_limit = parse_positive_amount("proposer minimum", proposer_limit)?;
     let quorum = parse_positive_amount("quorum", quorum)?;
     let early_exec_quorum = if early_exec_quorum.trim().is_empty() {
@@ -680,10 +729,6 @@ pub async fn create_dao(
         .await
         .map_err(|e| format!("governance token: {e}"))?;
     let approval_ratio_base = 100_u64;
-    let approval_ratio_quot = (approval_ratio * approval_ratio_base as f64).round() as u64;
-    if approval_ratio_quot == 0 {
-        return Err("yes share must be at least 0.01".into());
-    }
 
     let notes = Keypair::random(&mut OsRng);
     let proposer = Keypair::random(&mut OsRng);
@@ -749,6 +794,8 @@ pub async fn fund_dao(
     token_id_str: Option<&str>,
     lwd: &LightwalletClient,
 ) -> Result<String, String> {
+    let amount = amount.trim();
+    parse_positive_amount("amount", amount)?;
     let dao = drk
         .get_dao_by_name(dao_name)
         .await
@@ -894,17 +941,53 @@ pub async fn import_dao_toml(
     Ok(name.to_string())
 }
 
+/// `get_token` looks up names of at most this many characters.
+const MAX_TOKEN_ALIAS_CHARS: usize = 5;
+
+/// Check the name for a new token. Saving an alias replaces the token that had
+/// it, so a taken name would send the wrong token: "DRK" is what every payment
+/// without a token id resolves.
+async fn new_token_alias<'a>(drk: &Drk, alias: Option<&'a str>) -> Result<Option<&'a str>, String> {
+    let Some(alias) = alias.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if alias.chars().count() > MAX_TOKEN_ALIAS_CHARS {
+        return Err(format!(
+            "alias: a token name has at most {MAX_TOKEN_ALIAS_CHARS} characters"
+        ));
+    }
+    if alias
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+    {
+        return Err("alias: a token name has no spaces or commas".into());
+    }
+    let taken = drk
+        .get_aliases(None, None)
+        .await
+        .map_err(|e| format!("alias: {e}"))?;
+    if alias.eq_ignore_ascii_case("DRK")
+        || taken.keys().any(|name| name.eq_ignore_ascii_case(alias))
+    {
+        return Err(format!(
+            "alias: this wallet already has a token named {alias}"
+        ));
+    }
+    Ok(Some(alias))
+}
+
 pub async fn generate_token(drk: &Drk, alias: Option<&str>) -> Result<String, String> {
     use darkfi_sdk::crypto::{keypair::SecretKey, BaseBlind};
     use rand::rngs::OsRng;
 
+    let alias = new_token_alias(drk, alias).await?;
     let mint_authority = SecretKey::random(&mut OsRng);
     let token_blind = BaseBlind::random(&mut OsRng);
     let token_id = drk
         .import_mint_authority(mint_authority, token_blind)
         .await
         .map_err(|e| format!("generate token: {e}"))?;
-    if let Some(alias) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(alias) = alias {
         let mut output = Vec::new();
         drk.add_alias(alias.to_string(), token_id, &mut output)
             .await
@@ -984,6 +1067,116 @@ pub async fn list_mint_authorities(drk: &Drk) -> Result<Vec<crate::DrkMintAuthor
 mod tests {
     use super::*;
 
+    async fn empty_wallet(dir: &std::path::Path, ex: &darkfi::system::ExecutorPtr) -> Drk {
+        let drk = Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        drk.initialize_money(&mut Vec::new()).await.unwrap();
+        drk
+    }
+
+    /// Saving an alias replaces the token that had it. "DRK" is the name every
+    /// payment without a token id resolves.
+    #[test]
+    fn a_payout_is_refused_until_the_network_would_accept_it() {
+        let tally = |passing, passing_early, missing: &str| DrkDaoTally {
+            yes_display: "1".into(),
+            no_display: "1".into(),
+            quorum_display: "2".into(),
+            missing_display: missing.into(),
+            yes_percent: 50.0,
+            needed_percent: 67.0,
+            turnout_percent: 100.0,
+            passing,
+            passing_early,
+            own_vote: None,
+            own_vote_pending: false,
+        };
+        assert!(payout_allowed(None, false).is_err());
+        assert!(payout_allowed(Some(&tally(true, false, "0")), false).is_ok());
+        assert!(payout_allowed(Some(&tally(true, true, "0")), true).is_ok());
+        let early = payout_allowed(Some(&tally(true, false, "0")), true).unwrap_err();
+        assert!(early.contains("early"), "{early}");
+        let lost = payout_allowed(Some(&tally(false, false, "0")), false).unwrap_err();
+        assert!(lost.contains("50 % voted yes, 67 % are needed"), "{lost}");
+        let few = payout_allowed(Some(&tally(false, false, "3.5")), false).unwrap_err();
+        assert!(few.contains("3.5 more"), "{few}");
+    }
+
+    #[test]
+    fn a_new_token_cannot_take_the_name_of_another() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-alias-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = empty_wallet(&dir, &ex).await;
+            let first = generate_token(&drk, Some(" VOTE ")).await.unwrap();
+            let count = drk.get_mint_authorities().await.unwrap().len();
+            for bad in ["DRK", "drk", "VOTE", "vote", "TOOLONG", "A B", "A,B"] {
+                let err = generate_token(&drk, Some(bad)).await.unwrap_err();
+                assert!(err.starts_with("alias:"), "{bad}: {err}");
+            }
+            // A refused name leaves no nameless token behind.
+            assert_eq!(drk.get_mint_authorities().await.unwrap().len(), count);
+            let drk_id = crate::transactions::resolve_token(&drk, None)
+                .await
+                .unwrap();
+            assert_eq!(drk_id, *darkfi_money_contract::model::DARK_TOKEN_ID);
+            let vote = drk.get_token("VOTE".into()).await.unwrap();
+            assert_eq!(vote.to_string(), first);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The treasury list names tokens the way a proposal can pay them.
+    #[test]
+    fn a_treasury_token_name_resolves_to_the_token() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-names-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = empty_wallet(&dir, &ex).await;
+            let named = generate_token(&drk, Some("VOTE")).await.unwrap();
+            let nameless = generate_token(&drk, None).await.unwrap();
+            let twice = generate_token(&drk, Some("ONE")).await.unwrap();
+            let twice_id = drk.get_token(twice.clone()).await.unwrap();
+            drk.add_alias("TWO".into(), twice_id, &mut Vec::new())
+                .await
+                .unwrap();
+            let aliases = drk.get_aliases(None, None).await.unwrap();
+            for (id, name) in [
+                (&named, "VOTE"),
+                (&nameless, nameless.as_str()),
+                (&twice, "ONE"),
+            ] {
+                let token = drk.get_token(id.clone()).await.unwrap();
+                let reference = token_reference(&token, &aliases);
+                assert_eq!(reference, name);
+                assert_eq!(drk.get_token(reference).await.unwrap(), token);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_yes_share_is_a_whole_percent() {
+        for (ratio, percent) in [(0.01, 1), (0.51, 51), (0.29, 29), (0.57, 57), (1.0, 100)] {
+            assert_eq!(whole_percent(ratio), Ok(percent));
+        }
+        for ratio in [0.0, -0.5, 0.004, 0.665, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(whole_percent(ratio).is_err(), "{ratio}");
+        }
+    }
+
     #[test]
     fn a_proposal_whose_send_may_have_landed_is_kept() {
         // Possibly admitted by lightwalletd: keep the local record.
@@ -1013,19 +1206,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ex = crate::try_shared_executor().unwrap();
         let (err, history) = smol::block_on(async {
-            let drk = Drk::new(
-                darkfi_sdk::crypto::keypair::Network::Testnet,
-                dir.join("cache").to_string_lossy().into_owned(),
-                dir.join("wallet.db").to_string_lossy().into_owned(),
-                "test-pass".to_string(),
-                None,
-                &ex,
-                false,
-            )
-            .await
-            .unwrap();
-            drk.initialize_wallet().await.unwrap();
-            drk.initialize_money(&mut Vec::new()).await.unwrap();
+            let drk = empty_wallet(&dir, &ex).await;
             let lwd = LightwalletClient::new("http://127.0.0.1:1");
             let tx = darkfi::tx::Transaction::default();
             let err = send_reserved_and_confirm(&drk, &lwd, &tx, async { Ok(vec![0u8; 32]) })

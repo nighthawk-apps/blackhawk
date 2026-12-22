@@ -12,6 +12,7 @@ mod block_times;
 pub mod bootstrap;
 mod dao;
 mod dao_compact;
+mod dao_tally;
 #[cfg(feature = "darkirc")]
 mod darkirc_daemon;
 mod memo;
@@ -562,6 +563,31 @@ pub struct DrkDaoSummary {
     pub can_exec: bool,
 }
 
+/// The votes on a proposal so far. Amounts are governance tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrkDaoTally {
+    pub yes_display: String,
+    pub no_display: String,
+    /// Votes that must be cast for the result to count.
+    pub quorum_display: String,
+    /// Votes still missing to reach the quorum; "0" once it is reached.
+    pub missing_display: String,
+    /// Share of yes votes. 0 while nobody has voted.
+    pub yes_percent: f64,
+    /// Share of yes votes the DAO asks for.
+    pub needed_percent: f64,
+    /// Votes cast as a share of the quorum, at most 100.
+    pub turnout_percent: f64,
+    /// Enough votes and enough of them yes: the network accepts a payout once voting ends.
+    pub passing: bool,
+    /// The early quorum is reached as well: a payout is accepted while voting is open.
+    pub passing_early: bool,
+    /// How this wallet voted.
+    pub own_vote: Option<bool>,
+    /// This wallet's vote was sent and is not in a block yet.
+    pub own_vote_pending: bool,
+}
+
 /// DAO proposal row for list UIs.
 #[derive(Debug, Clone)]
 pub struct DrkDaoProposalSummary {
@@ -575,6 +601,8 @@ pub struct DrkDaoProposalSummary {
     pub exec_height: i64,
     pub is_executed: bool,
     pub summary_line: String,
+    /// `None` when the wallet does not hold the key that reads votes.
+    pub tally: Option<DrkDaoTally>,
 }
 
 /// Full proposal detail (`drk dao proposal <bulla>`).
@@ -590,6 +618,8 @@ pub struct DrkDaoProposalDetail {
     pub exec_height: i64,
     pub is_executed: bool,
     pub summary_line: String,
+    /// `None` when the wallet does not hold the key that reads votes.
+    pub tally: Option<DrkDaoTally>,
     pub propose_tx_hash: Option<String>,
     pub exec_tx_hash: Option<String>,
     pub has_plaintext_data: bool,

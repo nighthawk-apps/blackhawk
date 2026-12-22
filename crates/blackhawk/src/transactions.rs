@@ -320,6 +320,22 @@ fn derive_omr_memo_key(secret_bytes: &[u8; 32], recipient_pk: &[u8; 32], nonce: 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// An amount to send or issue, in atomic units. drk rounds a ninth decimal up,
+/// so an amount it cannot hold exactly is refused here.
+pub(crate) fn parse_positive_amount(label: &str, raw: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    // decode_base10 finds the point by byte and removes it by character.
+    if !raw.is_ascii() {
+        return Err(format!("{label}: use the digits 0 to 9"));
+    }
+    let value = darkfi::util::parse::decode_base10(raw, drk::money::BALANCE_BASE10_DECIMALS, true)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if value == 0 {
+        return Err(format!("{label} must be more than 0"));
+    }
+    Ok(value)
+}
+
 pub async fn build_transfer(
     drk: &Drk,
     recipient_address: &str,
@@ -330,6 +346,8 @@ pub async fn build_transfer(
     experimental_unifomr: bool,
 ) -> Result<Vec<u8>, String> {
     let recipient = parse_recipient(drk, recipient_address)?;
+    let amount = amount.trim();
+    parse_positive_amount("amount", amount)?;
     let token = resolve_token(drk, token_id).await?;
 
     let memo_bytes = crate::memo::parse_payment_memo(payment_memo)?.unwrap_or_default();
@@ -650,8 +668,7 @@ pub async fn estimate_transfer_fee(
 ) -> Result<i64, String> {
     parse_recipient(drk, recipient_address)?;
     resolve_token(drk, token_id).await?;
-    darkfi::util::parse::decode_base10(amount.trim(), 8, false)
-        .map_err(|e| format!("invalid amount: {e}"))?;
+    parse_positive_amount("amount", amount)?;
     crate::memo::parse_payment_memo(payment_memo)?;
     Ok(SCHEDULE_TRANSFER_FEE_ATOMIC)
 }
@@ -890,6 +907,29 @@ pub async fn invalidate_transactions_above(drk: &Drk, rewind_height: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_amount_is_exact_or_refused() {
+        let amount = |raw| parse_positive_amount("amount", raw);
+        assert_eq!(amount(" 1.5 "), Ok(150_000_000));
+        assert_eq!(amount("0.00000001"), Ok(1));
+        assert_eq!(amount("2.500000000"), Ok(250_000_000));
+        // drk would send 0.00000002.
+        assert!(amount("0.000000011").is_err());
+        for raw in [
+            "0",
+            "0.0",
+            "",
+            ".",
+            "-1",
+            "1,5",
+            "1e3",
+            "1.2.3",
+            "\u{661}\u{662}\u{663}.5",
+        ] {
+            assert!(amount(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn default_send_memo_is_plain_utf8() {

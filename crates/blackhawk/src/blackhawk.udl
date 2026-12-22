@@ -249,6 +249,20 @@ dictionary DrkDaoSummary {
     boolean can_exec;
 };
 
+dictionary DrkDaoTally {
+    string yes_display;
+    string no_display;
+    string quorum_display;
+    string missing_display;
+    double yes_percent;
+    double needed_percent;
+    double turnout_percent;
+    boolean passing;
+    boolean passing_early;
+    boolean? own_vote;
+    boolean own_vote_pending;
+};
+
 dictionary DrkDaoProposalSummary {
     string proposal_bulla_b58;
     string dao_name;
@@ -260,6 +274,7 @@ dictionary DrkDaoProposalSummary {
     i64 exec_height;
     boolean is_executed;
     string summary_line;
+    DrkDaoTally? tally;
 };
 
 dictionary DrkDaoProposalDetail {
@@ -273,6 +288,7 @@ dictionary DrkDaoProposalDetail {
     i64 exec_height;
     boolean is_executed;
     string summary_line;
+    DrkDaoTally? tally;
     string? propose_tx_hash;
     string? exec_tx_hash;
     boolean has_plaintext_data;

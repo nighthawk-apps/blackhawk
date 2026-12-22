@@ -316,7 +316,7 @@ pub struct DaoSummaryDto {
 }
 
 /// DAO proposal summary entry returned by `darkfi_dao_proposals`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DaoProposalSummaryDto {
     /// Proposal bulla (Base58).
     pub proposal_bulla_b58: String,
@@ -338,6 +338,50 @@ pub struct DaoProposalSummaryDto {
     pub is_executed: bool,
     /// One-line proposal summary.
     pub summary_line: String,
+    /// Votes so far; absent when the wallet cannot read them.
+    pub tally: Option<DaoTallyDto>,
+}
+
+/// Votes on a DAO proposal, in governance tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DaoTallyDto {
+    /// Yes votes.
+    pub yes: String,
+    /// No votes.
+    pub no: String,
+    /// Votes that must be cast for the result to count.
+    pub quorum: String,
+    /// Votes still missing to reach the quorum.
+    pub missing: String,
+    /// Share of yes votes in percent.
+    pub yes_percent: f64,
+    /// Share of yes votes the DAO asks for.
+    pub needed_percent: f64,
+    /// Whether a payout is accepted once voting ends.
+    pub passing: bool,
+    /// Whether a payout is accepted while voting is open.
+    pub passing_early: bool,
+    /// How this wallet voted, if it did.
+    pub own_vote: Option<bool>,
+    /// This wallet's vote was sent and is not in a block yet.
+    pub own_vote_pending: bool,
+}
+
+impl From<blackhawk::DrkDaoTally> for DaoTallyDto {
+    fn from(tally: blackhawk::DrkDaoTally) -> Self {
+        Self {
+            yes: tally.yes_display,
+            no: tally.no_display,
+            quorum: tally.quorum_display,
+            missing: tally.missing_display,
+            yes_percent: tally.yes_percent,
+            needed_percent: tally.needed_percent,
+            passing: tally.passing,
+            passing_early: tally.passing_early,
+            own_vote: tally.own_vote,
+            own_vote_pending: tally.own_vote_pending,
+        }
+    }
 }
 
 /// Mint authority summary returned by `darkfi_token_list_authorities`.
@@ -352,7 +396,7 @@ pub struct MintAuthorityDto {
 }
 
 /// Full DAO proposal detail returned when `proposal_bulla_b58` is queried.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DaoProposalDetailDto {
     /// Proposal bulla (Base58).
     pub proposal_bulla_b58: String,
@@ -374,6 +418,8 @@ pub struct DaoProposalDetailDto {
     pub is_executed: bool,
     /// One-line proposal summary.
     pub summary_line: String,
+    /// Votes so far; absent when the wallet cannot read them.
+    pub tally: Option<DaoTallyDto>,
     /// Transaction hash that created the proposal, if known.
     pub propose_tx_hash: Option<String>,
     /// Transaction hash that executed the proposal, if known.
@@ -1404,6 +1450,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                     exec_height: p.exec_height,
                     is_executed: p.is_executed,
                     summary_line: p.summary_line,
+                    tally: p.tally.map(Into::into),
                 })
                 .collect())
         })
@@ -1432,6 +1479,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                 exec_height: p.exec_height,
                 is_executed: p.is_executed,
                 summary_line: p.summary_line,
+                tally: p.tally.map(Into::into),
                 propose_tx_hash: p.propose_tx_hash,
                 exec_tx_hash: p.exec_tx_hash,
                 has_plaintext_data: p.has_plaintext_data,

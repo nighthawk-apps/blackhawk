@@ -186,7 +186,7 @@ It uses your agent account and the public testnet, so it is not part of CI. CI r
 | Tool | Capability Gate | Arguments | Purpose |
 |---|---|---|---|
 | `darkfi_dao_list` | Read-only | `{}` | List imported DAOs and local role capabilities |
-| `darkfi_dao_proposals` | Read-only | `{ dao_name?, proposal_bulla_b58? }` | List proposals or inspect full proposal detail |
+| `darkfi_dao_proposals` | Read-only | `{ dao_name?, proposal_bulla_b58? }` | List proposals or inspect full proposal detail, with the votes so far when this wallet can read them (`tally`) |
 | `darkfi_dao_treasury` | Read-only | `{ dao_name }` | Inspect confirmed DAO treasury balance lines |
 | `darkfi_dao_create` | `--allow-dao-write` | `{ name, proposer_limit, quorum, early_exec_quorum?, approval_ratio, gov_token_id }` | Create and mint a new DAO on-chain |
 | `darkfi_dao_fund` | `--allow-dao-write` + `--allow-spend` + `--max-send-atomic` | `{ dao_name, amount, token_id? }` | Fund an imported DAO treasury |

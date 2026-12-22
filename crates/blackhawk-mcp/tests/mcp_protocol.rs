@@ -255,6 +255,7 @@ impl DarkfiBackend for MockDarkfiBackend {
             exec_height: -1,
             is_executed: false,
             summary_line: "Transfer 1 DRK".to_string(),
+            tally: None,
         }])
     }
 
@@ -273,6 +274,7 @@ impl DarkfiBackend for MockDarkfiBackend {
             exec_height: -1,
             is_executed: false,
             summary_line: "Transfer 1 DRK".to_string(),
+            tally: None,
             propose_tx_hash: Some("88".repeat(32)),
             exec_tx_hash: None,
             has_plaintext_data: true,

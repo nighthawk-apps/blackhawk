@@ -1,0 +1,1 @@
+- Amounts with more than 8 decimals are refused in transfers, DAO proposals and DAO funding. drk rounded the ninth decimal up, so a little more than the entered amount was sent. Digits outside ASCII are refused too.
