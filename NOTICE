@@ -1,19 +1,20 @@
 Blackhawk crate sources are MIT. See LICENSE.
 
-A built `libblackhawk` static library, cdylib, XCFramework, or Android `.so` statically links DarkFi crates from the pinned fork:
+A built `libblackhawk` static library, cdylib, XCFramework, Android `.so`, or `blackhawk-mcp` binary statically links DarkFi crates from the pinned fork:
 
 - darkfi
 - darkfi-sdk
 - darkfi-serial
 - darkfi_money_contract
 - darkfi_dao_contract
+- drk
 - darkirc, when the `darkirc` feature is enabled
 
 Those crates are AGPL-3.0-or-later. Distributing the binary means shipping the corresponding source of this tag and of:
 
 https://github.com/nighthawk24/darkfi.git
-b87318e80968ea071fbd3a56eb1ea17110252753
+5d4ee050f62d6f4c36c4e0c87b09f7371fe04abd
 
 `blackhawk-unifomr` does not link those crates.
 
-When DarkFi merges `breaking-darkfid` into `master`, replace this pin in one Blackhawk update and edit this file to match the new commit.
+When `third_party/darkfi` moves to another commit, change the commit above in the same update.
