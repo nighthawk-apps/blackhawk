@@ -139,6 +139,31 @@ pub(super) fn resume_trial_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
     }
 }
 
+/// Read the outputs from `height` on once more at the next sync. The wallet got a
+/// key it did not have before, so payments it passed may belong to that key.
+pub(crate) fn rescan_from(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    let known = trial_scan_height(drk).unwrap_or(scanned).min(scanned);
+    let before = height.saturating_sub(1);
+    if before < known {
+        set_trial_scan_height(drk, before)?;
+    }
+    Ok(())
+}
+
+/// First height that can hold a payment to this wallet: its birthday, or the
+/// block of the oldest DAO whose treasury it can read when that is earlier.
+pub(super) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> u32 {
+    drk.get_daos()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|dao| dao.params.notes_secret_key.is_some())
+        .filter_map(|dao| dao.mint_height)
+        .min()
+        .map_or(birthday, |height| height.min(birthday))
+}
+
 /// Before UnifOMR moves the cursor of a wallet whose earlier syncs left no
 /// record: nothing from the birthday on is known to be trial-decrypted.
 pub(super) fn note_unifomr_scan(drk: &drk::Drk, birthday: u32) -> Result<(), String> {

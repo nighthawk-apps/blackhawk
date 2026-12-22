@@ -1,0 +1,2 @@
+- A member who imports a DAO after it was created now gets its earlier proposals, votes and payouts, and the coins its treasury already held. Before, these stayed missing, and a payout by that member failed. A vote that is scanned twice counts once.
+- `dao_exec` refuses a proposal that did not pass before it builds a proof. drk's own check divides whole numbers, so lost votes got through to the proof and failed there.

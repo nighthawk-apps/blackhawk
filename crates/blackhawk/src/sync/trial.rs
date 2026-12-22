@@ -244,14 +244,17 @@ pub(super) async fn try_trial_decryption_sync(
     if sync_engine.strict_omr_only() {
         return Err("strict_omr_only refuses trial decryption".into());
     }
-    let (scanned, went_back) = {
+    let ((scanned, went_back), birthday) = {
         let wallet = drk.write().await;
-        resume_trial_scan(&wallet)?
+        (
+            resume_trial_scan(&wallet)?,
+            first_payment_height(&wallet, sync_engine.birthday_height()).await,
+        )
     };
     if went_back {
         tracing::info!(
             target: "wallet-sync",
-            "UnifOMR was on: scanning again from {scanned} for payments without a clue"
+            "scanning again from {scanned} for payments the wallet could not see before"
         );
         sync_engine.clear_last_accepted_block();
     }
@@ -266,7 +269,6 @@ pub(super) async fn try_trial_decryption_sync(
 
     // Align trial-decrypt scan windows with 1024-block padded server buckets.
     const MAX_TRIAL_WINDOW: u32 = 1024;
-    let birthday = sync_engine.birthday_height();
     let (td_start, window_end) =
         trial_decrypt_window_bounds(scanned, birthday, tip, MAX_TRIAL_WINDOW);
     ensure_merkle_caught_up(drk, client, scanned, td_start, tip).await?;

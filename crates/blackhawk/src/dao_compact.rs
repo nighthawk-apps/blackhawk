@@ -575,6 +575,10 @@ async fn fetch_dao_calls_through(
 
 /// Replace both DAO trees with ones built from `calls` (every DAO call from
 /// genesis, in chain order) and mark the leaves this wallet owns.
+///
+/// Records the proposals, votes and payouts this wallet can read as well. A
+/// member who joins a DAO late passed those blocks before holding its keys, and
+/// a payout proves the sum of all votes, so one that is missing makes it fail.
 pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), String> {
     let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
     let mut proposals = drk.get_proposals().await.map_err(|e| e.to_string())?;
@@ -595,6 +599,9 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
                 let leaf = daos_tree
                     .mark()
                     .ok_or_else(|| "DAO Merkle tree mark failed".to_string())?;
+                if dao.mint_height.is_none() && dao.params.notes_secret_key.is_some() {
+                    crate::sync::rescan_from(drk, call.height)?;
+                }
                 if dao.leaf_position != Some(leaf) || dao.mint_height != Some(call.height) {
                     drk.confirm_dao(&bulla, &leaf, &tx_hash(&call.tx_hash)?, &0, &call.height)
                         .await
@@ -604,6 +611,9 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
             DAO_KIND_PROPOSE => {
                 let bulla = proposal_bulla(&call.bulla)?;
                 proposals_tree.append(MerkleNode::from(bulla.inner()));
+                if !proposals.iter().any(|p| p.bulla() == bulla) {
+                    proposals.extend(earlier_proposal(&daos, call, &bulla)?);
+                }
                 let Some(proposal) = proposals.iter_mut().find(|p| p.bulla() == bulla) else {
                     continue;
                 };
@@ -617,6 +627,27 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
                         .map_err(|e| format!("update proposal leaf: {e}"))?;
                 }
             }
+            DAO_KIND_VOTE | DAO_KIND_EXEC => {
+                let bulla = proposal_bulla(&call.bulla)?;
+                let Some(proposal) = proposals.iter().find(|p| p.bulla() == bulla) else {
+                    continue;
+                };
+                let recorded = if call.kind == DAO_KIND_VOTE {
+                    apply_vote(drk, &daos, call).await
+                } else if proposal.exec_tx_hash.is_none() {
+                    apply_exec(drk, call).await
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = recorded {
+                    tracing::warn!(
+                        target: "wallet-dao",
+                        "DAO call kind {} at height {} skipped: {e}",
+                        call.kind,
+                        call.height
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -628,6 +659,37 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
         .map_err(|e| format!("persist DAO merkle trees: {e}"))?;
     let _ = drk.cache.kvdb.flush_default_mode();
     Ok(())
+}
+
+/// The record for a proposal that went on chain before this wallet could read it.
+/// `None` when no DAO key in the wallet opens it.
+///
+/// The Money snapshots stay empty: [`rebuild_proposal_snapshot`] makes them
+/// before a vote, and a payout only needs them to be there.
+fn earlier_proposal(
+    daos: &[drk::dao::DaoRecord],
+    call: &CompactDaoCall,
+    bulla: &DaoProposalBulla,
+) -> Result<Option<ProposalRecord>, String> {
+    let (_, note): (pallas::Base, AeadEncryptedNote) =
+        deserialize(&call.payload).map_err(|e| format!("propose payload: {e}"))?;
+    let proposal = daos
+        .iter()
+        .filter_map(|dao| dao.params.proposals_secret_key)
+        .filter_map(|secret| note.decrypt::<DaoProposal>(&secret).ok())
+        .find(|proposal| proposal.to_bulla() == *bulla);
+    Ok(proposal.map(|proposal| ProposalRecord {
+        proposal,
+        data: None,
+        leaf_position: None,
+        money_snapshot_tree: Some(crate::sync::empty_money_tree()),
+        nullifiers_smt_snapshot: Some(HashMap::new()),
+        mint_height: Some(call.height),
+        tx_hash: tx_hash(&call.tx_hash).ok(),
+        call_index: Some(0),
+        exec_height: None,
+        exec_tx_hash: None,
+    }))
 }
 
 /// Rebuild the Money tree and nullifier SMT snapshots a vote on `bulla` proves
@@ -1236,62 +1298,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The DAO's mint in block 10, its proposal in 11, then one yes vote of 40
+    /// atomic tokens per entry of `nullifiers`.
+    fn chain_calls(
+        dao: &drk::dao::DaoRecord,
+        nullifiers: impl Fn(&DaoProposalBulla) -> Vec<Nullifier>,
+    ) -> (DaoProposalBulla, Vec<CompactDaoCall>) {
+        let proposal = DaoProposal {
+            auth_calls: vec![],
+            creation_blockwindow: 2,
+            duration_blockwindows: 5,
+            user_data: pallas::Base::ZERO,
+            dao_bulla: dao.bulla(),
+            blind: Blind::random(&mut OsRng),
+        };
+        let note =
+            AeadEncryptedNote::encrypt(&proposal, &dao.params.dao.proposals_public_key, &mut OsRng)
+                .unwrap();
+        let bulla = proposal.to_bulla();
+        let mut calls = vec![
+            CompactDaoCall {
+                height: 10,
+                tx_hash: vec![10; 32],
+                kind: DAO_KIND_MINT,
+                bulla: serialize(&dao.bulla()),
+                payload: serialize(&dao.params.dao.notes_public_key),
+            },
+            CompactDaoCall {
+                height: 11,
+                tx_hash: vec![11; 32],
+                kind: DAO_KIND_PROPOSE,
+                bulla: bulla.to_bytes().to_vec(),
+                payload: serialize(&(pallas::Base::ZERO, note)),
+            },
+        ];
+        calls.extend(
+            (12u32..)
+                .zip(nullifiers(&bulla))
+                .map(|(height, nullifier)| CompactDaoCall {
+                    height,
+                    tx_hash: vec![height as u8; 32],
+                    kind: DAO_KIND_VOTE,
+                    bulla: bulla.to_bytes().to_vec(),
+                    payload: serialize(&(
+                        ElGamalEncryptedNote::<4>::encrypt_unsafe(
+                            [1u64, 5, 40, 6].map(pallas::Base::from),
+                            &SecretKey::random(&mut OsRng),
+                            &PublicKey::from_secret(dao.params.votes_secret_key.unwrap()),
+                        )
+                        .unwrap(),
+                        vec![nullifier],
+                    )),
+                }),
+        );
+        (bulla, calls)
+    }
+
+    fn two_strangers(_: &DaoProposalBulla) -> Vec<Nullifier> {
+        [1u64, 2].map(|n| pallas::Base::from(n).into()).to_vec()
+    }
+
+    fn with_dao_wallet(name: &str, check: impl AsyncFnOnce(Drk)) {
+        let dir = std::env::temp_dir().join(format!("nh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async { check(wallet_with_dao(&dir, &ex).await).await });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A block is scanned again when UnifOMR is switched off, or when the app
     /// stopped before the scan position was stored.
     #[test]
     fn a_vote_that_is_scanned_twice_counts_once() {
-        let dir = std::env::temp_dir().join(format!("nh-dao-votes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ex = crate::try_shared_executor().unwrap();
-        smol::block_on(async {
-            let drk = wallet_with_dao(&dir, &ex).await;
+        with_dao_wallet("dao-votes", async |drk| {
             let dao = drk.get_dao_by_name("alpha").await.unwrap();
-            let proposal = DaoProposal {
-                auth_calls: vec![],
-                creation_blockwindow: 2,
-                duration_blockwindows: 5,
-                user_data: pallas::Base::ZERO,
-                dao_bulla: dao.bulla(),
-                blind: Blind::random(&mut OsRng),
-            };
-            let note = AeadEncryptedNote::encrypt(
-                &proposal,
-                &dao.params.dao.proposals_public_key,
-                &mut OsRng,
-            )
-            .unwrap();
-            let bulla = proposal.to_bulla();
-            let vote = |height: u32, nullifier: u64| CompactDaoCall {
-                height,
-                tx_hash: vec![height as u8; 32],
-                kind: DAO_KIND_VOTE,
-                bulla: bulla.to_bytes().to_vec(),
-                payload: serialize(&(
-                    ElGamalEncryptedNote::<4>::encrypt_unsafe(
-                        [1u64, 5, 40, 6].map(pallas::Base::from),
-                        &SecretKey::random(&mut OsRng),
-                        &PublicKey::from_secret(dao.params.votes_secret_key.unwrap()),
-                    )
-                    .unwrap(),
-                    vec![Nullifier::from(pallas::Base::from(nullifier))],
-                )),
-            };
-            let calls = [
-                CompactDaoCall {
-                    height: 11,
-                    tx_hash: vec![11; 32],
-                    kind: DAO_KIND_PROPOSE,
-                    bulla: bulla.to_bytes().to_vec(),
-                    payload: serialize(&(pallas::Base::ZERO, note)),
-                },
-                vote(12, 1),
-                vote(13, 2),
-            ];
+            let (bulla, calls) = chain_calls(&dao, two_strangers);
             apply_dao_calls(&drk, &calls).await.unwrap();
-            apply_dao_calls(&drk, &calls[1..]).await.unwrap();
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
             assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
         });
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wallet scanned past the DAO's blocks before a member shared its keys.
+    #[test]
+    fn a_member_who_joins_late_gets_the_earlier_proposals_and_votes() {
+        with_dao_wallet("dao-late", async |drk| {
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (_, mut calls) = chain_calls(&dao, two_strangers);
+            for _ in 0..2 {
+                install_dao_trees(&drk, &calls).await.unwrap();
+                let rows = crate::dao::list_proposals(&drk, Some("alpha".into()))
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!((rows[0].mint_height, rows[0].is_executed), (11, false));
+                let tally = rows[0].tally.as_ref().unwrap();
+                assert_eq!(tally.yes_display, "0.0000008");
+                assert_eq!(
+                    (tally.missing_display.as_str(), tally.passing),
+                    ("0.0000002", false)
+                );
+                assert_eq!((tally.own_vote, tally.own_vote_pending), (None, false));
+            }
+            // Payments into the treasury since the mint are read at the next sync.
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(9));
+
+            let mut payout = calls[1].clone();
+            (payout.height, payout.tx_hash) = (30, vec![30; 32]);
+            (payout.kind, payout.payload) = (DAO_KIND_EXEC, serialize(&0u8));
+            calls.push(payout);
+            install_dao_trees(&drk, &calls).await.unwrap();
+            let rows = crate::dao::list_proposals(&drk, None).await.unwrap();
+            assert_eq!((rows[0].exec_height, rows[0].is_executed), (30, true));
+        });
+    }
+
+    #[test]
+    fn the_wallet_recognises_its_own_vote() {
+        use darkfi_sdk::crypto::util::poseidon_hash;
+        with_dao_wallet("dao-own-vote", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let secret = pallas::Base::from(7u64);
+            let nullifier = poseidon_hash([secret, pallas::Base::from(8u64)]);
+            // As vote-input.zk derives it.
+            let (bulla, calls) = chain_calls(&dao, |bulla| {
+                vec![poseidon_hash([nullifier, secret, bulla.inner()]).into()]
+            });
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            let own = crate::dao_tally::Tallies::with_coin(nullifier, secret);
+            let tally = own.of(&drk, &dao, &bulla).await.unwrap().unwrap();
+            assert_eq!(tally.own_vote, Some(true));
+            let other = crate::dao_tally::Tallies::with_coin(nullifier, nullifier);
+            let tally = other.of(&drk, &dao, &bulla).await.unwrap().unwrap();
+            assert_eq!(tally.own_vote, None);
+        });
     }
 }
