@@ -221,6 +221,8 @@ async fn seed_fresh_wallet_at_tip(drk: &Drk, client: &LightwalletClient) -> Resu
         crate::sync::rebuild_money_tree_to_height(drk, client, tip).await?;
     }
     seed_scan_cursor(drk, tip, None)?;
+    // A new wallet has no earlier payments that UnifOMR could have missed.
+    crate::sync::set_trial_scan_height(drk, tip)?;
     tracing::info!(
         target: "wallet-bootstrap",
         "Fresh wallet seeded at tip {tip} with genesis-complete Money tree"

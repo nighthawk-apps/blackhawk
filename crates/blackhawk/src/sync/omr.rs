@@ -834,6 +834,7 @@ pub(super) async fn try_omr_sync(
         omr_network,
     ) = {
         let wallet = drk.read().await;
+        note_unifomr_scan(&wallet, sync_engine.birthday_height())?;
         let (scanned, _) = wallet.get_last_scanned_block().map_err(|e| e.to_string())?;
         let default_secret = wallet
             .default_secret()
@@ -1770,6 +1771,7 @@ pub(super) async fn apply_omr_sparse_window(
                 flush_tree_and_cursor(drk, &tree, height)?;
             } else {
                 persist_scanned_height(drk, height)?;
+                set_trial_scan_height(drk, height)?;
             }
             heights_since_flush = 0;
         }
@@ -1790,6 +1792,8 @@ pub(super) async fn apply_omr_sparse_window(
         if scan_start == 0 {
             set_merkle_from_genesis(drk, true)?;
         }
+    } else {
+        set_trial_scan_height(drk, tip)?;
     }
     if needs_rebuild {
         // A coin turned up in a height the tree already held, or during trial

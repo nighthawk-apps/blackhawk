@@ -395,6 +395,14 @@ async fn store_vote(
         call_index: 0,
         nullifiers: nullifiers.to_vec(),
     };
+    // The wallet can scan a block twice, and drk would count this vote again.
+    let known = drk
+        .get_dao_proposal_votes(proposal)
+        .await
+        .map_err(|e| e.to_string())?;
+    if known.iter().any(|seen| seen.nullifiers == vote.nullifiers) {
+        return Ok(());
+    }
     drk.put_dao_vote(&vote).await.map_err(|e| e.to_string())
 }
 
@@ -1224,6 +1232,65 @@ mod tests {
             assert!(proposals_tree
                 .witness(updated.leaf_position.unwrap(), 0)
                 .is_ok());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A block is scanned again when UnifOMR is switched off, or when the app
+    /// stopped before the scan position was stored.
+    #[test]
+    fn a_vote_that_is_scanned_twice_counts_once() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-votes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = wallet_with_dao(&dir, &ex).await;
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let proposal = DaoProposal {
+                auth_calls: vec![],
+                creation_blockwindow: 2,
+                duration_blockwindows: 5,
+                user_data: pallas::Base::ZERO,
+                dao_bulla: dao.bulla(),
+                blind: Blind::random(&mut OsRng),
+            };
+            let note = AeadEncryptedNote::encrypt(
+                &proposal,
+                &dao.params.dao.proposals_public_key,
+                &mut OsRng,
+            )
+            .unwrap();
+            let bulla = proposal.to_bulla();
+            let vote = |height: u32, nullifier: u64| CompactDaoCall {
+                height,
+                tx_hash: vec![height as u8; 32],
+                kind: DAO_KIND_VOTE,
+                bulla: bulla.to_bytes().to_vec(),
+                payload: serialize(&(
+                    ElGamalEncryptedNote::<4>::encrypt_unsafe(
+                        [1u64, 5, 40, 6].map(pallas::Base::from),
+                        &SecretKey::random(&mut OsRng),
+                        &PublicKey::from_secret(dao.params.votes_secret_key.unwrap()),
+                    )
+                    .unwrap(),
+                    vec![Nullifier::from(pallas::Base::from(nullifier))],
+                )),
+            };
+            let calls = [
+                CompactDaoCall {
+                    height: 11,
+                    tx_hash: vec![11; 32],
+                    kind: DAO_KIND_PROPOSE,
+                    bulla: bulla.to_bytes().to_vec(),
+                    payload: serialize(&(pallas::Base::ZERO, note)),
+                },
+                vote(12, 1),
+                vote(13, 2),
+            ];
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            apply_dao_calls(&drk, &calls[1..]).await.unwrap();
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

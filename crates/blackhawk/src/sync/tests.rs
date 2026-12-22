@@ -1552,3 +1552,168 @@ fn precompute_omr_window_hits_includes_extra_mint_heights_when_matching_empty() 
         .expect("token-mint note must be present in precomputed hits");
     assert_eq!(decrypted.value, 777_000);
 }
+
+/// Runs `check` on a new empty wallet in its own directory.
+fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
+    let dir = std::env::temp_dir().join(format!(
+        "nh-{name}-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let drk = drk::Drk::new(
+            darkfi_sdk::crypto::keypair::Network::Testnet,
+            dir.join("cache").to_string_lossy().into_owned(),
+            dir.join("wallet.db").to_string_lossy().into_owned(),
+            "test-pass".to_string(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        drk.initialize_money(&mut Vec::new()).await.unwrap();
+        drk.initialize_dao().await.unwrap();
+        check(drk, &dir).await;
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window of heights as each sync path prepares it.
+fn scan_window(
+    heights: std::ops::RangeInclusive<u32>,
+    trial_decrypt_all: bool,
+    blocks: Vec<crate::lightwallet_client::LightCompactBlock>,
+) -> omr::PreparedOmrWindow {
+    let commitment_updates = blocks
+        .iter()
+        .map(|b| (b.height, vec![b.txs[0].outputs[0].coin.clone()]))
+        .collect();
+    omr::PreparedOmrWindow {
+        scan_start: *heights.start(),
+        scan_end: *heights.end(),
+        matching_heights: Vec::new(),
+        commitment_updates,
+        nullifier_updates: Vec::new(),
+        // UnifOMR never downloads a block that its digest did not point to.
+        blocks: if trial_decrypt_all {
+            blocks
+        } else {
+            Vec::new()
+        },
+        birthday: 0,
+        trial_decrypt_all,
+        dao_calls: Vec::new(),
+        func_events: Vec::new(),
+        precomputed_hits: None,
+    }
+}
+
+#[test]
+fn switching_unifomr_off_finds_the_payments_it_missed() {
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{note::AeadEncryptedNote, Blind, FuncId};
+    use darkfi_sdk::pasta::group::ff::{Field, PrimeField};
+    use darkfi_sdk::pasta::pallas;
+
+    with_test_wallet("unifomr-off", async |drk, _| {
+        let keys = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
+        drk.import_money_secrets(vec![keys.secret], &mut Vec::new())
+            .await
+            .unwrap();
+        let payment = |value: u64, height: u32| {
+            let note = MoneyNote {
+                value,
+                token_id: *DARK_TOKEN_ID,
+                spend_hook: FuncId::from(pallas::Base::ZERO),
+                user_data: pallas::Base::ZERO,
+                coin_blind: Blind(pallas::Base::from(value)),
+                value_blind: Blind(pallas::Scalar::from(2u64)),
+                token_blind: Blind(pallas::Base::from(3u64)),
+                memo: Vec::new(),
+            };
+            let coin = CoinAttributes {
+                public_key: keys.public,
+                value,
+                token_id: note.token_id,
+                spend_hook: note.spend_hook,
+                user_data: note.user_data,
+                blind: note.coin_blind,
+            }
+            .to_coin();
+            let sealed =
+                AeadEncryptedNote::encrypt(&note, &keys.public, &mut rand::rngs::OsRng).unwrap();
+            make_omr_block(
+                height,
+                [height as u8; 32],
+                [height as u8 - 1; 32],
+                [height as u8 + 100; 32],
+                coin.inner().to_repr(),
+                darkfi_serial::serialize(&sealed),
+                0,
+            )
+        };
+        let coins = async |drk: &drk::Drk| drk.get_coins(true).await.unwrap().len();
+
+        // Trial decryption reads 1..=2 and finds the payment in 2.
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (0, false));
+        let window = scan_window(1..=2, true, vec![payment(5, 2)]);
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        assert_eq!(coins(&drk).await, 1);
+
+        // UnifOMR passes 3..=5. The payment in 4 has no clue, so it is not seen.
+        note_unifomr_scan(&drk, 0).unwrap();
+        let missed = payment(7, 4);
+        let window = scan_window(3..=5, false, vec![missed.clone()]);
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        assert_eq!(coins(&drk).await, 1);
+        assert_eq!(drk.get_last_scanned_block().unwrap().0, 5);
+
+        // Off again: the scan goes back to 3, keeps the first coin and finds the second.
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (2, true));
+        assert_eq!(drk.get_last_scanned_block().unwrap().0, 2);
+        assert_eq!(coins(&drk).await, 1);
+        let window = scan_window(3..=5, true, vec![missed]);
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        assert_eq!(coins(&drk).await, 2);
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (5, false));
+    });
+}
+
+#[test]
+fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
+    with_test_wallet("unifomr-legacy", async |drk, _| {
+        // Trial decryption is on: nothing suggests a gap, so nothing is scanned again.
+        persist_scanned_height(&drk, 90).unwrap();
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (90, false));
+    });
+    with_test_wallet("unifomr-legacy-strict", async |drk, _| {
+        // UnifOMR is on, and may have been since the birthday.
+        persist_scanned_height(&drk, 90).unwrap();
+        note_unifomr_scan(&drk, 40).unwrap();
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (39, true));
+    });
+    with_test_wallet("unifomr-reorg", async |drk, _| {
+        // Blocks that a reorg replaced have not been trial-decrypted.
+        persist_scanned_height(&drk, 90).unwrap();
+        set_trial_scan_height(&drk, 90).unwrap();
+        rewind_wallet_after_reorg(&drk, None, 80).await.unwrap();
+        persist_scanned_height(&drk, 95).unwrap();
+        assert_eq!(resume_trial_scan(&drk).unwrap(), (80, true));
+    });
+}
+
+#[test]
+fn closing_a_wallet_empties_the_write_ahead_log() {
+    with_test_wallet("checkpoint", async |drk, dir| {
+        let wal = dir.join("wallet.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let drk: DrkPtr = std::sync::Arc::new(smol::lock::RwLock::new(drk));
+        checkpoint_wallet(&drk).await;
+        assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    });
+}

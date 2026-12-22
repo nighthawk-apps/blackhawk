@@ -430,9 +430,10 @@ pub fn start_background_sync(
 pub(super) async fn checkpoint_wallet(drk: &DrkPtr) {
     let guard = drk.read().await;
     ensure_no_dangling_coin_tx(&guard).await;
+    // The pragma answers with a row, which `exec_sql` reports as a failure.
     if let Err(e) = guard
         .wallet
-        .exec_sql("PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
+        .query_custom("PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
         .await
     {
         tracing::warn!(target: "wallet-sync", "wal checkpoint failed: {e}");

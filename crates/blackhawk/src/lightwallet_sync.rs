@@ -488,13 +488,6 @@ impl SyncEngine {
             .clear();
     }
 
-    pub fn mark_reorg_detected(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reorg_detected = true;
-    }
-
     /// Record pipeline prefetch / apply heights for UI / tracing.
     pub fn set_pipeline_progress(&self, applying: u32, ahead: u32) {
         if let Ok(mut state) = self.state.lock() {

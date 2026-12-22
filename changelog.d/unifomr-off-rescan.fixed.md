@@ -1,0 +1,3 @@
+- Switching UnifOMR off now goes back to the block where it was switched on and trial-decrypts from there. Payments without a clue in those blocks stayed hidden until a manual rescan. Coins, balance and history stay in place meanwhile.
+- A DAO vote is stored once, even if its block is scanned again. A repeated scan counted it twice.
+- Closing a wallet no longer logs a failed query for the write-ahead log checkpoint.

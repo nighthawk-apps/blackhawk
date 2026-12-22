@@ -244,10 +244,17 @@ pub(super) async fn try_trial_decryption_sync(
     if sync_engine.strict_omr_only() {
         return Err("strict_omr_only refuses trial decryption".into());
     }
-    let (scanned, _) = {
-        let wallet = drk.read().await;
-        wallet.get_last_scanned_block().map_err(|e| e.to_string())?
+    let (scanned, went_back) = {
+        let wallet = drk.write().await;
+        resume_trial_scan(&wallet)?
     };
+    if went_back {
+        tracing::info!(
+            target: "wallet-sync",
+            "UnifOMR was on: scanning again from {scanned} for payments without a clue"
+        );
+        sync_engine.clear_last_accepted_block();
+    }
     sync_engine.set_scanned_height(scanned);
 
     let tip = sync_engine.chain_tip();
@@ -292,6 +299,7 @@ pub(super) async fn try_trial_decryption_sync(
     } else {
         let wallet = drk.write().await;
         persist_scanned_height(&wallet, window_end)?;
+        set_trial_scan_height(&wallet, window_end)?;
         sync_engine.set_scanned_height(window_end);
     }
 

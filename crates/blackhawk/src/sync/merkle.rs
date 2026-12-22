@@ -91,6 +91,64 @@ pub(crate) fn set_merkle_tree_height(drk: &drk::Drk, height: u32) -> Result<(), 
     Ok(())
 }
 
+const KEY_TRIAL_SCAN_HEIGHT: &[u8] = b"trial_scan_height";
+
+/// Highest block up to which every output was trial-decrypted.
+///
+/// UnifOMR moves the scan cursor past payments that carry no clue. This height
+/// stays behind, so switching UnifOMR off can go back for them.
+/// `None` until a sync cycle of 0.4.10 or later has run.
+pub(crate) fn trial_scan_height(drk: &drk::Drk) -> Option<u32> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .ok()?;
+    let raw = tree.get(KEY_TRIAL_SCAN_HEIGHT).ok()??;
+    let bytes: [u8; 4] = raw.as_slice().try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+pub(crate) fn set_trial_scan_height(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    tree.insert(KEY_TRIAL_SCAN_HEIGHT, &height.to_le_bytes())
+        .map_err(|e| format!("set trial_scan_height: {e}"))?;
+    let _ = drk.cache.kvdb.flush_default_mode();
+    Ok(())
+}
+
+/// Where trial decryption goes on, and whether the scan cursor had to move back
+/// for it. Coins and history stay: scanning a block again only adds what is missing.
+pub(super) fn resume_trial_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    match trial_scan_height(drk) {
+        Some(height) if height < scanned => {
+            remove_scanned_blocks_above(&drk.cache.scanned_blocks, height)?;
+            persist_scanned_height(drk, height)?;
+            Ok((height, true))
+        }
+        Some(_) => Ok((scanned, false)),
+        None => {
+            set_trial_scan_height(drk, scanned)?;
+            Ok((scanned, false))
+        }
+    }
+}
+
+/// Before UnifOMR moves the cursor of a wallet whose earlier syncs left no
+/// record: nothing from the birthday on is known to be trial-decrypted.
+pub(super) fn note_unifomr_scan(drk: &drk::Drk, birthday: u32) -> Result<(), String> {
+    if trial_scan_height(drk).is_some() {
+        return Ok(());
+    }
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    set_trial_scan_height(drk, scanned.min(birthday.saturating_sub(1)))
+}
+
 pub(super) fn merkle_rebuild_height(drk: &drk::Drk) -> Option<u32> {
     let tree = drk
         .cache
@@ -603,6 +661,9 @@ pub(crate) async fn rewind_wallet_after_reorg(
     // get_last_scanned_block reads the highest key, so drop the stale tail first.
     remove_scanned_blocks_above(&drk.cache.scanned_blocks, scan_height)?;
     persist_scanned_height(drk, scan_height)?;
+    if trial_scan_height(drk).is_some_and(|height| height > scan_height) {
+        set_trial_scan_height(drk, scan_height)?;
+    }
     let txs_affected =
         crate::transactions::invalidate_transactions_above(drk, rollback_height).await?;
     crate::dao_compact::rewind_compact_records(drk, rollback_height).await?;
