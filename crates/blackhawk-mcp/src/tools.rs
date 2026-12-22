@@ -15,7 +15,8 @@ pub enum ToolDispatchResult {
     ToolError(String),
     /// Unknown tool name (`-32602 Invalid params`).
     UnknownTool(String),
-    /// Invalid or missing tool arguments (`-32602 Invalid params`).
+    /// Invalid or missing tool arguments, returned with `isError: true` so the
+    /// model can read the reason and correct the call.
     InvalidParams(String),
 }
 
@@ -216,7 +217,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "darkfi_send_transfer",
-            "description": "Build, prove, and broadcast a shielded DarkFi transfer when spending is explicitly enabled with --allow-spend and --max-send-atomic.",
+            "description": "Build, prove, and broadcast a shielded DarkFi transfer when spending is explicitly enabled with --allow-spend and --max-send-atomic. Proving can take over a minute. After a timeout or an error, check darkfi_wallet_transactions before sending again: the first payment may have gone through.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -230,7 +231,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "token_id": {
                         "type": "string",
-                        "description": "Optional token ID or alias (requires --allow-token-spend)."
+                        "description": "Optional token ID or alias (omit for DRK; other tokens require --allow-token-spend)."
                     },
                     "payment_memo": {
                         "type": "string",
@@ -554,7 +555,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["dao_name", "role"],
                 "additionalProperties": false
             },
-            "annotations": annotations(true, false, true, false)
+            // Hosts may auto-approve read-only tools, and this one returns secret keys.
+            "annotations": annotations(false, true, true, false)
         }),
     ]
 }
@@ -598,6 +600,7 @@ pub fn read_resource<B: DarkfiBackend>(backend: &B, uri: &str) -> Result<Value, 
                 "# DarkFi MCP Agent Guide\n\n\
                  - **Protocol:** `darkfi.lightwallet` proto `{}` (`GetLightInfo` enforces matching major version `3.x` and `chain_name`).\n\
                  - **Active runtime:** network=`{}`, endpoint=`{}`, wallet_configured=`{}`, allow_spend=`{}`, max_send_atomic=`{}`, allow_token_admin=`{}`, allow_dao_write=`{}`, allow_dao_key_export=`{}`.\n\
+                 - **Sync:** method=`{}`. Trial decryption is the standard method: the wallet downloads padded block ranges and decrypts them locally, so the server does not learn which notes are yours. UnifOMR is experimental and only used with `--strict-omr-only`.\n\
                  - **Units:** `1 DRK = 100_000_000` atomic units (up to 8 decimals). Default lightwallet transfer schedule fee is `5_420_000` atomic (`0.0542 DRK`).\n\
                  - **Flow:** `darkfi_network_info` -> `darkfi_wallet_sync_status` -> `darkfi_wallet_balance` -> `darkfi_estimate_fee` -> `darkfi_send_transfer` -> `darkfi_check_transaction`.\n\
                  - **Custom Tokens & DAOs:** `darkfi_token_*` admin calls require `--allow-token-admin`; DAO writes require `--allow-dao-write` (`darkfi_dao_fund` also enforces `--allow-spend` + `--max-send-atomic`); `darkfi_dao_export_role` outputs role secret keys and requires `--allow-dao-key-export`.\n\
@@ -611,6 +614,7 @@ pub fn read_resource<B: DarkfiBackend>(backend: &B, uri: &str) -> Result<Value, 
                 summary.allow_token_admin,
                 summary.allow_dao_write,
                 summary.allow_dao_key_export,
+                summary.sync_method,
             );
             Ok(json!({
                 "contents": [{
@@ -713,6 +717,12 @@ fn serialize_result<T: Serialize>(res: Result<T, String>) -> ToolDispatchResult 
     }
 }
 
+/// Wrap a list as `{ key: [...] }`. MCP requires `structuredContent` to be a
+/// JSON object, and strict clients reject the whole reply when it is an array.
+fn serialize_list<T: Serialize>(key: &str, res: Result<Vec<T>, String>) -> ToolDispatchResult {
+    serialize_result(res.map(|items| json!({ key: items })))
+}
+
 /// Validate arguments and execute an MCP tool against `backend`.
 pub fn dispatch_tool<B: DarkfiBackend>(
     backend: &B,
@@ -776,7 +786,7 @@ pub fn dispatch_tool<B: DarkfiBackend>(
                 Ok(s) => s,
                 Err(e) => return ToolDispatchResult::InvalidParams(e),
             };
-            serialize_result(backend.lookup_zkas(contract_id))
+            serialize_list("circuits", backend.lookup_zkas(contract_id))
         }
         "darkfi_wallet_sync_status" => {
             if let Err(e) = reject_unknown_keys(args, &[]) {
@@ -819,7 +829,7 @@ pub fn dispatch_tool<B: DarkfiBackend>(
                     "argument `limit` must be in 1..={MAX_TX_LIST_LIMIT}"
                 ));
             }
-            serialize_result(backend.wallet_transactions(limit))
+            serialize_list("transactions", backend.wallet_transactions(limit))
         }
         "darkfi_estimate_fee" => {
             if let Err(e) =
@@ -878,7 +888,7 @@ pub fn dispatch_tool<B: DarkfiBackend>(
             if let Err(e) = reject_unknown_keys(args, &[]) {
                 return ToolDispatchResult::InvalidParams(e);
             }
-            serialize_result(backend.wallet_list_daos())
+            serialize_list("daos", backend.wallet_list_daos())
         }
         "darkfi_dao_proposals" => {
             if let Err(e) = reject_unknown_keys(args, &["dao_name", "proposal_bulla_b58"]) {
@@ -895,7 +905,7 @@ pub fn dispatch_tool<B: DarkfiBackend>(
             if let Some(b) = bulla.filter(|s| !s.trim().is_empty()) {
                 serialize_result(backend.wallet_get_proposal(b))
             } else {
-                serialize_result(backend.wallet_list_proposals(dao_name))
+                serialize_list("proposals", backend.wallet_list_proposals(dao_name))
             }
         }
         "darkfi_wallet_tx_memo" => {
@@ -930,7 +940,7 @@ pub fn dispatch_tool<B: DarkfiBackend>(
             if let Err(e) = reject_unknown_keys(args, &[]) {
                 return ToolDispatchResult::InvalidParams(e);
             }
-            serialize_result(backend.wallet_list_mint_authorities())
+            serialize_list("authorities", backend.wallet_list_mint_authorities())
         }
         "darkfi_token_generate" => {
             if let Err(e) = reject_unknown_keys(args, &["alias"]) {

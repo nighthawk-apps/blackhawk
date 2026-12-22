@@ -17,6 +17,8 @@ For MCP-capable agents (Claude, Cursor, Antigravity, or any stdio MCP host), pre
 }
 ```
 
+It syncs by trial decryption, the standard method, without any setting. The [`blackhawk-mcp` README](../crates/blackhawk-mcp/README.md) covers creating a wallet for the agent, the order of calls, and what to do after a failed send.
+
 The rest of this guide gives a Rust-capable AI agent everything needed to open a DarkFi wallet, sync against the public lightwalletd, receive testnet DRK, and send a verified transaction directly in Rust using `blackhawk` — without reading the Nighthawk apps.
 
 ## Prerequisites
@@ -188,7 +190,7 @@ fn open_testnet_wallet(
 
 `DarkfiWalletHandle::new` starts the background sync loop automatically.
 
-- **Default sync (`strict_omr_only: false`)** downloads padded compact output ranges (`pad_block_range`, minimum 1024-block power-of-2 buckets) with `omit_omr_clues: true` and trial-decrypts locally.
+- **Trial decryption (`strict_omr_only: false`) is the standard method.** It downloads padded compact output ranges (`pad_block_range`, minimum 1024-block power-of-2 buckets) with `omit_omr_clues: true` and trial-decrypts locally.
 - **Experimental UnifOMR v2 + streaming Batch PIR (`strict_omr_only: true`)** is opt-in and refuses trial-decrypt fallback. Only enable it when `GetLightInfo` reports `omr_supported == true` and `GetOmrCapabilities` (`get_omr_capabilities`) reports `enabled == true` with `scheme == "unifomr-v2"`. Keep `strict_omr_only: false` for standard transactions.
 
 Poll `sync_snapshot()` and `light_sync_snapshot()` until the wallet reaches `Synced` and `scanned_blocks >= chain_tip`:

@@ -207,6 +207,14 @@ pub fn check_fee_covered(confirmed_drk_atomic: i64, fee_atomic: i64) -> Result<(
     Ok(())
 }
 
+/// Trim a token argument. Empty or `DRK` (any case) means native DRK (`None`),
+/// so naming the native coin is not mistaken for a custom token.
+pub fn normalize_token(token_id: Option<&str>) -> Option<&str> {
+    token_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DRK"))
+}
+
 /// Fail-fast check for spend and custom-token spend capability flags before
 /// touching wallet state, sync snapshots, or fee estimators.
 pub fn check_spend_capability(policy: &SpendPolicy, token_id: Option<&str>) -> Result<(), String> {
@@ -217,7 +225,7 @@ pub fn check_spend_capability(policy: &SpendPolicy, token_id: Option<&str>) -> R
         );
     }
 
-    let normalized_token = token_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_token = normalize_token(token_id);
     if normalized_token.is_some() && !policy.allow_token_spend {
         return Err(
             "custom token transfers are disabled (restart with --allow-token-spend to allow non-DRK transfers)"
@@ -237,7 +245,7 @@ pub fn check_spend_allowed(
     fee_atomic: i64,
 ) -> Result<i64, String> {
     check_spend_capability(policy, token_id)?;
-    let normalized_token = token_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_token = normalize_token(token_id);
 
     let amount_atomic = parse_drk_amount_atomic(amount_str)?;
     if policy.max_send_atomic <= 0 || amount_atomic > policy.max_send_atomic {
@@ -374,6 +382,17 @@ mod tests {
             5_420_000
         )
         .is_err());
+        // Naming DRK is native DRK, and still needs amount + fee.
+        for drk in ["DRK", " drk "] {
+            assert!(
+                check_spend_allowed(&policy, "0.1", Some(drk), &sync, 15_420_000, 5_420_000)
+                    .is_ok()
+            );
+            assert!(
+                check_spend_allowed(&policy, "0.1", Some(drk), &sync, 15_419_999, 5_420_000)
+                    .is_err()
+            );
+        }
         // Exact success boundary
         assert_eq!(
             check_spend_allowed(&policy, "0.1", None, &sync, 15_420_000, 5_420_000).unwrap(),

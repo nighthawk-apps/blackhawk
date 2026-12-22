@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{validate_chain_name_for_network, validate_endpoint_and_pins, McpConfig};
 use crate::policy::{
     check_fee_covered, check_spend_allowed, check_spend_capability, check_synced_for_onchain_op,
-    decode_tx_hash_hex, format_atomic_drk, format_u64_atomic_drk, SpendSyncCheck,
+    decode_tx_hash_hex, format_atomic_drk, format_u64_atomic_drk, normalize_token, SpendSyncCheck,
     MAX_TX_LIST_LIMIT,
 };
 
@@ -34,6 +34,9 @@ pub struct RuntimeConfigSummaryDto {
     pub use_tor: bool,
     /// Whether an active local wallet is opened.
     pub wallet_configured: bool,
+    /// How the wallet finds its notes: `trial-decryption` (standard) or the
+    /// experimental `unifomr`.
+    pub sync_method: String,
     /// Whether strict UnifOMR + streaming Batch PIR sync is enforced.
     pub strict_omr_only: bool,
     /// Whether spending (`darkfi_send_transfer` / `darkfi_dao_fund`) is permitted.
@@ -183,7 +186,7 @@ pub struct SyncStatusDto {
     pub status: String,
     /// Human-readable status details.
     pub status_message: String,
-    /// Active sync mode (`TrialDecryption`, `Omr`, etc.).
+    /// Active sync mode (`Trial decryption`, `OMR`, etc.).
     pub sync_type: String,
     /// Total blocks scanned so far.
     pub scanned_blocks: i64,
@@ -829,6 +832,15 @@ pub fn summarize_compact_block(
     })
 }
 
+/// A failed broadcast may still have reached the network, and an agent that
+/// simply retries would pay twice.
+fn broadcast_error(err: &str) -> String {
+    format!(
+        "{err} The payment may still have been sent: check darkfi_wallet_transactions before \
+         sending again."
+    )
+}
+
 /// Live backend backed by `blackhawk::lightwallet_client::LightwalletClient`
 /// and optional `blackhawk::DarkfiWalletHandle`.
 pub struct LiveDarkfiBackend {
@@ -952,6 +964,12 @@ impl LiveDarkfiBackend {
             tls_pin_count: config.tls_pins.len(),
             use_tor: config.use_tor,
             wallet_configured: handle.is_some(),
+            sync_method: if strict_omr_only {
+                "unifomr"
+            } else {
+                "trial-decryption"
+            }
+            .to_string(),
             strict_omr_only,
             allow_spend: config.spend_policy.allow_spend,
             max_send_atomic: config.spend_policy.max_send_atomic,
@@ -1005,7 +1023,19 @@ impl LiveDarkfiBackend {
         self.verify_light_info(&info)
     }
 
+    /// Tor needs up to two minutes on first start. Say so instead of letting
+    /// every call run into its timeout.
+    fn check_tor_ready(&self) -> Result<(), String> {
+        if self.walletless_tor_started.load(Ordering::SeqCst) && !blackhawk::is_arti_running() {
+            return Err(
+                "Tor is still starting or could not start; try again in 30 seconds".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     fn ensure_server_verified(&self) -> Result<(), String> {
+        self.check_tor_ready()?;
         self.ensure_server_verified_with(|| smol::block_on(self.client.get_light_info()))
     }
 
@@ -1054,6 +1084,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
     }
 
     fn network_info(&self) -> Result<NetworkInfoDto, String> {
+        self.check_tor_ready()?;
         let info = smol::block_on(self.client.get_light_info())?;
         self.verify_light_info(&info)?;
         Ok(NetworkInfoDto {
@@ -1229,10 +1260,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         payment_memo: Option<&str>,
     ) -> Result<FeeEstimateDto, String> {
         self.with_wallet(|handle| {
-            let normalized_token = token_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let normalized_token = normalize_token(token_id).map(str::to_string);
             let normalized_memo = payment_memo
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1260,10 +1288,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         token_id: Option<&str>,
         payment_memo: Option<&str>,
     ) -> Result<TransferResultDto, String> {
-        let normalized_token = token_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let normalized_token = normalize_token(token_id).map(str::to_string);
         check_spend_capability(&self.spend_policy, normalized_token.as_deref())?;
         self.with_wallet(|handle| {
             self.ensure_server_verified()?;
@@ -1320,7 +1345,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                     normalized_memo,
                     Some(recipient_trimmed.to_string()),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| broadcast_error(&e.to_string()))?;
 
             Ok(TransferResultDto {
                 tx_hash,
@@ -1571,10 +1596,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                     .to_string(),
             );
         }
-        let normalized_token = token_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let normalized_token = normalize_token(token_id).map(str::to_string);
         check_spend_capability(&self.spend_policy, normalized_token.as_deref())?;
         let dao_trimmed = dao_name.trim();
         let amount_trimmed = amount.trim();
@@ -1631,10 +1653,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         if dao_trimmed.is_empty() || recipient_trimmed.is_empty() {
             return Err("dao_name and recipient must not be empty".to_string());
         }
-        let normalized_token = token_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let normalized_token = normalize_token(token_id).map(str::to_string);
         self.with_wallet(|handle| {
             self.check_wallet_ready_and_fee(handle)?;
             handle
@@ -1911,6 +1930,35 @@ mod tests {
         std::fs::create_dir(&kept).unwrap();
         start_or_remove_dir(None, || Err("no bootstrap")).unwrap_err();
         assert!(kept.is_dir());
+    }
+
+    #[test]
+    fn broadcast_errors_warn_against_paying_twice() {
+        let msg = broadcast_error("deadline exceeded.");
+        assert!(msg.starts_with("deadline exceeded."), "{msg}");
+        assert!(msg.contains("check darkfi_wallet_transactions"), "{msg}");
+    }
+
+    #[test]
+    fn calls_while_tor_starts_fail_fast_with_a_reason() {
+        let backend = LiveDarkfiBackend::new(McpConfig {
+            network: "localnet".to_string(),
+            lightwallet_url: DEFAULT_LOCALNET_URL.to_string(),
+            tls_pins: Vec::new(),
+            use_tor: false,
+            tor_socks_port: 9050,
+            tor_cache_dir: None,
+            wallet: None,
+            spend_policy: SpendPolicy::default(),
+        })
+        .unwrap();
+        backend.walletless_tor_started.store(true, Ordering::SeqCst);
+        for err in [
+            backend.network_info().unwrap_err(),
+            backend.chain_tip().unwrap_err(),
+        ] {
+            assert!(err.contains("Tor is still starting"), "{err}");
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ impl DarkfiBackend for MockDarkfiBackend {
             tls_pin_count: 1,
             use_tor: false,
             wallet_configured: true,
+            sync_method: "trial-decryption".to_string(),
             strict_omr_only: false,
             allow_spend: true,
             max_send_atomic: 100_000_000,
@@ -573,7 +574,16 @@ fn stdio_protocol_covers_handshake_all_30_tools_resources_and_oversized_line_rec
         .find(|r| r["error"]["code"] == -32700)
         .unwrap();
     assert_eq!(err_parse["id"], Value::Null);
-    for bad_id in [130, 131, 132, 133, 134, 135] {
+    // Bad arguments come back as tool errors the model can read and correct.
+    for bad_id in [133, 134, 135] {
+        let resp = responses.iter().find(|r| r["id"] == bad_id).unwrap();
+        assert_eq!(resp["result"]["isError"], true, "id={bad_id}: {resp}");
+    }
+    // Strict clients drop a reply whose structuredContent is not an object.
+    for resp in responses.iter().filter(|r| r["result"]["isError"] == false) {
+        assert!(resp["result"]["structuredContent"].is_object(), "{resp}");
+    }
+    for bad_id in [130, 131, 132] {
         let code = responses.iter().find(|r| r["id"] == bad_id).unwrap()["error"]["code"]
             .as_i64()
             .unwrap();
@@ -642,6 +652,35 @@ fn stdio_protocol_covers_handshake_all_30_tools_resources_and_oversized_line_rec
             "expected isError for {tool}"
         );
     }
+}
+
+#[test]
+fn batches_and_newer_protocol_versions_are_accepted() {
+    let server = McpServer::new(MockDarkfiBackend::default());
+    for version in ["2025-11-25", "2025-06-18"] {
+        let init = server
+            .handle_message(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":version}}).to_string())
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], version);
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("trial decryption"));
+    }
+
+    let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping"});
+    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let batch = server
+        .handle_message(&json!([ping, note, 5]).to_string())
+        .unwrap();
+    let batch = batch.as_array().unwrap();
+    assert_eq!(batch.len(), 2, "the notification gets no answer");
+    assert_eq!(batch[0]["id"], 7);
+    assert_eq!(batch[1]["error"]["code"], -32600);
+
+    assert!(server.handle_message(&json!([note]).to_string()).is_none());
+    let empty = server.handle_message("[]").unwrap();
+    assert_eq!(empty["error"]["code"], -32600);
 }
 
 #[test]
@@ -721,7 +760,7 @@ fn live_backend_rejects_unpinned_remote_and_handles_walletless_loopback() {
 }
 
 #[test]
-fn tool_param_bounds_return_invalid_params_32602() {
+fn tool_param_bounds_return_tool_errors() {
     let server = McpServer::new(MockDarkfiBackend::default());
 
     for (id, tool, args) in [
@@ -756,8 +795,8 @@ fn tool_param_bounds_return_invalid_params_32602() {
             )
             .unwrap();
         assert_eq!(
-            resp["error"]["code"], -32602,
-            "expected -32602 for {tool} with {args}, got {resp}"
+            resp["result"]["isError"], true,
+            "expected a tool error for {tool} with {args}, got {resp}"
         );
     }
 
@@ -924,7 +963,7 @@ fn live_testnet_network_and_wallet_smoke() {
         .handle_message(&json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"darkfi_lookup_zkas","arguments":{"contract_id":"BZHKGQ26bzmBithTQYTJtjo2QdCqpkR9tjSBopT4yf4o"}}}).to_string())
         .unwrap();
     assert_eq!(zkas["result"]["isError"], false);
-    assert!(!zkas["result"]["structuredContent"]
+    assert!(!zkas["result"]["structuredContent"]["circuits"]
         .as_array()
         .unwrap()
         .is_empty());

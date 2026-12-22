@@ -25,7 +25,8 @@ pub struct WalletConfig {
     pub cache_path: PathBuf,
     /// Scan birthday height (`0` = tip, `> 0` = restore height, `-1` = genesis).
     pub birthday_height: i64,
-    /// Require UnifOMR + streaming Batch PIR without trial-decrypt fallback.
+    /// Experimental: use only UnifOMR + Batch PIR. `false` is the standard
+    /// method, local trial decryption.
     pub strict_omr_only: bool,
     /// DarkFi 22-word mnemonic (zeroized on drop; redacted in `Debug`).
     pub mnemonic: Zeroizing<Vec<String>>,
@@ -77,6 +78,8 @@ pub enum CliAction {
     Help,
     /// Print version text and exit 0.
     Version,
+    /// Write a new 22-word seed to a new private file and exit 0.
+    NewSeed(PathBuf),
 }
 
 /// Return the version string printed for `--version` / `-V`.
@@ -100,13 +103,15 @@ pub fn usage_text() -> &'static str {
        --tor-cache-dir <DIR>                  Tor storage dir in walletless mode (env: DARKFI_TOR_CACHE_DIR)\n\
        --wallet-dir <DIR>                     Enable wallet mode in <DIR> (env: DARKFI_WALLET_DIR)\n\
        --birthday-height <HEIGHT>             0=tip, >0=restore height, -1=genesis (env: DARKFI_BIRTHDAY_HEIGHT)\n\
-       --strict-omr-only                      Opt into UnifOMR v2 + Batch PIR only (env: DARKFI_STRICT_OMR_ONLY=1)\n\
+       --strict-omr-only                      Experimental: UnifOMR + Batch PIR instead of the\n\
+                                              standard trial decryption (env: DARKFI_STRICT_OMR_ONLY=1)\n\
        --allow-spend                          Enable darkfi_send_transfer / darkfi_dao_fund (env: DARKFI_MCP_ALLOW_SPEND=1)\n\
        --max-send-atomic <ATOMIC>             Max single tx amount in atomic units (env: DARKFI_MCP_MAX_SEND_ATOMIC)\n\
        --allow-token-spend                    Allow non-DRK token transfers (env: DARKFI_MCP_ALLOW_TOKEN_SPEND=1)\n\
        --allow-token-admin                    Enable custom token generate/mint/freeze (env: DARKFI_MCP_ALLOW_TOKEN_ADMIN=1)\n\
        --allow-dao-write                      Enable DAO create/fund/propose/vote/exec/import (env: DARKFI_MCP_ALLOW_DAO_WRITE=1)\n\
        --allow-dao-key-export                 Enable darkfi_dao_export_role secret TOML export (env: DARKFI_MCP_ALLOW_DAO_KEY_EXPORT=1)\n\
+       --new-seed <FILE>                      Write a new 22-word seed to FILE (mode 0600) and exit\n\
        -V, --version                          Print version and exit\n\
        -h, --help                             Print help and exit\n\
      \n\
@@ -205,6 +210,33 @@ pub fn validate_chain_name_for_network(network: &str, chain_name: &str) -> Resul
         ));
     }
     Ok(())
+}
+
+/// Write a freshly generated seed to `path`, readable only by its owner. An
+/// existing file is never overwritten: it may hold the only copy of a seed.
+pub fn write_new_seed(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let words = Zeroizing::new(blackhawk::generate_darkfi_mnemonic());
+    if words.len() != 22 {
+        return Err("could not generate a seed".to_string());
+    }
+    let mut line = Zeroizing::new(words.join(" "));
+    line.push('\n');
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("cannot create seed file {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot write seed file {}: {e}", path.display()))
 }
 
 fn parse_bool_env(val: &str, name: &str) -> Result<bool, String> {
@@ -357,6 +389,7 @@ where
         match flag {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--new-seed" => return Ok(CliAction::NewSeed(PathBuf::from(take_val("--new-seed")?))),
             "--network" => network = Some(take_val("--network")?),
             "--lightwallet-url" => lightwallet_url = Some(take_val("--lightwallet-url")?),
             "--tls-pin" => raw_pins.push(take_val("--tls-pin")?),
@@ -392,6 +425,10 @@ where
             "--allow-dao-key-export" => spend_policy.allow_dao_key_export = true,
             other => return Err(format!("unknown argument: `{other}`")),
         }
+    }
+
+    if use_tor && tor_socks_port == 0 {
+        return Err("--tor-socks-port must be between 1 and 65535".to_string());
     }
 
     let network = network
@@ -563,6 +600,32 @@ mod tests {
     }
 
     #[test]
+    fn new_seed_is_valid_private_and_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("seed.txt");
+        let action = parse_cli_args_with_env(
+            ["blackhawk-mcp", "--new-seed", path.to_str().unwrap()],
+            empty_env,
+        )
+        .unwrap();
+        assert!(matches!(action, CliAction::NewSeed(p) if p == path));
+
+        write_new_seed(&path).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        let words: Vec<String> = first.split_whitespace().map(str::to_string).collect();
+        assert!(blackhawk::validate_darkfi_mnemonic_words(&words));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        assert!(write_new_seed(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
     fn parse_cli_args_covers_modes_caps_and_secret_redaction() {
         assert!(matches!(
             parse_cli_args_with_env(["blackhawk-mcp", "--help"], empty_env).unwrap(),
@@ -572,6 +635,20 @@ mod tests {
             parse_cli_args_with_env(["blackhawk-mcp", "--version"], empty_env).unwrap(),
             CliAction::Version
         ));
+
+        let err = parse_cli_args_with_env(
+            [
+                "blackhawk-mcp",
+                "--network",
+                "localnet",
+                "--use-tor",
+                "--tor-socks-port",
+                "0",
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert!(err.contains("--tor-socks-port"), "{err}");
 
         // Walletless localnet works without TLS pins
         let CliAction::Run(local) =
@@ -666,6 +743,10 @@ mod tests {
         };
 
         assert!(cfg.wallet.is_some());
+        assert!(
+            !cfg.wallet.as_ref().unwrap().strict_omr_only,
+            "trial decryption is the default sync method"
+        );
         assert!(cfg.spend_policy.allow_spend);
         assert!(cfg.spend_policy.allow_token_admin);
         assert!(cfg.spend_policy.allow_dao_write);

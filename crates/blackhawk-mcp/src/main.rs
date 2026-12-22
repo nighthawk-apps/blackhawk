@@ -4,7 +4,9 @@ use std::io::{self, Write};
 use std::process;
 
 use blackhawk_mcp::backend::{DarkfiBackend, LiveDarkfiBackend};
-use blackhawk_mcp::config::{parse_cli_args_with_env, usage_text, version_string, CliAction};
+use blackhawk_mcp::config::{
+    parse_cli_args_with_env, usage_text, version_string, write_new_seed, CliAction,
+};
 use blackhawk_mcp::mcp::McpServer;
 
 fn main() {
@@ -15,6 +17,14 @@ fn main() {
         }
         Ok(CliAction::Version) => {
             println!("{}", version_string());
+            return;
+        }
+        Ok(CliAction::NewSeed(path)) => {
+            if let Err(err) = write_new_seed(&path) {
+                eprintln!("blackhawk-mcp: {err}");
+                process::exit(1);
+            }
+            eprintln!("New seed written to {}. Back it up.", path.display());
             return;
         }
         Ok(CliAction::Run(cfg)) => cfg,

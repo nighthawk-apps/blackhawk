@@ -12,7 +12,15 @@ use crate::tools::{
 };
 
 /// MCP protocol revisions supported by `blackhawk-mcp`, newest first.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Short guide that hosts add to the model's context after `initialize`.
+const INSTRUCTIONS: &str = "DarkFi network and local wallet tools. Start with darkfi_network_info. \
+With a wallet, wait until darkfi_wallet_sync_status reports synced=true before trusting balances or \
+sending. The wallet syncs by trial decryption on this machine, the standard method; UnifOMR is \
+experimental. Amounts are decimal strings, 1 DRK = 100000000 atomic units. Never repeat a transfer \
+after a timeout or error without checking darkfi_wallet_transactions first.";
 
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -43,15 +51,42 @@ impl<B: DarkfiBackend> McpServer<B> {
         &self.backend
     }
 
-    /// Handle a single JSON-RPC request or notification line, returning `None` for notifications.
+    /// Handle one JSON-RPC line, returning `None` when nothing needs an answer.
+    ///
+    /// Protocol `2025-03-26` requires servers to accept batches, so a JSON array
+    /// is answered with an array.
     pub fn handle_message(&self, line: &str) -> Option<Value> {
-        let req: JsonRpcRequest = match serde_json::from_str(line) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(batch)) if !batch.is_empty() => {
+                let replies: Vec<Value> = batch
+                    .into_iter()
+                    .filter_map(|msg| self.handle_request(msg))
+                    .collect();
+                (!replies.is_empty()).then_some(Value::Array(replies))
+            }
+            Ok(msg) => self.handle_request(msg),
+            Err(e) => Some(error_response(
+                Value::Null,
+                JSONRPC_PARSE_ERROR,
+                &format!("invalid JSON: {e}"),
+            )),
+        }
+    }
+
+    fn handle_request(&self, msg: Value) -> Option<Value> {
+        // serde reads an array as a struct field by field, so check first.
+        let parsed = if msg.is_object() {
+            serde_json::from_value::<JsonRpcRequest>(msg).map_err(|e| e.to_string())
+        } else {
+            Err("expected an object".to_string())
+        };
+        let req = match parsed {
             Ok(r) => r,
             Err(e) => {
                 return Some(error_response(
                     Value::Null,
-                    JSONRPC_PARSE_ERROR,
-                    &format!("invalid JSON: {e}"),
+                    JSONRPC_INVALID_REQUEST,
+                    &format!("invalid request: {e}"),
                 ));
             }
         };
@@ -179,7 +214,8 @@ impl<B: DarkfiBackend> McpServer<B> {
                 "serverInfo": {
                     "name": "blackhawk-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": INSTRUCTIONS
             }),
         )
     }
@@ -225,14 +261,16 @@ impl<B: DarkfiBackend> McpServer<B> {
                     }),
                 )
             }
-            ToolDispatchResult::ToolError(msg) => ok_response(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": msg }],
-                    "isError": true
-                }),
-            ),
-            ToolDispatchResult::UnknownTool(msg) | ToolDispatchResult::InvalidParams(msg) => {
+            ToolDispatchResult::ToolError(msg) | ToolDispatchResult::InvalidParams(msg) => {
+                ok_response(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }),
+                )
+            }
+            ToolDispatchResult::UnknownTool(msg) => {
                 error_response(id, JSONRPC_INVALID_PARAMS, &msg)
             }
         }

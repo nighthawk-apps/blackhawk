@@ -7,32 +7,27 @@ Local **stdio** [Model Context Protocol (MCP)](https://modelcontextprotocol.io) 
 DarkFi is shielded-only. `darkfi-lightwalletd` is intentionally stateless: it holds no seeds, viewing keys, balances, or Halo2 provers and only serves compact blocks, Merkle checkpoints, OMR digests/PIR, and raw transaction broadcast over gRPC (`proto/lightwallet.proto` `3.0.0`). Keeping the MCP server inside `blackhawk` lets agents use one unified connector for both:
 
 1. **Walletless network queries** (`LightwalletClient` over pinned gRPC/TLS) — chain info, tip, validated compact blocks, transaction/mempool presence, authenticated tree state, UnifOMR capabilities, and zkas circuit lookups.
-2. **Sovereign local wallet operations** (`DarkfiWalletHandle`) — local trial-decrypt or UnifOMR syncing, balance/address/history inspection, DAO inspection, fee estimation, and Halo2 transfer proving/broadcasting, **without ever sending seeds or viewing keys over a network**.
+2. **Sovereign local wallet operations** (`DarkfiWalletHandle`) — syncing by local trial decryption, balance/address/history inspection, DAO inspection, fee estimation, and Halo2 transfer proving/broadcasting, **without ever sending seeds or viewing keys over a network**.
 
 ---
 
-## Build
+## Quick start
 
 ```bash
-cd blackhawk
-cargo build --release -p blackhawk-mcp
-# Binary: ./target/release/blackhawk-mcp
+git clone --recursive https://github.com/nighthawk-apps/blackhawk.git && cd blackhawk
+cargo build --release -p blackhawk-mcp          # target/release/blackhawk-mcp
 ```
 
----
-
-## MCP Client Configuration
-
-### 1. Walletless Read-Only Network Mode (Public Testnet)
-
-First verify the live leaf DER SHA-256 TLS pin of `testnet.lightwalletd.com:443`:
+Print the server's current TLS pin and compare it with the one below. The certificate is renewed from time to time, and an old pin then refuses to connect:
 
 ```bash
 echo | openssl s_client -connect testnet.lightwalletd.com:443 -servername testnet.lightwalletd.com 2>/dev/null \
   | openssl x509 -outform DER | shasum -a 256
 ```
 
-Then configure your MCP host (`~/.claude.json`, Cursor `.cursor/mcp.json`, Claude Desktop, etc.):
+### Network queries only (no wallet)
+
+Add this to your MCP host (`~/.claude.json`, Cursor `.cursor/mcp.json`, Claude Desktop, ...):
 
 ```json
 {
@@ -41,7 +36,6 @@ Then configure your MCP host (`~/.claude.json`, Cursor `.cursor/mcp.json`, Claud
       "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
       "args": [
         "--network", "testnet",
-        "--lightwallet-url", "https://testnet.lightwalletd.com:443",
         "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
       ]
     }
@@ -49,25 +43,24 @@ Then configure your MCP host (`~/.claude.json`, Cursor `.cursor/mcp.json`, Claud
 }
 ```
 
-### 2. Localnet Dev Server (Cleartext Loopback)
+With Claude Code, one command does the same:
 
-```json
-{
-  "mcpServers": {
-    "darkfi-localnet": {
-      "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
-      "args": [
-        "--network", "localnet",
-        "--lightwallet-url", "http://127.0.0.1:9067"
-      ]
-    }
-  }
-}
+```bash
+claude mcp add darkfi -- /path/to/blackhawk/target/release/blackhawk-mcp --network testnet \
+  --tls-pin 929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2
 ```
 
-### 3. Active Wallet Mode (Read-Only Default vs. Spend-Capped)
+For a local server, use `"--network", "localnet"` alone. It connects to `http://127.0.0.1:9067` and needs no pin.
 
-Omit `--allow-spend` to expose balance, addresses, sync status, history, fee estimation, and DAO queries in read-only mode. Add `--allow-spend` and `--max-send-atomic` only when autonomous transfers are intended:
+### With a wallet
+
+Give the agent its own wallet. Never reuse a personal seed.
+
+```bash
+mkdir -m 700 ~/agent-wallet && cd ~/agent-wallet
+/path/to/blackhawk-mcp --new-seed seed.txt      # new file, readable only by you
+(umask 077; openssl rand -hex 24 > pass.txt)
+```
 
 ```json
 {
@@ -76,30 +69,78 @@ Omit `--allow-spend` to expose balance, addresses, sync status, history, fee est
       "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
       "args": [
         "--network", "testnet",
-        "--lightwallet-url", "https://testnet.lightwalletd.com:443",
         "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2",
-        "--wallet-dir", "/path/to/agent-wallet",
-        "--allow-spend",
-        "--max-send-atomic", "100000000"
+        "--wallet-dir", "/home/you/agent-wallet"
       ],
       "env": {
-        "DARKFI_WALLET_MNEMONIC_FILE": "/path/to/agent-wallet/seed.txt",
-        "DARKFI_WALLET_PASS_FILE": "/path/to/agent-wallet/pass.txt"
+        "DARKFI_WALLET_MNEMONIC_FILE": "/home/you/agent-wallet/seed.txt",
+        "DARKFI_WALLET_PASS_FILE": "/home/you/agent-wallet/pass.txt"
       }
     }
   }
 }
 ```
 
+This wallet can receive and report, but not spend. To allow transfers, add `"--allow-spend", "--max-send-atomic", "100000000"` (1 DRK per transfer).
+
+---
+
+## Sync method
+
+**Trial decryption is the standard method and the default; there is nothing to configure.** The wallet downloads padded ranges of compact outputs and decrypts them on your machine, so the server does not learn which notes are yours. It works with any lightwalletd and any sender. `darkfi_wallet_sync_status` reports it as `Trial decryption`, and `darkfi://config` as `"sync_method": "trial-decryption"`.
+
+`--strict-omr-only` switches to UnifOMR, which is experimental. Sender and recipient must both be registered on the same lightwalletd, or payments stay invisible. Do not use it for normal operation.
+
+A new wallet starts at the current block. When restoring an existing seed, pass `--birthday-height <height>` from before its first payment (`-1` scans from genesis), or older payments will be missing.
+
+---
+
+## Operating it
+
+The usual order of calls:
+
+1. `darkfi_network_info`: right chain, compatible server.
+2. `darkfi_wallet_sync_status`: poll until `synced` is `true`. Balances are not final before that.
+3. `darkfi_wallet_balance`, `darkfi_estimate_fee`.
+4. `darkfi_send_transfer`: once. Building the proof can take over a minute, so give the host a tool timeout of at least 5 minutes.
+5. `darkfi_wallet_transactions`: `block_height` is `-1` until the payment is mined.
+
+| What you see | What to do |
+|---|---|
+| A send timed out or returned an error | Check `darkfi_wallet_transactions` **before** sending again. The first payment may have gone through, and a retry would pay twice. |
+| `spending is disabled` | The server is read-only. Restart it with `--allow-spend` and `--max-send-atomic`. |
+| `wallet is not synced yet` | Keep polling the sync status. |
+| Balance unchanged after a send | Change is spendable only after the payment is mined. |
+| TLS or connection errors that do not go away | Print the pin again (above). Pass the new and the old pin, comma-separated, while a certificate changes. |
+| `Tor is still starting` | The first start with `--use-tor` takes up to two minutes. |
+| The server exits at startup with a wallet error | Only one server can open a wallet directory at a time. Close the other host. |
+
+`--max-send-atomic` limits **each** transfer, not the total. An agent can make several, so keep only what you can afford to lose in its wallet.
+
+---
+
+## Testing with a real agent
+
+[`scripts/mcp-agent-e2e.py`](../../scripts/mcp-agent-e2e.py) hands the server to a real agent, Claude Code by default, on the live testnet. The agent reads the chain, syncs a throwaway wallet, reports on it and tries to spend. A recorder between agent and server captures every call, and the script compares the agent's report with what the server really answered.
+
+```bash
+scripts/mcp-agent-e2e.py                          # read-only; the send must be refused
+scripts/mcp-agent-e2e.py --wallet-dir D --seed-file S --pass-file P \
+  --send-to ADDRESS --amount 0.01                 # funded wallet, one real transfer
+scripts/mcp-agent-e2e.py --agent-cmd 'my-agent --mcp {config} {prompt}'
+```
+
+It uses your agent account and the public testnet, so it is not part of CI. CI runs the protocol tests, and `cargo test -p blackhawk-mcp -- --ignored` runs the live checks without an agent.
+
 ---
 
 ## Security & Protocol Guarantees
 
-- **Strict stdio framing:** `stdout` emits only compact JSON-RPC 2.0 lines; all startup diagnostics go to `stderr`. Stdin lines are bounded to **256 KiB** (`MAX_MCP_LINE_BYTES`) before heap allocation; oversized lines are drained cleanly up to `\n`, rejected with `-32600`, and subsequent requests keep working.
-- **Mandatory TLS pinning off-loopback:** Public `https://` endpoints require 1–4 concatenated or comma-separated 32-byte leaf DER SHA-256 pins. Cleartext `http://` is permitted only on loopback (`127.0.0.1`, `localhost`, `::1`). URL userinfo (`@`) is rejected.
-- **Protocol & chain hard-stop:** `darkfi_network_info` enforces `proto_major_mismatch(..., "3.0.0")` and `chain_name` consistency (`darkfi-testnet` / `localnet` vs. `mainnet`).
-- **Fail-closed mutation & spend policy:** Spending, token administration, DAO mutations, and DAO key export all default to disabled. `--allow-spend` requires `--max-send-atomic`, `Synced` at tip (`proto_version_mismatch == false`), exact decimal-to-atomic parsing (`parse_drk_amount_atomic`), and confirmed DRK coverage for `amount + fee` (`5_420_000` atomic = `0.0542 DRK`); custom tokens also require `--allow-token-spend`. Custom token creation/mint/freeze require `--allow-token-admin`, DAO writes require `--allow-dao-write` (`darkfi_dao_fund` also enforces `--allow-spend` + `--max-send-atomic`), and `darkfi_dao_export_role` requires explicit `--allow-dao-key-export`.
-- **Zero secret leaks:** Mnemonics (`DARKFI_WALLET_MNEMONIC` / `_FILE`) and passphrases (`DARKFI_WALLET_PASS` / `_FILE`) are stored in `zeroize::Zeroizing`, redacted in `Debug`, scrubbed by `DarkfiWalletHandle::new`, and never returned in `darkfi://config` or error strings.
+- **Strict stdio framing:** `stdout` carries only JSON-RPC 2.0 lines; diagnostics go to `stderr`. Stdin lines are limited to **256 KiB**; longer ones are rejected with `-32600` and later requests keep working. MCP revisions `2024-11-05` to `2025-11-25` are supported, including the batches of `2025-03-26`. Every `structuredContent` is a JSON object, and bad arguments come back as tool errors the model can correct.
+- **Mandatory TLS pinning off-loopback:** Public `https://` endpoints require 1-4 leaf DER SHA-256 pins. Cleartext `http://` is permitted only on loopback. URL userinfo (`@`) is rejected.
+- **Protocol & chain hard-stop:** Before the first server call, the server must report proto major `3` and the `chain_name` of the configured network.
+- **Fail-closed mutation & spend policy:** Spending, token administration, DAO writes and DAO key export are all off by default (see the capability gates below). A transfer needs a wallet synced to the tip, an exact decimal amount within `--max-send-atomic`, and confirmed DRK for amount plus fee (`5_420_000` atomic = `0.0542 DRK`).
+- **Secrets stay local:** Seed and passphrase come from the environment or files, never from flags, are wiped from memory after use, and are never logged or returned. Prefer the `_FILE` variables: other programs of the same user can read a process's environment. `darkfi_dao_export_role` is the one tool that returns secret keys, which then reach the agent's model provider, so it has its own flag.
 
 ---
 
@@ -115,7 +156,7 @@ Omit `--allow-spend` to expose balance, addresses, sync status, history, fee est
 | `darkfi_get_block` | Yes | `{ height }` | `GetBlock` + client `validate_compact_block` summary |
 | `darkfi_check_transaction` | Yes | `{ tx_hash }` | `GetTransaction` presence and byte length |
 | `darkfi_get_tree_state` | Yes | `{ height }` | `GetTreeState` + `state_root` BLAKE3 check |
-| `darkfi_lookup_zkas` | Yes | `{ contract_id }` | `LookupZkas` circuit namespaces and byte sizes |
+| `darkfi_lookup_zkas` | Yes | `{ contract_id }` | `LookupZkas` circuit namespaces and byte sizes (`circuits`) |
 
 ### Wallet Tools (Require `--wallet-dir` + 22-Word Seed + Passphrase)
 
@@ -125,7 +166,7 @@ Omit `--allow-spend` to expose balance, addresses, sync status, history, fee est
 | `darkfi_wallet_balance` | Read-only | `{}` | Confirmed DRK (atomic + decimal) and token balances |
 | `darkfi_wallet_addresses` | Read-only | `{}` | Primary deposit address and derived HD addresses |
 | `darkfi_wallet_new_address` | Key derive (wallet) | `{}` | Derive and store a new HD receiving address |
-| `darkfi_wallet_transactions` | Read-only | `{ limit? }` | Local wallet transaction history (default 25, max 200) |
+| `darkfi_wallet_transactions` | Read-only | `{ limit? }` | Local wallet transaction history (`transactions`; default 25, max 200) |
 | `darkfi_wallet_tx_memo` | Read-only | `{ tx_hash }` | Locally stored payment memo for a 64-hex tx hash |
 | `darkfi_wallet_tx_recipient` | Read-only | `{ tx_hash }` | Locally stored recipient address for an outgoing tx hash |
 | `darkfi_estimate_fee` | Read-only | `{ recipient, amount, token_id?, payment_memo? }` | Validate params and return lightwallet schedule fee |
@@ -154,6 +195,8 @@ Omit `--allow-spend` to expose balance, addresses, sync status, history, fee est
 | `darkfi_dao_exec` | `--allow-dao-write` | `{ proposal_bulla_b58 }` | Execute an approved DAO proposal |
 | `darkfi_dao_import` | `--allow-dao-write` | `{ name, toml }` | Import a DAO parameter/role TOML into local wallet |
 | `darkfi_dao_export_role` | `--allow-dao-key-export` | `{ dao_name, role }` | **Sensitive:** export DAO role secret keys (`proposer`, `voter`, `executor`, `all`) |
+
+List results are wrapped in an object: `circuits`, `transactions`, `authorities`, `daos`, `proposals`.
 
 ### Resources
 
