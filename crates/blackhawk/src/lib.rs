@@ -215,7 +215,8 @@ pub enum DarkfiWalletNativeError {
     WalletNotInitialized,
     #[error("invalid bootstrap config")]
     InvalidBootstrapConfig,
-    #[error("native drk unavailable: {0}")]
+    // `native()` wraps every message of the wallet code, and the apps show it as it is.
+    #[error("{0}")]
     NativeDrkUnavailable(String),
     #[error("connection failed: {0}")]
     ConnectionFailed(String),
@@ -1794,6 +1795,12 @@ mod tests {
             darkfid_rpc_url: None,
             strict_omr_only: false,
         }
+    }
+
+    #[test]
+    fn the_apps_can_show_an_error_as_it_is() {
+        let error = DarkfiWalletNativeError::native("Invalid DAO file");
+        assert_eq!(error.to_string(), "Invalid DAO file");
     }
 
     #[test]
