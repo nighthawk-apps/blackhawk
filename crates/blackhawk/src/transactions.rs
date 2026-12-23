@@ -791,8 +791,17 @@ pub(crate) fn resolve_history_sync_method(sent_scheme: Option<u8>) -> SyncMethod
         .unwrap_or(SyncMethod::TrialDecrypt)
 }
 
+/// Newest first, transactions without a block on top. `drk` returns the rows
+/// in the order they were stored.
+fn sort_newest_first(rows: &mut [(String, String, Option<u32>)]) {
+    rows.reverse();
+    rows.sort_by_key(|(_, _, height)| std::cmp::Reverse(height.unwrap_or(u32::MAX)));
+}
+
+/// Transactions of this wallet, newest first.
 pub async fn list_transaction_history(drk: &Drk) -> Result<Vec<DrkTransactionRecord>, String> {
-    let rows = drk.get_txs_history().await.map_err(|e| e.to_string())?;
+    let mut rows = drk.get_txs_history().await.map_err(|e| e.to_string())?;
+    sort_newest_first(&mut rows);
     let mut records = Vec::with_capacity(rows.len());
 
     for (tx_hash, status, block_height) in rows {
@@ -1085,6 +1094,24 @@ mod tests {
 
         // Net zero without outgoing markers is not outgoing.
         assert!(!is_outgoing_transaction(0, "Confirmed", false, false));
+    }
+
+    #[test]
+    fn history_starts_with_the_newest_transaction() {
+        let row = |hash: &str, height| (hash.to_string(), "Confirmed".to_string(), height);
+        let mut rows = vec![
+            row("first", Some(1)),
+            row("sent", None),
+            row("second", Some(2)),
+            row("second-later", Some(2)),
+            row("old-rescanned", Some(1)),
+        ];
+        sort_newest_first(&mut rows);
+        let order: Vec<&str> = rows.iter().map(|(hash, _, _)| hash.as_str()).collect();
+        assert_eq!(
+            order,
+            ["sent", "second-later", "second", "old-rescanned", "first"]
+        );
     }
 
     #[test]

@@ -699,6 +699,20 @@ fn rate_limiter_rejects_burst() {
     assert!(lim.try_acquire().is_err());
 }
 
+/// Past the limit a tip request waits for its turn. An error here reached the
+/// wallet as "Connection lost" and as a failed DAO action, with a healthy server.
+#[tokio::test]
+async fn tip_requests_past_the_limit_wait_instead_of_failing() {
+    let mut client = LightwalletClient::new("http://127.0.0.1:1");
+    client.chain_tip_limiter = Arc::new(SlidingWindowLimiter::new(1, Duration::from_millis(300)));
+    client.chain_tip_limiter.try_acquire().expect("first slot");
+    let info = client.get_light_info().await.unwrap_err();
+    let tip = client.get_chain_tip().await.unwrap_err();
+    for err in [info, tip] {
+        assert!(!err.contains("rate limited"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn confirm_with_probe_requires_mempool_presence_or_fails() {
     let mut calls = 0usize;

@@ -262,6 +262,8 @@ pub struct SyncEngine {
     /// thread must observe this and drop `Drk` before a new session opens
     /// the same Fjall cache.
     stop: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::request_sync`] to end the pause between two cycles.
+    sync_requested: std::sync::atomic::AtomicBool,
 }
 
 /// Threshold: a tip advance of >100 blocks between two GetLightInfo calls
@@ -308,6 +310,7 @@ impl SyncEngine {
             verified_chain_name: std::sync::Mutex::new(None),
             data_dir: std::sync::Mutex::new(None),
             stop: std::sync::atomic::AtomicBool::new(false),
+            sync_requested: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -318,6 +321,18 @@ impl SyncEngine {
 
     pub fn is_stopped(&self) -> bool {
         self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Start the next sync cycle now instead of after the poll or retry pause.
+    /// During a running cycle, one more follows it.
+    pub fn request_sync(&self) {
+        self.sync_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_sync_request(&self) -> bool {
+        self.sync_requested
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Create a new sync engine in strict OMR-only mode.
@@ -342,6 +357,7 @@ impl SyncEngine {
             verified_chain_name: std::sync::Mutex::new(None),
             data_dir: std::sync::Mutex::new(None),
             stop: std::sync::atomic::AtomicBool::new(false),
+            sync_requested: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

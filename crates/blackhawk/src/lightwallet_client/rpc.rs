@@ -9,7 +9,9 @@ impl LightwalletClient {
     /// OMR requests allowed per minute before client-side throttling.
     pub const OMR_RATE_LIMIT_PER_MIN: u32 = 6;
     /// Chain tip requests allowed per minute before client-side throttling.
-    pub const CHAIN_TIP_RATE_LIMIT_PER_MIN: u32 = 12;
+    /// An idle wallet already makes about 8 a minute, and sending or voting
+    /// adds a few more. Past the limit a request waits for its turn.
+    pub const CHAIN_TIP_RATE_LIMIT_PER_MIN: u32 = 30;
 
     /// Create an unpinned client targeting the given gRPC endpoint.
     ///
@@ -602,7 +604,7 @@ impl LightwalletClient {
     /// This is the first call the sync engine makes to determine which
     /// sync path to use.
     pub async fn get_light_info(&self) -> Result<LightServerInfo, String> {
-        self.chain_tip_limiter.try_acquire()?;
+        self.chain_tip_limiter.acquire().await?;
         let start = Instant::now();
         let timeout = self.fast_rpc_timeout();
         let result = async_compat::Compat::new(async {
@@ -1758,7 +1760,7 @@ impl LightwalletClient {
     }
 
     pub async fn get_chain_tip(&self) -> Result<ChainTipNotice, String> {
-        self.chain_tip_limiter.try_acquire()?;
+        self.chain_tip_limiter.acquire().await?;
         let timeout = self.fast_rpc_timeout();
         async_compat::Compat::new(async {
             let channel = self.connect_channel().await?;

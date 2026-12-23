@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `DarkfiWalletHandle::sync_now` ends the wait before the next sync attempt, for a Refresh button. It is a Rust method, the UniFFI interface is unchanged.
+
+### Changed
+
+- `list_transactions` returns the newest transaction first, and transactions without a block on top. It returned the oldest first.
+
+### Fixed
+
+- A burst of new blocks no longer stops the sync. The limit of 12 chain tip requests a minute returned an error, so the wallet showed a lost connection and waited up to five minutes, and DAO actions failed. Requests over the limit, now 30 a minute, wait their turn.
+
 ## 0.4.10 (2026-12-23)
 
 ### Added

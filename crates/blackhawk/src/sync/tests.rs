@@ -1717,3 +1717,19 @@ fn closing_a_wallet_empties_the_write_ahead_log() {
         assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
     });
 }
+
+#[test]
+fn a_sync_request_ends_the_retry_pause() {
+    let engine = std::sync::Arc::new(SyncEngine::new("http://127.0.0.1:1".into()));
+    let asker = std::sync::Arc::clone(&engine);
+    let started = std::time::Instant::now();
+    smol::block_on(smol::future::zip(
+        idle_for_tip_or_timeout(&engine, RETRY_MAX_SECS),
+        async move {
+            smol::Timer::after(std::time::Duration::from_millis(500)).await;
+            asker.request_sync();
+        },
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(!engine.take_sync_request(), "one request, one extra cycle");
+}

@@ -1204,6 +1204,12 @@ impl DarkfiWalletHandle {
         self.sync_engine.snapshot().into()
     }
 
+    /// Sync now. After failed attempts the wallet pauses for up to five
+    /// minutes; a person who presses Refresh should not have to wait for that.
+    pub fn sync_now(&self) {
+        self.sync_engine.request_sync();
+    }
+
     /// Enable or disable strict UnifOMR-only sync (no trial-decrypt fallback).
     pub fn set_strict_omr_only(&self, strict: bool) {
         self.sync_engine.set_strict_omr_only(strict);

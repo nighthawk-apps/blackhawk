@@ -446,11 +446,23 @@ pub(super) async fn wait_until_stopped(engine: &SyncEngine) {
     }
 }
 
-/// Wait for a new `SubscribeBlocks` tip, or for the jittered poll to elapse.
+/// Wait until someone asks for a sync now, for example with a Refresh button.
+async fn wait_until_requested(engine: &SyncEngine) {
+    while !engine.take_sync_request() {
+        smol::Timer::after(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Wait for a new `SubscribeBlocks` tip, for the jittered poll to elapse, or
+/// for [`SyncEngine::request_sync`].
 ///
 /// A dead stream falls back to one `GetChainTip` and the jittered sleep.
 /// Sync stays correct when the subscription is absent.
 pub(super) async fn idle_for_tip_or_timeout(engine: &SyncEngine, secs: u64) {
+    smol::future::or(wait_until_requested(engine), idle_for_tip(engine, secs)).await;
+}
+
+async fn idle_for_tip(engine: &SyncEngine, secs: u64) {
     enum IdleWake {
         Stopped,
         Timeout,
