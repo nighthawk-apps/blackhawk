@@ -836,10 +836,19 @@ pub(super) async fn try_omr_sync(
         mut recipient_pubkeys,
         addr_rows,
         omr_network,
+        birthday,
     ) = {
-        let wallet = drk.read().await;
+        let wallet = drk.write().await;
         note_unifomr_scan(&wallet, sync_engine.birthday_height())?;
-        let (scanned, _) = wallet.get_last_scanned_block().map_err(|e| e.to_string())?;
+        let (scanned, went_back) = resume_unifomr_scan(&wallet)?;
+        if went_back {
+            tracing::info!(
+                target: "wallet-sync",
+                "scanning again from {scanned} for payments to a key the wallet got later"
+            );
+            sync_engine.clear_last_accepted_block();
+        }
+        let birthday = first_payment_height(&wallet, sync_engine.birthday_height()).await;
         let default_secret = wallet
             .default_secret()
             .await
@@ -872,6 +881,7 @@ pub(super) async fn try_omr_sync(
             recipient_pubkeys,
             addr_rows,
             omr_network,
+            birthday,
         )
     };
     let omr_secrets = select_omr_client_secrets(&default_secret, &wallet_secrets, &hd_secrets);
@@ -952,7 +962,6 @@ pub(super) async fn try_omr_sync(
     } else {
         caps.max_range_per_request
     };
-    let birthday = sync_engine.birthday_height();
     let scan_start = crate::birthday::clamp_scan_start(scanned, birthday);
     ensure_merkle_caught_up(drk, client, scanned, scan_start, tip).await?;
     {

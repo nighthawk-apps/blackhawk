@@ -201,10 +201,46 @@ pub async fn list_proposals(
     Ok(rows)
 }
 
+/// The outputs of `tx` that this wallet can read, each with the secret its
+/// UnifOMR clue is made for.
+///
+/// A treasury coin gets a clue for the DAO's notes key. Every member with that
+/// key then finds it, not only the wallet that paid. The key is not registered
+/// in the server's clue directory: the server would see which wallets share it.
+/// A payment from a member without the notes key therefore carries no clue.
+async fn own_output_clue_secrets(
+    drk: &Drk,
+    tx: &darkfi::tx::Transaction,
+) -> Result<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>, String> {
+    use darkfi_money_contract::client::MoneyNote;
+
+    let wallet = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
+    let default = drk.default_secret().await.map_err(|e| e.to_string())?;
+    let secrets = crate::sync::all_money_note_secrets(drk).await?;
+    let outputs = crate::lightwallet_client::visible_money_outputs(tx).await?;
+    Ok(outputs
+        .iter()
+        .filter_map(|output| {
+            let reads =
+                |s: &&darkfi_sdk::crypto::SecretKey| output.note.decrypt::<MoneyNote>(s).is_ok();
+            let secret = secrets.iter().find(reads)?;
+            let secret = if wallet.contains(secret) {
+                &default
+            } else {
+                secret
+            };
+            Some((
+                output.index,
+                zeroize::Zeroizing::new(secret.inner().to_repr()),
+            ))
+        })
+        .collect())
+}
+
 /// Broadcast a built transaction through lightwalletd.
 ///
-/// Every output this wallet can decrypt gets the wallet's own UnifOMR clue, so
-/// strict-OMR sync sees change, fee notes and self-mints. `recipient` names the
+/// Every output this wallet can decrypt gets a UnifOMR clue, so strict-OMR sync
+/// sees change, fee notes, self-mints and treasury coins. `recipient` names the
 /// output paid to someone else; it gets that wallet's clue when one is
 /// registered. Without a clue a strict-OMR recipient only finds it by trial
 /// decryption.
@@ -214,26 +250,14 @@ async fn broadcast_wallet_tx(
     recipient: Option<(darkfi_sdk::crypto::PublicKey, u32)>,
     lwd: &LightwalletClient,
 ) -> Result<(), String> {
-    use darkfi_money_contract::client::MoneyNote;
-
     let bytes = darkfi_serial::serialize_async(tx).await;
-    let secrets = crate::sync::all_money_note_secrets(drk).await?;
-    let own_indexes: Vec<u32> = crate::lightwallet_client::visible_money_outputs(tx)
-        .await?
-        .iter()
-        .filter(|output| {
-            secrets
-                .iter()
-                .any(|s| output.note.decrypt::<MoneyNote>(s).is_ok())
-        })
-        .map(|output| output.index)
-        .collect();
+    let own_outputs = own_output_clue_secrets(drk, tx).await?;
     let network = network_byte(drk);
     let mut recipient_clue = None;
     if let Some((public_key, index)) =
         recipient.filter(|_| crate::lightwallet_sync::experimental_unifomr())
     {
-        if !own_indexes.contains(&index) {
+        if !own_outputs.iter().any(|(own, _)| *own == index) {
             match resolve_outgoing_omr_clue(&public_key.to_bytes(), network, lwd).await {
                 Ok((_scheme, clue)) => recipient_clue = Some((index, clue)),
                 Err(e) => tracing::warn!(
@@ -243,19 +267,11 @@ async fn broadcast_wallet_tx(
             }
         }
     }
-    let wallet_secret = drk.default_secret().await.map_err(|e| e.to_string())?;
-    let wallet_secret = zeroize::Zeroizing::new(wallet_secret.inner().to_repr());
     send_reserved_and_confirm(
         drk,
         lwd,
         tx,
-        lwd.send_transaction_with_output_clues(
-            bytes,
-            &own_indexes,
-            recipient_clue,
-            wallet_secret.as_ref(),
-            network,
-        ),
+        lwd.send_transaction_with_output_clues(bytes, &own_outputs, recipient_clue, network),
     )
     .await?;
     // The network has the transaction now. A failed local write must not be
@@ -1425,6 +1441,66 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(can(&owner).await, (true, true, true));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In strict UnifOMR mode a wallet finds only outputs with a clue for one
+    /// of its keys. Treasury coins had a clue for the paying wallet alone.
+    #[test]
+    fn a_treasury_coin_gets_a_clue_that_every_member_can_find() {
+        use darkfi_sdk::crypto::{BaseBlind, Keypair};
+        use drk::dao::DaoParams;
+
+        let dir = std::env::temp_dir().join(format!("nh-dao-clue-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = empty_wallet(&dir, &ex).await;
+            drk.initialize_dao().await.unwrap();
+            drk.money_keygen(&mut Vec::new()).await.unwrap();
+            drk.money_keygen(&mut Vec::new()).await.unwrap();
+            drk.set_default_address(1).await.unwrap();
+            let notes = Keypair::random(&mut rand::rngs::OsRng);
+            let other = Keypair::random(&mut rand::rngs::OsRng).public;
+            let token = *darkfi_money_contract::model::DARK_TOKEN_ID;
+            let blind = BaseBlind::random(&mut rand::rngs::OsRng);
+            let secret = Some(notes.secret);
+            let params = DaoParams::new(
+                1,
+                1,
+                1,
+                100,
+                51,
+                token,
+                secret,
+                notes.public,
+                None,
+                other,
+                None,
+                other,
+                None,
+                other,
+                None,
+                other,
+                None,
+                other,
+                blind,
+            );
+            add_dao_keys(&drk, "club", params).await.unwrap();
+
+            let clue_secret = async |to: &darkfi_sdk::crypto::PublicKey| {
+                let tx = payment_into_treasury(5, pallas::Base::from(7), to);
+                let own = own_output_clue_secrets(&drk, &tx).await.unwrap();
+                own.iter().map(|(_, s)| **s).collect::<Vec<_>>()
+            };
+            let repr = |s: &darkfi_sdk::crypto::SecretKey| s.inner().to_repr();
+            assert_eq!(clue_secret(&notes.public).await, [repr(&notes.secret)]);
+            let default = drk.default_secret().await.unwrap();
+            for (_, address, _, _) in drk.addresses().await.unwrap() {
+                assert_eq!(clue_secret(&address).await, [repr(&default)]);
+            }
+            assert!(clue_secret(&other).await.is_empty());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

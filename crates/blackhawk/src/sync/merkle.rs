@@ -139,6 +139,34 @@ pub(super) fn resume_trial_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
     }
 }
 
+const KEY_UNIFOMR_SCAN_AGAIN: &[u8] = b"unifomr_scan_again_after";
+
+/// Where a UnifOMR scan goes on, and whether [`rescan_from`] moved it back.
+/// Trial decryption keeps its own height, which UnifOMR leaves behind for good.
+pub(super) fn resume_unifomr_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
+    let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    let asked = tree
+        .get(KEY_UNIFOMR_SCAN_AGAIN)
+        .map_err(|e| format!("read unifomr_scan_again: {e}"))?
+        .and_then(|raw| Some(u32::from_le_bytes(raw.as_slice().try_into().ok()?)));
+    let Some(after) = asked else {
+        return Ok((scanned, false));
+    };
+    let went_back = after < scanned;
+    if went_back {
+        remove_scanned_blocks_above(&drk.cache.scanned_blocks, after)?;
+        persist_scanned_height(drk, after)?;
+    }
+    tree.remove(KEY_UNIFOMR_SCAN_AGAIN)
+        .map_err(|e| format!("clear unifomr_scan_again: {e}"))?;
+    Ok((after.min(scanned), went_back))
+}
+
 /// Read the outputs from `height` on once more at the next sync. The wallet got a
 /// key it did not have before, so payments it passed may belong to that key.
 pub(crate) fn rescan_from(drk: &drk::Drk, height: u32) -> Result<(), String> {
@@ -147,6 +175,13 @@ pub(crate) fn rescan_from(drk: &drk::Drk, height: u32) -> Result<(), String> {
     let before = height.saturating_sub(1);
     if before < known {
         set_trial_scan_height(drk, before)?;
+    }
+    if before < scanned {
+        drk.cache
+            .kvdb
+            .open_tree_default(WALLET_MERKLE_META_TREE)
+            .and_then(|tree| tree.insert(KEY_UNIFOMR_SCAN_AGAIN, &before.to_le_bytes()))
+            .map_err(|e| format!("set unifomr_scan_again: {e}"))?;
     }
     Ok(())
 }

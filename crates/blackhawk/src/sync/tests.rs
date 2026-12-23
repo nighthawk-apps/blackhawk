@@ -1713,6 +1713,29 @@ fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
     });
 }
 
+/// In strict UnifOMR mode nothing is trial-decrypted, so moving only that
+/// height back never found the payments a new DAO key can read.
+#[test]
+fn a_key_that_came_later_moves_the_unifomr_scan_back_once() {
+    with_test_wallet("unifomr-new-key", async |drk, _| {
+        persist_scanned_height(&drk, 90).unwrap();
+        note_unifomr_scan(&drk, 60).unwrap();
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (90, false));
+
+        rescan_from(&drk, 40).unwrap();
+        assert_eq!(trial_scan_height(&drk), Some(39));
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (39, true));
+        assert_eq!(drk.get_last_scanned_block().unwrap().0, 39);
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (39, false));
+        persist_scanned_height(&drk, 90).unwrap();
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (90, false));
+
+        // A DAO that the scan has not reached yet changes nothing.
+        rescan_from(&drk, 95).unwrap();
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (90, false));
+    });
+}
+
 /// A wallet that starts at its birthday scans only the nullifiers after it. A
 /// DAO proposal needs the tree that the chain has, with every one of them.
 #[test]

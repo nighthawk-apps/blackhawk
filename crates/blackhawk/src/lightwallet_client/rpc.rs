@@ -1191,19 +1191,22 @@ impl LightwalletClient {
             .await
     }
 
-    /// Broadcast a wallet-built contract transaction (DAO, token) with the
-    /// wallet's own clue on `own_indexes` and, when resolved, the recipient's
-    /// clue on its output. Strict-OMR wallets only see outputs with a clue.
+    /// Broadcast a wallet-built contract transaction (DAO, token) with a clue on
+    /// each of `own_outputs`, for the secret beside its index, and, when
+    /// resolved, the recipient's clue on its output. Strict-OMR wallets only see
+    /// outputs with a clue.
     pub async fn send_transaction_with_output_clues(
         &self,
         tx_data: Vec<u8>,
-        own_indexes: &[u32],
+        own_outputs: &[(u32, zeroize::Zeroizing<[u8; 32]>)],
         recipient_clue: Option<(u32, Vec<u8>)>,
-        wallet_secret: &[u8],
         network: u8,
     ) -> Result<Vec<u8>, String> {
-        let (_sk, pk) = crate::unifomr::clue_keypair_from_wallet(wallet_secret, network)?;
-        let mut extra = fresh_clues_for_indexes(own_indexes, &pk);
+        let mut extra = Vec::new();
+        for (index, secret) in own_outputs {
+            let (_sk, pk) = crate::unifomr::clue_keypair_from_wallet(&secret[..], network)?;
+            extra.extend(fresh_clues_for_indexes(&[*index], &pk));
+        }
         let (clue, clue_index) = match recipient_clue {
             Some((index, clue)) => {
                 extra.retain(|c| c.output_index != index);
