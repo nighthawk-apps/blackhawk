@@ -1,1 +1,0 @@
-- Rewrote the documentation against the code, and added `scripts/check-docs.py` to CI. It fails when a linked file is missing, or when a version, protocol number, DarkFi pin or renamed component in the docs is out of date.

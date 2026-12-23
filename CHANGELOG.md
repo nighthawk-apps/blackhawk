@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.10 (2026-12-23)
+
+### Added
+
+- DAO proposals now say how the vote stands (`DrkDaoProposalSummary.tally` and `DrkDaoProposalDetail.tally`, also in `blackhawk-mcp`): yes and no votes, quorum, what is still missing, whether it would pass now, and how this wallet voted. The value is empty when the wallet does not hold the DAO's votes key.
+
+### Changed
+
+- Rewrote the documentation against the code, and added `scripts/check-docs.py` to CI. It fails when a linked file is missing, or when a version, protocol number, DarkFi pin or renamed component in the docs is out of date.
+
+### Fixed
+
+- A member who imports a DAO after it was created now gets its earlier proposals, votes and payouts, and the coins its treasury already held. Before, these stayed missing, and a payout by that member failed. A vote that is scanned twice counts once.
+- `dao_exec` refuses a proposal that did not pass before it builds a proof. drk's own check divides whole numbers, so lost votes got through to the proof and failed there.
+- Amounts with more than 8 decimals are refused in transfers, DAO proposals and DAO funding. drk rounded the ninth decimal up, so a little more than the entered amount was sent. Digits outside ASCII are refused too.
+- A DRK payment picks coins for the amount and the network fee together, so "send everything" works for any mix of coins. It failed with "Not enough native tokens to pay for fees" when the change and every other coin were each smaller than the fee. A payment that would need more than 100 coins is refused with a way out, instead of being rejected by the network.
+- A new token can no longer take the name of another token in the wallet. A token named "DRK" replaced the native one, so the next payment without a token id tried to send that token instead. Names have at most 5 characters, without spaces or commas, because longer ones could not be looked up.
+- `dao_treasury` lists a token without a name by its full id. It gave a shortened id, and a proposal to pay out that token was always refused.
+- `dao_create` refuses a yes share that is not a whole percent instead of rounding it to another rule.
+- Switching UnifOMR off now goes back to the block where it was switched on and trial-decrypts from there. Payments without a clue in those blocks stayed hidden until a manual rescan. Coins, balance and history stay in place meanwhile.
+- A DAO vote is stored once, even if its block is scanned again. A repeated scan counted it twice.
+- Closing a wallet no longer logs a failed query for the write-ahead log checkpoint.
+
 ## 0.4.9 (2026-12-22)
 
 ### Security

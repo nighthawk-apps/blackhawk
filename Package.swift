@@ -25,7 +25,7 @@ let package = Package(
         .binaryTarget(
             name: "blackhawkFFI",
             // Replace tag + checksum when publishing a GitHub Release archive.
-            url: "https://github.com/nighthawk-apps/blackhawk/releases/download/v0.4.9/blackhawkFFI.xcframework.zip",
+            url: "https://github.com/nighthawk-apps/blackhawk/releases/download/v0.4.10/blackhawkFFI.xcframework.zip",
             checksum: "0000000000000000000000000000000000000000000000000000000000000000"
         ),
     ]

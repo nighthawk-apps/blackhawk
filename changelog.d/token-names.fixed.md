@@ -1,3 +1,0 @@
-- A new token can no longer take the name of another token in the wallet. A token named "DRK" replaced the native one, so the next payment without a token id tried to send that token instead. Names have at most 5 characters, without spaces or commas, because longer ones could not be looked up.
-- `dao_treasury` lists a token without a name by its full id. It gave a shortened id, and a proposal to pay out that token was always refused.
-- `dao_create` refuses a yes share that is not a whole percent instead of rounding it to another rule.
