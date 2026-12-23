@@ -1,1 +1,0 @@
-GROK: full Nighthawk week audit (16-23 Dec) is at /home/void/GitHub/nighthawk-week-audit-2026-12-23-REPORT.md — read before next push. Testnet ops on Mac Studio in progress (xmrig restarted; confirmed tip still 99889; P2P seeds refused).
