@@ -1,4 +1,4 @@
-# AI agents working on Nighthawk
+# AI agents working on Nighthawk Apps
 
 This is the bar for people and coding agents changing Nighthawk. It comes from an independent review of a week of agent commits across `blackhawk`, `darkfi-lightwalletd`, `moonshine`, `nighthawk-android-wallet`, `nighthawk-ios-wallet`, and `nighthawk-desktop`. A change is ready when a second reviewer, who did not write it, can say **pass** and point at the lines.
 
@@ -29,4 +29,4 @@ These are the failures that review actually rejected.
 
 ## Shipping check
 
-Before calling a client change done, the same behavior exists on Android, iOS, and desktop, or the diff says which client does not have that surface. Prebuilt `BlackhawkRtc` binaries are stale if they were built before the `blackhawk` change they are supposed to include. Tags do not move across a protocol break without a version bump.
+Before calling a client change done, the same behavior exists on Android, iOS, and Desktop, or the diff says which client does not have that surface. Prebuilt `BlackhawkRtc` binaries are stale if they were built before the `blackhawk` change they are supposed to include. Tags do not move across a protocol break without a version bump.
