@@ -1618,6 +1618,102 @@ fn scan_window(
     }
 }
 
+/// A restored wallet knows its payments only from the chain. Their change came
+/// back as a payment received, because nothing tied the spent coin to it.
+#[test]
+fn a_restored_wallet_shows_its_own_payment_as_sent() {
+    use darkfi_money_contract::client::{MoneyNote, OwnCoin};
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{note::AeadEncryptedNote, Blind, FuncId};
+    use darkfi_sdk::pasta::group::ff::{Field, PrimeField};
+    use darkfi_sdk::pasta::pallas;
+
+    const TRANSFER: u32 = 3;
+    with_test_wallet("restored-sent", async |drk, _| {
+        let keys = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
+        drk.import_money_secrets(vec![keys.secret], &mut Vec::new())
+            .await
+            .unwrap();
+        let output = |value: u64, func_code: u32| {
+            let note = MoneyNote {
+                value,
+                token_id: *DARK_TOKEN_ID,
+                spend_hook: FuncId::from(pallas::Base::ZERO),
+                user_data: pallas::Base::ZERO,
+                coin_blind: Blind(pallas::Base::from(value)),
+                value_blind: Blind(pallas::Scalar::from(2u64)),
+                token_blind: Blind(pallas::Base::from(3u64)),
+                memo: Vec::new(),
+            };
+            let coin = CoinAttributes {
+                public_key: keys.public,
+                value,
+                token_id: note.token_id,
+                spend_hook: note.spend_hook,
+                user_data: note.user_data,
+                blind: note.coin_blind,
+            }
+            .to_coin();
+            let sealed =
+                AeadEncryptedNote::encrypt(&note, &keys.public, &mut rand::rngs::OsRng).unwrap();
+            let owned = OwnCoin {
+                coin,
+                note,
+                secret: keys.secret,
+                leaf_position: placeholder_leaf_position().unwrap(),
+            };
+            let block = make_omr_block(
+                1,
+                [1; 32],
+                [0; 32],
+                [101; 32],
+                coin.inner().to_repr(),
+                darkfi_serial::serialize(&sealed),
+                func_code,
+            );
+            (block, owned.nullifier().to_bytes().to_vec())
+        };
+
+        // Block 1 pays 1000. Block 2 spends it with 700 change and 90 fee
+        // change, and somebody else pays 40.
+        let (first, spent) = output(1000, TRANSFER);
+        let (mut second, _) = output(700, TRANSFER);
+        second.height = 2;
+        second.hash = vec![2; 32];
+        second.prev_hash = vec![1; 32];
+        second.txs[0].tx_hash = vec![102; 32];
+        let (fee_change, _) = output(90, crate::note_batch::MONEY_FUNC_FEE);
+        second.txs[0]
+            .outputs
+            .push(fee_change.txs[0].outputs[0].clone());
+        let (mut other, _) = output(40, TRANSFER);
+        other.txs[0].tx_hash = vec![103; 32];
+        second.txs.push(other.txs.remove(0));
+
+        let mut window = scan_window(1..=2, true, vec![first, second.clone()]);
+        window.commitment_updates[1].1 = second
+            .txs
+            .iter()
+            .flat_map(|tx| tx.outputs.iter().map(|o| o.coin.clone()))
+            .collect();
+        window.nullifier_updates = vec![(2, vec![spent])];
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+
+        let history = crate::transactions::list_transaction_history(&drk)
+            .await
+            .unwrap();
+        let entry = |byte: u8| {
+            let hash = darkfi_sdk::tx::TransactionHash([byte; 32]).to_string();
+            let row = history.iter().find(|row| row.tx_hash == hash).unwrap();
+            (row.is_sent, row.net_value_atomic)
+        };
+        assert_eq!(history.len(), 3);
+        assert_eq!(entry(101), (false, 1000));
+        assert_eq!(entry(102), (true, -210));
+        assert_eq!(entry(103), (false, 40));
+    });
+}
+
 #[test]
 fn switching_unifomr_off_finds_the_payments_it_missed() {
     use darkfi_money_contract::client::MoneyNote;

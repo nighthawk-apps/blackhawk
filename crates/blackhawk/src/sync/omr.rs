@@ -1235,6 +1235,22 @@ pub(super) fn build_compact_history_tx(
     }
 }
 
+/// Outputs this wallet can open at one height, by transaction hash.
+type OwnOutputs =
+    std::collections::BTreeMap<String, Vec<(darkfi_money_contract::model::Coin, Vec<u8>, u32)>>;
+
+/// The transaction of this wallet at one height: the one whose fee change it can
+/// open. `None` when there is none, or more than one and the answer is a guess.
+pub(super) fn own_fee_transaction(own_outputs: &OwnOutputs) -> Option<String> {
+    let mut sent = own_outputs.iter().filter(|(_, outputs)| {
+        outputs
+            .iter()
+            .any(|(_, _, func_code)| *func_code == crate::note_batch::MONEY_FUNC_FEE)
+    });
+    let (tx_hash, _) = sent.next()?;
+    sent.next().is_none().then(|| tx_hash.clone())
+}
+
 pub(super) async fn confirm_tx_history_row(drk: &drk::Drk, tx_hash: &str, height: u32) {
     let query = "UPDATE transactions_history SET status = 'Confirmed', block_height = ?1 \
                  WHERE transaction_hash = ?2 AND status IN ('Broadcasted', 'PendingBroadcast');";
@@ -1490,8 +1506,7 @@ pub(super) async fn apply_omr_sparse_window(
         > = HashMap::new();
         let mut nf_to_tx_hash: HashMap<&[u8], String> = HashMap::new();
         let mut height_confirmed_tx_hashes: BTreeSet<String> = BTreeSet::new();
-        let mut height_matched_outputs: BTreeMap<String, Vec<(Coin, Vec<u8>, u32)>> =
-            BTreeMap::new();
+        let mut height_matched_outputs = OwnOutputs::new();
         if let Some(block) = match_block {
             for tx in &block.txs {
                 let tx_hex = tx_hash_hex(&tx.tx_hash);
@@ -1654,6 +1669,8 @@ pub(super) async fn apply_omr_sparse_window(
             Vec<darkfi_money_contract::model::Nullifier>,
         );
         let mut spend_only_tx_hashes: BTreeSet<String> = BTreeSet::new();
+        // Trial decryption learns which coins are spent, not by which transaction.
+        let sent_here = own_fee_transaction(&height_matched_outputs);
         if let Some(nullifiers) = nfs_by_height.get(&height) {
             if !nullifiers.is_empty() {
                 let mut all_block_nullifiers = Vec::with_capacity(nullifiers.len());
@@ -1680,7 +1697,7 @@ pub(super) async fn apply_omr_sparse_window(
                             } else if let Some(tx_hex) = nf_to_tx_hash.get(nf_bytes.as_slice()) {
                                 tx_hex.clone()
                             } else {
-                                String::from("-")
+                                sent_here.clone().unwrap_or_else(|| String::from("-"))
                             };
                             if resolved_tx_hash != "-" {
                                 height_confirmed_tx_hashes.insert(resolved_tx_hash.clone());
