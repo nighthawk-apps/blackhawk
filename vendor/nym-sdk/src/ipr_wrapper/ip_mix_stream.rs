@@ -139,6 +139,7 @@ impl IpMixStream {
     ) -> Result<Self, Error> {
         let mut client = MixnetClient::connect_new().await?;
         let mut stream = client.open_stream(ipr_address, Some(10)).await?;
+        stream.set_unordered().await;
 
         info!("Connecting to IP packet router at {ipr_address}");
         let (allocated_ips, negotiated_mtu, protocol_version) =

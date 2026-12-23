@@ -132,6 +132,13 @@ impl MixnetStream {
         self.id
     }
 
+    /// Receive messages as they arrive, without waiting for lost ones. For a
+    /// stream whose messages stand on their own, such as IP packets.
+    #[cfg(feature = "ipr")]
+    pub(crate) async fn set_unordered(&self) {
+        self.streams.set_unordered(&self.id).await;
+    }
+
     /// Wait up to `timeout` for the peer to acknowledge the stream.
     ///
     /// Resolves once the peer's `OpenAck` arrives, or once the peer sends

@@ -41,6 +41,9 @@ const DNS_RESOLVERS: [[u8; 4]; 3] = [[1, 1, 1, 1], [9, 9, 9, 9], [8, 8, 8, 8]];
 const HEALTH_PROBE_HOST: &str = "nymtech.net";
 /// A tunnel that recently proved healthy is not probed again for this long.
 const HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// Check the tunnel when a DNS lookup has taken this long. An answer usually
+/// takes one to two seconds.
+const DNS_SLOW: Duration = Duration::from_secs(3);
 /// How long a resolved address may be reused without a new lookup.
 const DNS_TTL: Duration = Duration::from_secs(300);
 /// Maximum cached DNS host entries before oldest eviction.
@@ -52,6 +55,8 @@ const TCP_CONNECT_SLOW: Duration = Duration::from_secs(8);
 /// Give up on tunnel bootstrap after this long. The bootstrap holds the
 /// tunnel lock, so a hang here would otherwise block every caller forever.
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Told to the caller of a dial that found the tunnel dead.
+const TUNNEL_DEAD: &str = "Nym tunnel stopped forwarding traffic";
 /// Tunnels to build before giving up. Each one picks an exit gateway at random.
 const TUNNEL_ATTEMPTS: usize = 3;
 
@@ -571,21 +576,22 @@ async fn invalidate_tunnel(gen: u64) {
 async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
     let (gen, tunnel) = get_tunnel().await?;
 
-    let ip = match resolve_over_nym(&tunnel, host).await {
-        Ok(Some(ip)) => ip,
-        Ok(None) => return Err("no A/AAAA record from mixnet DNS".into()),
-        Err(e) => {
-            // One dead or slow name is normal (old hostlist entries). Drop the
-            // shared tunnel only when a health probe says it is not carrying
-            // traffic, matching the TCP-connect path below. Invalidating on
-            // every DNS miss tears down in-flight peer dials and leaves
-            // DarkIRC on "waiting for peers" forever.
-            if !tunnel_is_healthy(gen, &tunnel).await {
-                invalidate_tunnel(gen).await;
-            }
-            return Err(e);
-        }
+    // One dead or slow name is normal (old hostlist entries), so a failed
+    // lookup drops the tunnel only when the tunnel itself is dead. Dropping it
+    // on every DNS miss tears down in-flight peer dials and leaves DarkIRC on
+    // "waiting for peers" forever.
+    let resolved = unless_dead(
+        DNS_SLOW,
+        resolve_over_nym(&tunnel, host),
+        carries_traffic(tunnel.clone()),
+        tunnel_is_healthy(gen, &tunnel),
+    )
+    .await;
+    let Some(resolved) = resolved else {
+        invalidate_tunnel(gen).await;
+        return Err(TUNNEL_DEAD.to_string());
     };
+    let ip = resolved?.ok_or("no A/AAAA record from mixnet DNS")?;
 
     let connect = async {
         let connect = tunnel.tcp_connect(SocketAddr::new(ip, port));
@@ -594,8 +600,14 @@ async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
             Err(_) => Err("mixnet TCP connect timed out".to_string()),
         }
     };
-    let probe = carries_traffic(tunnel.clone());
-    match unless_dead(connect, probe, tunnel_is_healthy(gen, &tunnel)).await {
+    let connected = unless_dead(
+        TCP_CONNECT_SLOW,
+        connect,
+        carries_traffic(tunnel.clone()),
+        tunnel_is_healthy(gen, &tunnel),
+    )
+    .await;
+    match connected {
         Some(connected) => {
             if connected.is_ok() {
                 mark_healthy(gen);
@@ -604,33 +616,33 @@ async fn nym_connect(host: &str, port: u16) -> Result<MixTcpStream, String> {
         }
         None => {
             invalidate_tunnel(gen).await;
-            Err("Nym tunnel stopped forwarding traffic".to_string())
+            Err(TUNNEL_DEAD.to_string())
         }
     }
 }
 
-/// Wait for `connect`, but answer `None` when it is slow or fails and the tunnel
-/// turns out to be dead. A connect that is slow or fails over a live tunnel only
+/// Wait for `work`, but answer `None` when it is slow or fails and the tunnel
+/// turns out to be dead. Work that is slow or fails over a live tunnel only
 /// means that the destination is offline.
+///
+/// After `slow` without a result, `probe` asks the tunnel itself. A health
+/// proof from before the wait says nothing then, so only a failure that comes
+/// sooner may rely on `healthy`, which accepts a recent proof.
 async fn unless_dead<T, E>(
-    connect: impl std::future::Future<Output = Result<T, E>>,
-    tunnel_works: impl std::future::Future<Output = bool>,
-    healthy_after_error: impl std::future::Future<Output = bool>,
+    slow: Duration,
+    work: impl std::future::Future<Output = Result<T, E>>,
+    probe: impl std::future::Future<Output = bool>,
+    healthy: impl std::future::Future<Output = bool>,
 ) -> Option<Result<T, E>> {
-    let found_dead = async {
-        tokio::time::sleep(TCP_CONNECT_SLOW).await;
-        if tunnel_works.await {
-            std::future::pending::<()>().await;
-        }
-    };
-    let connected = tokio::select! {
-        connected = connect => connected,
-        () = found_dead => return None,
-    };
-    if connected.is_err() && !healthy_after_error.await {
-        return None;
+    tokio::pin!(work);
+    tokio::pin!(probe);
+    if let Ok(done) = tokio::time::timeout(slow, &mut work).await {
+        return (done.is_ok() || healthy.await).then_some(done);
     }
-    Some(connected)
+    tokio::select! {
+        done = &mut work => (done.is_ok() || probe.await).then_some(done),
+        alive = &mut probe => if alive { Some(work.await) } else { None },
+    }
 }
 
 fn mark_healthy(gen: u64) {
@@ -1190,9 +1202,10 @@ mod tests {
             Ok::<_, String>("connected")
         };
         let (dead, alive, quick) = tokio::join!(
-            unless_dead(slow(), async { false }, async { false }),
-            unless_dead(slow(), async { true }, async { true }),
+            unless_dead(TCP_CONNECT_SLOW, slow(), async { false }, async { false }),
+            unless_dead(TCP_CONNECT_SLOW, slow(), async { true }, async { true }),
             unless_dead(
+                TCP_CONNECT_SLOW,
                 async { Ok::<_, String>("connected") },
                 async { false },
                 async { false }
@@ -1207,10 +1220,23 @@ mod tests {
     #[tokio::test]
     async fn a_connect_that_fails_at_once_can_mean_a_dead_tunnel() {
         let refused = || async { Err::<(), _>("refused") };
-        let dead = unless_dead(refused(), async { false }, async { false }).await;
+        let slow = TCP_CONNECT_SLOW;
+        let dead = unless_dead(slow, refused(), async { false }, async { false }).await;
         assert_eq!(dead, None);
-        let offline = unless_dead(refused(), async { true }, async { true }).await;
+        let offline = unless_dead(slow, refused(), async { true }, async { true }).await;
         assert_eq!(offline, Some(Err("refused")));
+    }
+
+    /// The tunnel worked a moment ago, then went silent. The lookup and the
+    /// probe both time out, and the old proof must not keep the tunnel.
+    #[tokio::test]
+    async fn an_old_health_proof_does_not_excuse_a_silent_tunnel() {
+        let silent = || first_answer(|_| std::future::pending());
+        let started = Instant::now();
+        let probe = async { silent().await.is_ok() };
+        let outcome = unless_dead(DNS_SLOW, silent(), probe, async { true }).await;
+        assert_eq!(outcome, None);
+        assert!(started.elapsed() < DNS_SLOW + DNS_TIMEOUT + Duration::from_secs(1));
     }
 
     #[test]
@@ -1226,6 +1252,35 @@ mod tests {
         assert!(wait_until_running(Duration::from_millis(10)).is_err());
     }
 
+    /// Live mainnet check that one tunnel keeps carrying traffic past lost
+    /// packets: `cargo test -p blackhawk --features nym nym_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nym_live_tunnel_outlives_lost_packets() {
+        const REQUESTS: usize = 12;
+        let answered = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let tunnel = build_tunnel().await.unwrap();
+            let mut answered = 0;
+            for turn in 0..REQUESTS {
+                let started = Instant::now();
+                let answer = lookup(&tunnel, HEALTH_PROBE_HOST, RecordType::A).await;
+                println!(
+                    "lookup {turn}: {} in {:?}",
+                    answer.is_ok(),
+                    started.elapsed()
+                );
+                answered += usize::from(answer.is_ok());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            tunnel.shutdown().await;
+            answered
+        });
+        assert!(
+            answered >= REQUESTS - 1,
+            "{answered} of {REQUESTS} answered"
+        );
+    }
+
     /// Live mainnet round trip: `cargo test -p blackhawk --features nym nym_live -- --ignored`.
     #[test]
     #[ignore]
@@ -1238,10 +1293,15 @@ mod tests {
         assert!(start_nym_proxy(port).unwrap());
         wait_until_running(Duration::from_secs(150)).unwrap();
         let body = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let mut s =
-                tokio_socks::tcp::Socks5Stream::connect(("127.0.0.1", port), ("example.com", 80))
-                    .await
-                    .unwrap();
+            let auth = crate::transport_manager::current_socks_auth();
+            let mut s = tokio_socks::tcp::Socks5Stream::connect_with_password(
+                ("127.0.0.1", port),
+                ("example.com", 80),
+                &auth.username,
+                &auth.password,
+            )
+            .await
+            .unwrap();
             s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();

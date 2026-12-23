@@ -112,6 +112,8 @@ struct StreamEntry {
     pending: BTreeMap<u32, Vec<u8>>,
     /// Total payload bytes in `pending`; makes the overflow check O(1).
     pending_bytes: usize,
+    /// Pass every message on as it arrives. See [`StreamMap::set_unordered`].
+    unordered: bool,
 
     /// Flips to true when the peer acknowledges the stream (or, for
     /// inbound streams, when we accept it ourselves).
@@ -273,6 +275,7 @@ impl StreamMap {
             next_seq: 0,
             pending,
             pending_bytes,
+            unordered: false,
             established_tx,
             peer,
             armed: false,
@@ -285,6 +288,25 @@ impl StreamMap {
         entry.drain_ready();
         inner.streams.insert(stream_id, entry);
         Some((rx, established_rx))
+    }
+
+    /// Stop holding messages back until the ones before them arrive.
+    ///
+    /// The mixnet loses messages. An ordered stream waits for a lost one until
+    /// [`MAX_REORDER_BUFFER_BYTES`] of later data has arrived, which small
+    /// traffic never reaches, so one lost message silences the stream for
+    /// good. A stream that carries IP packets needs no order: TCP and the
+    /// resolver above it repair losses themselves.
+    #[cfg_attr(not(feature = "ipr"), allow(dead_code))]
+    async fn set_unordered(&self, stream_id: &StreamId) {
+        let mut inner = self.inner.lock().await;
+        if let Some(entry) = inner.streams.get_mut(stream_id) {
+            entry.unordered = true;
+            for (_, msg) in std::mem::take(&mut entry.pending) {
+                let _ = entry.sender.send(Ok(msg));
+            }
+            entry.pending_bytes = 0;
+        }
     }
 
     /// Mark a stream established and armed: an OpenAck arrived (outbound),
@@ -363,6 +385,15 @@ impl StreamMap {
             Self::buffer_orphan(&mut inner.orphans, *stream_id, seq, data);
             return;
         };
+
+        if entry.unordered {
+            if entry.sender.send(Ok(data)).is_err() {
+                inner.streams.remove(stream_id);
+            } else {
+                entry.record_life(false);
+            }
+            return;
+        }
 
         if seq < entry.next_seq {
             warn!(
@@ -1135,6 +1166,24 @@ mod tests {
         map.send_to_stream(&id, 1, vec![10]).await;
         assert_eq!(rx.recv().await.unwrap().unwrap(), vec![10]);
         assert_eq!(rx.recv().await.unwrap().unwrap(), vec![20]);
+    }
+
+    #[tokio::test]
+    async fn unordered_stream_passes_messages_past_a_lost_one() {
+        let map = StreamMap::new();
+        let id = StreamId::random();
+        let mut rx = register(&map, id).await;
+
+        // Seq 0 is lost. What is already waiting comes out with the switch.
+        map.send_to_stream(&id, 1, vec![1]).await;
+        assert!(rx.try_recv().is_err(), "ordered: held back");
+        map.set_unordered(&id).await;
+        assert_eq!(rx.recv().await.unwrap().unwrap(), vec![1]);
+
+        map.send_to_stream(&id, 3, vec![3]).await;
+        assert_eq!(rx.recv().await.unwrap().unwrap(), vec![3]);
+        map.send_to_stream(&id, 2, vec![2]).await;
+        assert_eq!(rx.recv().await.unwrap().unwrap(), vec![2]);
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ members = [
     "crates/blackhawk",
     "crates/blackhawk-mcp",
 ]
-exclude = ["vendor/fjall", "third_party/darkfi"]
+exclude = ["vendor/fjall", "vendor/nym-sdk", "third_party/darkfi"]
 resolver = "2"
 
 [patch.crates-io]
@@ -24,6 +24,10 @@ form_urlencoded = { git = "https://github.com/darkrenaissance/rust-url", branch 
 nym-smolmix = { git = "https://github.com/nymtech/nym.git", rev = "5f0dba82d7a4c3d32fb21f78a0e3ddb6320b4ae8" }
 # Self-contained vendored sysinfo 0.38.4 (open_files + RTM_IFINFO2 iOS/macOS build fix).
 sysinfo = { path = "vendor/sysinfo-0.38.4" }
+
+[patch."https://github.com/nymtech/nym.git"]
+# One lost packet silenced a Nym tunnel for good. See vendor/README.md.
+nym-sdk = { path = "vendor/nym-sdk" }
 
 [profile.release]
 opt-level = 3
