@@ -16,7 +16,13 @@
 - A burst of new blocks no longer stops the sync. The limit of 12 chain tip requests a minute returned an error, so the wallet showed a lost connection and waited up to five minutes, and DAO actions failed. Requests over the limit, now 30 a minute, wait their turn.
 - A Nym tunnel no longer goes silent after the first lost packet. The Nym library held back everything after a lost packet until 8 MiB of later data had arrived, so a wallet or chat over Nym stopped working after a few seconds to a minute, and creating a wallet over Nym often failed. `vendor/nym-sdk` passes the packets on as they arrive. Apps that build Blackhawk from source need the new `[patch."https://github.com/nymtech/nym.git"]` entry from `Cargo.toml`.
 - Error messages no longer start with "native drk unavailable: ". The apps show them as they are.
+- A wallet can propose in a DAO again. A proposal proves against the tree of all nullifiers, and the wallet had only those from its birthday on, so darkfid refused every proposal of a wallet that was not scanned from the first block ("Transaction broadcast failed").
 - A reorg that undoes a payment of this wallet no longer leaves it unable to load its coins.
+- A text that is not a DAO file is refused with a message that says so.
+- A member with a proposer file can propose. The file now also holds the notes key, which shows the treasury and cannot spend it. Without it drk refused every proposal ("Did not find any unspent coins owned by this DAO"). `can_propose` is false for a wallet with an older proposer file; share the DAO again.
+- `dao_treasury` says "No key to see the treasury" to a member whose DAO file has no notes key, such as a voter. It said "0 DRK", as if the treasury were empty. Apps must translate this sentence.
+- Importing a DAO file with fewer keys no longer removes the keys that the wallet already holds for that DAO.
+- `dao_treasury` counts only what the network has confirmed. A payment into the treasury showed as soon as it was sent, although the apps say that it shows once it is confirmed, and a payment that the network never took stayed there.
 - A silent Nym tunnel is replaced after about 11 seconds. Before, a tunnel that had worked within the last 30 seconds was kept, and requests kept failing on it.
 
 ## 0.4.10 (2026-12-23)

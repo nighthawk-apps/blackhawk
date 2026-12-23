@@ -45,7 +45,9 @@ fn map_dao(record: &DaoRecord) -> DrkDaoSummary {
             dao.approval_ratio_quot,
         ),
         mint_height: opt_height(record.mint_height),
-        can_propose: record.params.proposer_secret_key.is_some(),
+        // drk checks a proposal against the treasury, which the notes key shows.
+        can_propose: record.params.proposer_secret_key.is_some()
+            && record.params.notes_secret_key.is_some(),
         can_vote: record.params.votes_secret_key.is_some(),
         can_exec: record.params.exec_secret_key.is_some(),
     }
@@ -308,6 +310,9 @@ pub async fn propose_transfer(
 
     // Step 1: Prefetch MONEY + DAO zkas and ensure spendable Money tree.
     prepare_dao_spend(drk, lwd)
+        .await
+        .map_err(|e| format!("prepare DAO propose: {e}"))?;
+    crate::sync::rebuild_nullifier_tree(drk, lwd)
         .await
         .map_err(|e| format!("prepare DAO propose: {e}"))?;
     check_propose_witnesses(drk, dao_name).await?;
@@ -631,29 +636,69 @@ fn token_reference(
         .unwrap_or_else(|| token_id.to_string())
 }
 
-/// Balances held by this DAO's treasury, one line per token: the amount, then
-/// the token's alias, or its full id when it has none.
-pub async fn treasury_lines(drk: &Drk, dao_name: &str) -> Result<String, String> {
-    use std::collections::BTreeMap;
-
-    let dao = drk
-        .get_dao_by_name(dao_name)
-        .await
-        .map_err(|e| e.to_string())?;
+/// The treasury of the DAO `user_data` as the chain has it, by token.
+///
+/// The wallet notes the coins of a transaction when it sends it. Such a coin
+/// counts here only when a block holds the transaction, and a coin that the
+/// transaction spends counts until then.
+async fn confirmed_treasury(
+    drk: &Drk,
+    user_data: pallas::Base,
+) -> Result<std::collections::BTreeMap<String, (darkfi_money_contract::model::TokenId, u64)>, String>
+{
     let hook = dao_exec_spend_hook();
-    let user_data = dao.bulla().inner();
-    let coins = drk.get_coins(false).await.map_err(|e| e.to_string())?;
-    let mut totals: BTreeMap<String, (darkfi_money_contract::model::TokenId, u64)> =
-        BTreeMap::new();
-    for (coin, _, _, _, _) in &coins {
-        if coin.note.spend_hook != hook || coin.note.user_data != user_data {
+    let unconfirmed = unconfirmed_coins(drk).await?;
+    let mut totals = std::collections::BTreeMap::new();
+    for (coin, _, is_spent, spent_height, _) in
+        drk.get_coins(true).await.map_err(|e| e.to_string())?
+    {
+        if coin.note.spend_hook != hook
+            || coin.note.user_data != user_data
+            || (is_spent && spent_height.is_some())
+            || unconfirmed.contains(&coin.coin.to_bytes())
+        {
             continue;
         }
         let entry = totals
             .entry(coin.note.token_id.to_string())
-            .or_insert((coin.note.token_id, 0));
+            .or_insert((coin.note.token_id, 0u64));
         entry.1 = entry.1.saturating_add(coin.note.value);
     }
+    Ok(totals)
+}
+
+/// Every coin made by a transaction this wallet sent that no block holds yet.
+async fn unconfirmed_coins(drk: &Drk) -> Result<std::collections::HashSet<[u8; 32]>, String> {
+    let mut coins = std::collections::HashSet::new();
+    for (hash, status, height) in drk.get_txs_history().await.map_err(|e| e.to_string())? {
+        if height.is_some() || status == "Confirmed" {
+            continue;
+        }
+        let (_, _, _, tx) = drk
+            .get_tx_history_record(&hash)
+            .await
+            .map_err(|e| e.to_string())?;
+        let outputs = crate::lightwallet_client::visible_money_outputs(&tx).await?;
+        coins.extend(outputs.iter().map(|output| output.coin.to_bytes()));
+    }
+    Ok(coins)
+}
+
+/// Balances held by this DAO's treasury, one line per token: the amount, then
+/// the token's alias, or its full id when it has none.
+///
+/// Only what the network has confirmed counts, see [`confirmed_treasury`].
+/// Two fixed sentences stand for a DAO that is not on chain yet, and for a
+/// wallet whose DAO file has no key for the treasury. The apps translate them.
+pub async fn treasury_lines(drk: &Drk, dao_name: &str) -> Result<String, String> {
+    let dao = drk
+        .get_dao_by_name(dao_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    if dao.mint_height.is_some() && dao.params.notes_secret_key.is_none() {
+        return Ok("No key to see the treasury".to_string());
+    }
+    let totals = confirmed_treasury(drk, dao.bulla().inner()).await?;
     if totals.is_empty() {
         return Ok(if dao.mint_height.is_none() {
             "Waiting for the group to be confirmed on chain".to_string()
@@ -817,9 +862,13 @@ pub async fn fund_dao(
 }
 
 /// Secret keys a role needs, as `drk` names them.
+///
+/// "notes" shows the treasury and cannot spend it: its coins leave only through
+/// `DAO::Exec`. A proposer needs it, because drk refuses a proposal for more
+/// than the treasury coins it can see.
 fn role_secrets(role: &str) -> Result<&'static [&'static str], String> {
     Ok(match role {
-        "proposer" => &["proposer", "proposals"],
+        "proposer" => &["notes", "proposer", "proposals"],
         "voter" => &["proposals", "votes"],
         "executor" => &["notes", "proposals", "votes", "exec", "early_exec"],
         "all" => &[
@@ -903,6 +952,42 @@ fn exact_ratio_field(toml: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// Store a DAO file. drk replaces the keys of a DAO it knows, so the keys this
+/// wallet already holds are kept: a member's file with fewer keys must not take
+/// away the keys of a co-owner.
+async fn add_dao_keys(
+    drk: &Drk,
+    name: &str,
+    mut params: drk::dao::DaoParams,
+) -> Result<(), String> {
+    let known = drk.get_dao_by_bulla(&params.dao.to_bulla()).await.ok();
+    let mut treasury_from = None;
+    if let Some(known) = known {
+        let old = known.params;
+        if old.notes_secret_key.is_none() && params.notes_secret_key.is_some() {
+            treasury_from = known.mint_height;
+        }
+        for (new, old) in [
+            (&mut params.notes_secret_key, old.notes_secret_key),
+            (&mut params.proposer_secret_key, old.proposer_secret_key),
+            (&mut params.proposals_secret_key, old.proposals_secret_key),
+            (&mut params.votes_secret_key, old.votes_secret_key),
+            (&mut params.exec_secret_key, old.exec_secret_key),
+            (&mut params.early_exec_secret_key, old.early_exec_secret_key),
+        ] {
+            *new = new.or(old);
+        }
+    }
+    drk.import_dao(name, &params, &mut Vec::new())
+        .await
+        .map_err(|e| format!("import dao: {e}"))?;
+    // The scan passed the treasury's payments without the key that reads them.
+    match treasury_from {
+        Some(height) => crate::sync::rescan_from(drk, height),
+        None => Ok(()),
+    }
+}
+
 /// Import a DAO from [`export_role`] output or a `drk dao create` file.
 pub async fn import_dao_toml(
     drk: &Drk,
@@ -916,21 +1001,21 @@ pub async fn import_dao_toml(
     if name.is_empty() {
         return Err("group name is empty".into());
     }
-    let mut params = DaoParams::from_toml_str(toml).map_err(|e| format!("group file: {e}"))?;
+    let mut params = DaoParams::from_toml_str(toml).map_err(|e| {
+        tracing::info!(target: "wallet-dao", "DAO file refused: {e}");
+        "This is not a DAO file. Paste the whole text that the member shared."
+    })?;
     if let (Some(quot), Some(base)) = (
         exact_ratio_field(toml, "approval_ratio_quot"),
         exact_ratio_field(toml, "approval_ratio_base"),
     ) {
         if base == 0 || quot > base {
-            return Err("group file: approval ratio is invalid".into());
+            return Err("This DAO file is damaged: its yes share is not valid.".into());
         }
         params.dao.approval_ratio_quot = quot;
         params.dao.approval_ratio_base = base;
     }
-    let mut output = Vec::new();
-    drk.import_dao(name, &params, &mut output)
-        .await
-        .map_err(|e| format!("import dao: {e}"))?;
+    add_dao_keys(drk, name, params).await?;
     // A DAO minted before the import was scanned without this wallet knowing
     // it, so confirm it from the chain now. Offline, the next DAO action does.
     if let Err(e) = confirm_imported_dao(drk, lwd).await {
@@ -1082,8 +1167,6 @@ mod tests {
         drk
     }
 
-    /// Saving an alias replaces the token that had it. "DRK" is the name every
-    /// payment without a token id resolves.
     #[test]
     fn a_payout_is_refused_until_the_network_would_accept_it() {
         let tally = |passing, passing_early, missing: &str| DrkDaoTally {
@@ -1110,6 +1193,8 @@ mod tests {
         assert!(few.contains("3.5 more"), "{few}");
     }
 
+    /// Saving an alias replaces the token that had it. "DRK" is the name every
+    /// payment without a token id resolves.
     #[test]
     fn a_new_token_cannot_take_the_name_of_another() {
         let dir = std::env::temp_dir().join(format!("nh-dao-alias-{}", rand::random::<u64>()));
@@ -1131,6 +1216,215 @@ mod tests {
             assert_eq!(drk_id, *darkfi_money_contract::model::DARK_TOKEN_ID);
             let vote = drk.get_token("VOTE".into()).await.unwrap();
             assert_eq!(vote.to_string(), first);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A payment of `value` DRK into the treasury `user_data`.
+    fn payment_into_treasury(
+        value: u64,
+        user_data: pallas::Base,
+        to: &darkfi_sdk::crypto::PublicKey,
+    ) -> darkfi::tx::Transaction {
+        use darkfi_money_contract::{
+            client::MoneyNote,
+            model::{CoinAttributes, MoneyTransferParamsV1, Output, DARK_TOKEN_ID},
+            MoneyFunction,
+        };
+        use darkfi_sdk::crypto::{
+            contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, BaseBlind, ScalarBlind,
+        };
+        use rand::rngs::OsRng;
+
+        let note = MoneyNote {
+            value,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: dao_exec_spend_hook(),
+            user_data,
+            coin_blind: BaseBlind::random(&mut OsRng),
+            value_blind: ScalarBlind::random(&mut OsRng),
+            token_blind: BaseBlind::random(&mut OsRng),
+            memo: Vec::new(),
+        };
+        let coin = CoinAttributes {
+            public_key: *to,
+            value,
+            token_id: note.token_id,
+            spend_hook: note.spend_hook,
+            user_data,
+            blind: note.coin_blind,
+        }
+        .to_coin();
+        let mut data = vec![MoneyFunction::TransferV1 as u8];
+        data.extend(darkfi_serial::serialize(&MoneyTransferParamsV1 {
+            inputs: vec![],
+            outputs: vec![Output {
+                value_commit: pallas::Point::default(),
+                token_commit: pallas::Base::from(0),
+                coin,
+                note: AeadEncryptedNote::encrypt(&note, to, &mut OsRng).unwrap(),
+                tx_local: false,
+            }],
+        }));
+        darkfi::tx::Transaction {
+            calls: vec![darkfi_sdk::dark_tree::DarkLeaf {
+                data: darkfi_sdk::ContractCall {
+                    contract_id: *MONEY_CONTRACT_ID,
+                    data,
+                },
+                parent_index: None,
+                children_indexes: vec![],
+            }],
+            proofs: vec![],
+            signatures: vec![],
+        }
+    }
+
+    /// The apps say that the treasury shows a payment once the network confirms
+    /// it. It showed at once, also when the network then never took it.
+    #[test]
+    fn a_treasury_counts_only_what_the_chain_has() {
+        let dir = std::env::temp_dir().join(format!("nh-dao-treasury-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = empty_wallet(&dir, &ex).await;
+            drk.money_keygen(&mut Vec::new()).await.unwrap();
+            drk.set_default_address(1).await.unwrap();
+            let secret = drk.default_secret().await.unwrap();
+            let to = darkfi_sdk::crypto::PublicKey::from_secret(secret);
+            let (dao, other) = (pallas::Base::from(7), pallas::Base::from(8));
+            let total = async || {
+                let tokens = confirmed_treasury(&drk, dao).await.unwrap();
+                tokens.values().map(|(_, value)| *value).collect::<Vec<_>>()
+            };
+
+            let (first, second) = (
+                payment_into_treasury(300, dao, &to),
+                payment_into_treasury(50, dao, &to),
+            );
+            for (tx, height) in [
+                (&first, None),
+                (&second, Some(11)),
+                (&payment_into_treasury(9, other, &to), Some(11)),
+            ] {
+                crate::sync::remember_own_outputs_from_tx(&drk, tx)
+                    .await
+                    .unwrap();
+                let status = height.map_or("Broadcasted", |_| "Confirmed");
+                drk.put_tx_history_record(tx, status, height).await.unwrap();
+            }
+            assert_eq!(total().await, [50]);
+            drk.put_tx_history_record(&first, "Confirmed", Some(12))
+                .await
+                .unwrap();
+            assert_eq!(total().await, [350]);
+
+            // A pay-out takes a coin out when a block holds it, not before.
+            let mut own = std::collections::BTreeMap::new();
+            let mut spent = Vec::new();
+            for (coin, _, _, _, _) in drk.get_coins(false).await.unwrap() {
+                if coin.note.value == 300 {
+                    spent.push(coin.nullifier());
+                    let key = (coin.coin.to_bytes(), coin.leaf_position);
+                    own.insert(coin.nullifier().to_bytes(), key);
+                }
+            }
+            for (height, left) in [(None, 350), (Some(13), 50)] {
+                drk.mark_spent_coins(None, &own, &spent, &height, "payout")
+                    .await
+                    .unwrap();
+                assert_eq!(total().await, [left]);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a member can do with the file of a role, and what a second file adds.
+    #[test]
+    fn a_member_can_do_what_the_shared_file_says() {
+        use darkfi_sdk::crypto::{BaseBlind, Keypair};
+        use drk::dao::DaoParams;
+
+        let dir = std::env::temp_dir().join(format!("nh-dao-roles-{}", rand::random::<u64>()));
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let mut wallets = Vec::new();
+            for name in ["owner", "member"] {
+                let dir = dir.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                let drk = empty_wallet(&dir, &ex).await;
+                drk.initialize_dao().await.unwrap();
+                wallets.push(drk);
+            }
+            let [owner, member] = wallets.try_into().ok().unwrap();
+            let keys = [(); 6].map(|()| Keypair::random(&mut rand::rngs::OsRng));
+            let [notes, proposer, proposals, votes, exec, early] = &keys;
+            let params = DaoParams::new(
+                100,
+                100,
+                200,
+                100,
+                51,
+                *darkfi_money_contract::model::DARK_TOKEN_ID,
+                Some(notes.secret),
+                notes.public,
+                Some(proposer.secret),
+                proposer.public,
+                Some(proposals.secret),
+                proposals.public,
+                Some(votes.secret),
+                votes.public,
+                Some(exec.secret),
+                exec.public,
+                Some(early.secret),
+                early.public,
+                BaseBlind::random(&mut rand::rngs::OsRng),
+            );
+            add_dao_keys(&owner, "club", params).await.unwrap();
+            let file = async |role| {
+                let toml = export_role(&owner, "club", role).await.unwrap();
+                DaoParams::from_toml_str(&toml).unwrap()
+            };
+            let can = async |drk: &Drk| {
+                let dao = list_daos(drk).await.unwrap().remove(0);
+                (dao.can_propose, dao.can_vote, dao.can_exec)
+            };
+
+            add_dao_keys(&member, "club", file("voter").await)
+                .await
+                .unwrap();
+            assert_eq!(can(&member).await, (false, true, false));
+            assert_eq!(
+                treasury_lines(&member, "club").await.unwrap(),
+                "Waiting for the group to be confirmed on chain"
+            );
+            let bulla = member.get_dao_by_name("club").await.unwrap().bulla();
+            let hash = darkfi_sdk::tx::TransactionHash::new([1; 32]);
+            member
+                .confirm_dao(&bulla, &0u64.into(), &hash, &0, &40)
+                .await
+                .unwrap();
+            assert_eq!(
+                treasury_lines(&member, "club").await.unwrap(),
+                "No key to see the treasury"
+            );
+
+            // drk proposes only what the treasury holds, so a proposer reads it,
+            // with the payments from before the file came.
+            crate::sync::persist_scanned_height(&member, 90).unwrap();
+            crate::sync::set_trial_scan_height(&member, 90).unwrap();
+            add_dao_keys(&member, "club", file("proposer").await)
+                .await
+                .unwrap();
+            assert_eq!(can(&member).await, (true, true, false));
+            assert_eq!(treasury_lines(&member, "club").await.unwrap(), "0 DRK");
+            assert_eq!(crate::sync::trial_scan_height(&member), Some(39));
+
+            add_dao_keys(&owner, "club", file("voter").await)
+                .await
+                .unwrap();
+            assert_eq!(can(&owner).await, (true, true, true));
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

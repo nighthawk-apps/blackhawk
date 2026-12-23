@@ -1713,6 +1713,46 @@ fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
     });
 }
 
+/// A wallet that starts at its birthday scans only the nullifiers after it. A
+/// DAO proposal needs the tree that the chain has, with every one of them.
+#[test]
+fn a_proposal_gets_the_nullifiers_from_before_the_birthday() {
+    use darkfi_sdk::crypto::smt::{MemoryStorageFp, PoseidonFp, SmtMemoryFp, EMPTY_NODES_FP};
+    use darkfi_sdk::pasta::pallas;
+
+    let nullifier = |n: u64| pallas::Base::from(n);
+    let list = |height: u32, ns: &[u64]| {
+        let bytes = |n: &u64| nullifier(*n).to_repr().to_vec();
+        (height, ns.iter().map(bytes).collect::<Vec<_>>())
+    };
+    let mut chain = SmtMemoryFp::new(MemoryStorageFp::new(), PoseidonFp::new(), &EMPTY_NODES_FP);
+    let all = [11u64, 12, 21, 41, 42];
+    chain
+        .insert_batch(all.map(|n| (nullifier(n), nullifier(n))).to_vec())
+        .unwrap();
+
+    with_test_wallet("nullifiers", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let root = || omr::open_money_smt(&drk).unwrap().root();
+        let mut window = scan_window(3..=5, true, Vec::new());
+        window.nullifier_updates = vec![list(4, &[41, 42])];
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        assert_ne!(root(), chain.root());
+
+        // A nullifier from a block that is no longer on the chain goes away.
+        let mut tree = omr::open_money_smt(&drk).unwrap();
+        tree.insert_batch(vec![(nullifier(99), nullifier(99))])
+            .unwrap();
+        omr::commit_money_smt(&mut tree).unwrap();
+
+        let updates = [list(1, &[11, 12]), list(2, &[21]), list(4, &[41, 42])];
+        merkle::install_nullifiers(&drk, &updates).unwrap();
+        assert_eq!(root(), chain.root());
+        assert!(merkle::install_nullifiers(&drk, &[(1, vec![vec![0xff; 32]])]).is_err());
+        assert_eq!(root(), chain.root());
+    });
+}
+
 /// The rewind wrote a value that drk cannot read back, and the wallet could
 /// not load any coin from then on.
 #[test]

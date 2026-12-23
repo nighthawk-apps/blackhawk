@@ -791,6 +791,49 @@ pub(crate) async fn fetch_nullifier_chunks(
     .await
 }
 
+/// Rebuild Money's nullifier tree from the first block to where the Money tree
+/// stands.
+///
+/// A DAO proposal proves against the roots of both trees. The sync adds the
+/// nullifiers of the blocks it scans, and a new wallet starts at its birthday.
+/// The root of such a tree was never on chain, and darkfid refuses the
+/// proposal (`Custom(5)`).
+pub(crate) async fn rebuild_nullifier_tree(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+) -> Result<(), String> {
+    let height =
+        merkle_tree_height(drk).ok_or("The Money tree is not ready; wait for sync, then retry")?;
+    install_nullifiers(drk, &fetch_nullifier_chunks(client, height).await?)
+}
+
+/// Replace the nullifier tree by one that holds exactly `updates`.
+pub(super) fn install_nullifiers(
+    drk: &drk::Drk,
+    updates: &[(u32, Vec<Vec<u8>>)],
+) -> Result<(), String> {
+    let nullifiers = updates
+        .iter()
+        .flat_map(|(_, list)| list)
+        .map(|bytes| {
+            let bytes: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "nullifier must be 32 bytes")?;
+            darkfi_money_contract::model::Nullifier::from_bytes(bytes)
+                .map_err(|e| format!("invalid nullifier: {e}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    drk.cache
+        .money_smt
+        .clear()
+        .map_err(|e| format!("Failed to clear the nullifier tree: {e}"))?;
+    let mut tree = super::omr::open_money_smt(drk)?;
+    drk.smt_insert(&mut tree, &nullifiers)
+        .map_err(|e| format!("Failed to rebuild the nullifier tree: {e}"))?;
+    super::omr::commit_money_smt(&mut tree)
+}
+
 /// Run `fetch(start, end, tip)` over `0..=height` in chunks and concatenate.
 pub(crate) async fn fetch_from_genesis<T, F, Fut>(
     client: &crate::lightwallet_client::LightwalletClient,
