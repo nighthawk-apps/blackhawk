@@ -1,10 +1,10 @@
 //! Height → unix-timestamp index written next to the wallet cache.
 //!
-//! `DrkTransactionRecord` has no timestamp field. Compact blocks do. This
-//! module records those timestamps and flushes
-//! `{cache}/block_timestamps.json` so the Swift UI can stop rendering "---"
-//! once a block time is known. The prebuilt xcframework does not include
-//! this writer until the FFI crate is rebuilt.
+//! The wallet database keeps the height of a transaction but not its time.
+//! The sync records the time of every block it reads, and
+//! `DrkTransactionRecord::timestamp_unix` comes from here. The file lists all
+//! blocks, not only those with a transaction of this wallet, so it does not
+//! give away when the wallet was used.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,15 @@ pub fn note_block_time(height: u32, timestamp: u64) {
     if guard.dirty >= 200 {
         flush_locked(&mut guard);
     }
+}
+
+/// Unix time of the block at `height`, when the sync has read it.
+pub fn block_time(height: u32) -> Option<u64> {
+    let guard = match STORE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.times.get(&height).copied()
 }
 
 pub fn flush() {
@@ -122,4 +131,25 @@ fn load_file(path: &Path) -> HashMap<u32, u64> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("nh-block-times-{}", std::process::id()));
+        let path = dir.join("block_timestamps.json");
+        let times = HashMap::from([(7, 1_766_000_000), (8, 1_766_000_120)]);
+        let mut store = BlockTimeStore {
+            path: Some(path.clone()),
+            times: times.clone(),
+            dirty: 2,
+        };
+        flush_locked(&mut store);
+        assert_eq!(store.dirty, 0);
+        assert_eq!(load_file(&path), times);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

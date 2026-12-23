@@ -242,6 +242,9 @@ pub struct TransactionRecordDto {
     pub status: String,
     /// Mined block height, or `-1` while unmined.
     pub block_height: i64,
+    /// Unix time of the block in seconds, when known.
+    #[serde(default)]
+    pub timestamp_unix: Option<u64>,
     /// Transaction fee in atomic units.
     pub fee_atomic: i64,
     /// Exact decimal DRK fee string.
@@ -1286,6 +1289,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                     tx_hash: r.tx_hash,
                     status: r.status,
                     block_height: r.block_height,
+                    timestamp_unix: r.timestamp_unix,
                     fee_atomic: r.fee_atomic,
                     fee_drk: format_atomic_drk(r.fee_atomic),
                     is_sent: r.is_sent,

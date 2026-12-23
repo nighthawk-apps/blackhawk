@@ -524,6 +524,10 @@ pub(super) fn merge_compact_blocks(
                     block.height
                 ));
             }
+            // PIR messages carry no block time.
+            if dest.timestamp == 0 {
+                dest.timestamp = block.timestamp;
+            }
             let pir_seen = pir_coins_by_height.get(&block.height);
             for mut tx in block.txs {
                 let mut kept_outputs = Vec::with_capacity(tx.outputs.len());

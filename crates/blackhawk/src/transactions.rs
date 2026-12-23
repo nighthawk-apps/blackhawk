@@ -843,6 +843,7 @@ pub async fn list_transaction_history(drk: &Drk) -> Result<Vec<DrkTransactionRec
             tx_hash,
             status,
             block_height: block_height.map(i64::from).unwrap_or(-1),
+            timestamp_unix: block_height.and_then(crate::block_times::block_time),
             fee_atomic,
             is_sent,
             net_value_atomic: net_atomic,

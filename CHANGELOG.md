@@ -5,6 +5,7 @@
 ### Added
 
 - `DarkfiWalletHandle::sync_now` ends the wait before the next sync attempt, for a Refresh button. It is a Rust method, the UniFFI interface is unchanged.
+- `DrkTransactionRecord.timestamp_unix` is the time of the block, also in `blackhawk-mcp`. No app could show the date of a received transaction, because the sync did not get the block times. It needs a lightwalletd that sends `CompactOutputBody.timestamp` (field 10). Transactions that were synced before get their date with the next full rescan. Apps must regenerate their UniFFI bindings.
 
 ### Changed
 

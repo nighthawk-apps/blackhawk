@@ -522,6 +522,9 @@ pub struct DrkTransactionRecord {
     pub status: String,
     /// `-1` when the transaction is not yet mined.
     pub block_height: i64,
+    /// Unix time of the block in seconds. `None` when the transaction is not
+    /// yet mined, or when the block time is not known on this device.
+    pub timestamp_unix: Option<u64>,
     pub fee_atomic: i64,
     pub is_sent: bool,
     pub net_value_atomic: i64,

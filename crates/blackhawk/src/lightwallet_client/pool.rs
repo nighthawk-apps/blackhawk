@@ -431,4 +431,6 @@ pub struct CompactOutputBodyDto {
     pub omr_metadata_enc: Vec<u8>,
     pub tx_hash: Vec<u8>,
     pub func_code: u32,
+    /// Unix time of the block, 0 from a server that does not send it.
+    pub timestamp: u64,
 }

@@ -1586,6 +1586,7 @@ impl LightwalletClient {
                                 omr_metadata_enc: body.omr_metadata_enc,
                                 tx_hash: body.tx_hash,
                                 func_code: body.func_code,
+                                timestamp: body.timestamp,
                             });
                         }
                         Ok(None) => break,
@@ -1667,6 +1668,7 @@ impl LightwalletClient {
                                 omr_metadata_enc: body.omr_metadata_enc,
                                 tx_hash: body.tx_hash,
                                 func_code: body.func_code,
+                                timestamp: body.timestamp,
                             });
                         }
                         Ok(None) => break,
@@ -1774,7 +1776,9 @@ impl LightwalletClient {
                     return Err(self.handle_rpc_status("GetChainTip RPC", status).await);
                 }
             };
-            Ok(chain_tip_notice(resp.into_inner()))
+            let notice = chain_tip_notice(resp.into_inner());
+            crate::block_times::note_block_time(notice.height, notice.timestamp);
+            Ok(notice)
         })
         .await
     }
@@ -1816,6 +1820,7 @@ impl LightwalletClient {
                 match tokio::time::timeout(left, stream.message()).await {
                     Ok(Ok(Some(tip))) => {
                         let notice = chain_tip_notice(tip);
+                        crate::block_times::note_block_time(notice.height, notice.timestamp);
                         let lower = notice.height < last_height;
                         let changed = notice.height != last_height
                             || notice.hash.as_slice() != last_hash.as_slice();

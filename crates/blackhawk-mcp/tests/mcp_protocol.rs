@@ -179,6 +179,7 @@ impl DarkfiBackend for MockDarkfiBackend {
             tx_hash: "ff".repeat(32),
             status: "Confirmed".to_string(),
             block_height: 41_999,
+            timestamp_unix: Some(1_766_000_000),
             fee_atomic: 5_420_000,
             fee_drk: "0.0542".to_string(),
             is_sent: false,

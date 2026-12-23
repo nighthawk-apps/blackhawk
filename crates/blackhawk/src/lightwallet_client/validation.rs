@@ -515,17 +515,24 @@ pub(super) fn chain_tip_notice(tip: lightwallet_proto::ChainTip) -> ChainTipNoti
     }
 }
 
-pub(super) type HeightBodyEntry = (Vec<u8>, Vec<u8>, BTreeMap<Vec<u8>, Vec<LightCompactOutput>>);
-
 /// Group compact output bodies into blocks the trial-decrypt path already understands.
 pub fn compact_bodies_to_blocks(bodies: Vec<CompactOutputBodyDto>) -> Vec<LightCompactBlock> {
-    let mut by_height: BTreeMap<u32, HeightBodyEntry> = BTreeMap::new();
+    struct Block {
+        hash: Vec<u8>,
+        prev_hash: Vec<u8>,
+        timestamp: u64,
+        txs: BTreeMap<Vec<u8>, Vec<LightCompactOutput>>,
+    }
+    let mut by_height: BTreeMap<u32, Block> = BTreeMap::new();
     for body in bodies {
-        let entry = by_height
-            .entry(body.height)
-            .or_insert_with(|| (body.hash.clone(), body.prev_hash.clone(), BTreeMap::new()));
-        entry
-            .2
+        let block = by_height.entry(body.height).or_insert_with(|| Block {
+            hash: body.hash,
+            prev_hash: body.prev_hash,
+            timestamp: body.timestamp,
+            txs: BTreeMap::new(),
+        });
+        block
+            .txs
             .entry(body.tx_hash)
             .or_default()
             .push(LightCompactOutput {
@@ -540,12 +547,13 @@ pub fn compact_bodies_to_blocks(bodies: Vec<CompactOutputBodyDto>) -> Vec<LightC
     }
     by_height
         .into_iter()
-        .map(|(height, (hash, prev_hash, txs))| LightCompactBlock {
+        .map(|(height, block)| LightCompactBlock {
             height,
-            hash,
-            prev_hash,
-            timestamp: 0,
-            txs: txs
+            hash: block.hash,
+            prev_hash: block.prev_hash,
+            timestamp: block.timestamp,
+            txs: block
+                .txs
                 .into_iter()
                 .map(|(tx_hash, outputs)| LightCompactTx {
                     tx_hash,

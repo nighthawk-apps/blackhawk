@@ -1417,8 +1417,14 @@ fn trial_decrypt_paths_reject_conflicting_compact_output_body_headers() {
             omr_metadata_enc: Vec::new(),
             tx_hash: [0xA1u8; 32].to_vec(),
             func_code: 3,
+            timestamp: 1_766_000_000,
         }
     };
+
+    // The history shows this time, so it must survive the grouping into blocks.
+    let row = make_body([0x10; 32], [0x09; 32], [0xC1; 32]);
+    let blocks = trial::trial_blocks_from_bodies(vec![row], 100, 100).unwrap();
+    assert_eq!(blocks[0].timestamp, 1_766_000_000);
 
     let conflicting_hash = vec![
         make_body([0x10; 32], [0x09; 32], [0xC1; 32]),

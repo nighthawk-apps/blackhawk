@@ -79,6 +79,10 @@ pub struct CompactOutputBody {
     /// 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
     #[prost(uint32, tag = "9")]
     pub func_code: u32,
+    /// Unix time of the block in seconds, repeated on every output. 0 from a
+    /// server that does not send it yet.
+    #[prost(uint64, tag = "10")]
+    pub timestamp: u64,
 }
 /// A compact representation of a DarkFi block, stripped of ZK proofs and
 /// signatures. Contains only the data needed for wallet sync:

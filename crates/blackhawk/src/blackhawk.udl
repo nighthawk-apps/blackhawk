@@ -222,6 +222,7 @@ dictionary DrkTransactionRecord {
     string tx_hash;
     string status;
     i64 block_height;
+    u64? timestamp_unix;
     i64 fee_atomic;
     boolean is_sent;
     i64 net_value_atomic;
