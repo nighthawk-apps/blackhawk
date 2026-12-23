@@ -2,8 +2,13 @@
 
 use darkfi::tx::Transaction;
 use darkfi_dao_contract::DaoFunction;
-use darkfi_money_contract::{client::MoneyNote, MoneyFunction};
+use darkfi_money_contract::{
+    client::MoneyNote,
+    model::{MoneyAuthTokenFreezeParamsV1, TokenId},
+    MoneyFunction,
+};
 use darkfi_sdk::crypto::contract_id::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
+use darkfi_serial::deserialize;
 use drk::Drk;
 
 pub fn contract_summary_for_tx(tx: &Transaction) -> String {
@@ -31,6 +36,20 @@ pub fn contract_summary_for_tx(tx: &Transaction) -> String {
     } else {
         parts.join(", ")
     }
+}
+
+/// Tokens whose supply `tx` freezes.
+pub(crate) fn frozen_tokens(tx: &Transaction) -> Vec<TokenId> {
+    tx.calls
+        .iter()
+        .filter(|call| call.data.contract_id == *MONEY_CONTRACT_ID)
+        .filter(|call| call.data.data.first() == Some(&(MoneyFunction::AuthTokenFreezeV1 as u8)))
+        .filter_map(|call| {
+            deserialize::<MoneyAuthTokenFreezeParamsV1>(&call.data.data[1..])
+                .ok()
+                .map(|params| params.token_id)
+        })
+        .collect()
 }
 
 fn short_contract_id(id: &darkfi_sdk::crypto::ContractId) -> String {

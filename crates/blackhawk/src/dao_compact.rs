@@ -80,6 +80,9 @@ pub async fn rewind_compact_records(drk: &Drk, rollback_height: u32) -> Result<(
             .await
             .map_err(|e| format!("dao reorg: {e}"))?;
     }
+    drk.unfreeze_mint_authorities_after(&rollback_height, &mut Vec::new())
+        .await
+        .map_err(|e| format!("token freeze reorg: {e}"))?;
     prune_height_prefixed(drk, MONEY_FUNC_HISTORY_TREE, rollback_height)?;
     prune_height_prefixed(drk, "dao_auth_transfers", rollback_height)?;
     prune_discovered_daos(drk, rollback_height)?;
@@ -485,6 +488,56 @@ pub fn record_func_events(drk: &Drk, events: &[CompactFuncEvent]) -> Result<(), 
         key.push(event.func_code as u8);
         tree.insert(key.as_slice(), &[event.func_code as u8])
             .map_err(|e| format!("store func history: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Mark the tokens as frozen whose freeze is in a block.
+///
+/// A compact block tells that a freeze happened, not of which token. Only the
+/// wallet with the mint key can freeze, so its own copy of the transaction tells.
+pub(crate) async fn apply_own_freezes(drk: &Drk) -> Result<(), String> {
+    let authorities = drk
+        .get_mint_authorities()
+        .await
+        .map_err(|e| format!("mint authorities: {e}"))?;
+    if authorities.iter().all(|(_, _, _, frozen, _)| *frozen) {
+        return Ok(());
+    }
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(MONEY_FUNC_HISTORY_TREE)
+        .map_err(|e| format!("open func history: {e}"))?;
+    // Key: height (4 bytes), transaction hash (32 bytes), function code.
+    for (key, _) in tree.iter().flatten() {
+        if key.len() != 37 || u32::from(key[36]) != MONEY_FUNC_AUTH_TOKEN_FREEZE {
+            continue;
+        }
+        let hash = tx_hash(&key[4..36])?.to_string();
+        let Ok((_, _, _, tx)) = drk.get_tx_history_record(&hash).await else {
+            continue; // Another wallet froze its token.
+        };
+        let height = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+        for token_id in crate::tx_inspect::frozen_tokens(&tx) {
+            let query = format!(
+                "UPDATE {} SET {} = 1, {} = ?1 WHERE {} = ?2;",
+                *drk::money::MONEY_TOKENS_TABLE,
+                drk::money::MONEY_TOKENS_COL_IS_FROZEN,
+                drk::money::MONEY_TOKENS_COL_FREEZE_HEIGHT,
+                drk::money::MONEY_TOKENS_COL_TOKEN_ID,
+            );
+            drk.wallet
+                .exec_sql(
+                    &query,
+                    vec![
+                        drk::walletdb::Value::from(i64::from(height)),
+                        drk::walletdb::Value::from(serialize(&token_id)),
+                    ],
+                )
+                .await
+                .map_err(|e| format!("mark token frozen: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -1434,6 +1487,67 @@ mod tests {
             let other = crate::dao_tally::Tallies::with_coin(nullifier, nullifier);
             let tally = other.of(&drk, &dao, &bulla).await.unwrap().unwrap();
             assert_eq!(tally.own_vote, None);
+        });
+    }
+
+    #[test]
+    fn a_token_is_frozen_while_its_freeze_is_in_a_block() {
+        use darkfi::tx::Transaction;
+        use darkfi_money_contract::{model::MoneyAuthTokenFreezeParamsV1, MoneyFunction};
+        use darkfi_sdk::{dark_tree::DarkLeaf, tx::ContractCall};
+        with_dao_wallet("token-freeze", async |drk| {
+            let mut tokens = Vec::new();
+            for _ in 0..2 {
+                let mint = Keypair::random(&mut OsRng);
+                let blind = BaseBlind::random(&mut OsRng);
+                let id = drk.import_mint_authority(mint.secret, blind).await.unwrap();
+                tokens.push((mint.public, id));
+            }
+            let (mint_public, token_id) = tokens[1];
+            let mut data = vec![MoneyFunction::AuthTokenFreezeV1 as u8];
+            data.extend(serialize(&MoneyAuthTokenFreezeParamsV1 {
+                mint_public,
+                token_id,
+            }));
+            let tx = Transaction {
+                calls: vec![DarkLeaf {
+                    data: ContractCall {
+                        contract_id: *darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID,
+                        data,
+                    },
+                    parent_index: None,
+                    children_indexes: Vec::new(),
+                }],
+                proofs: Vec::new(),
+                signatures: Vec::new(),
+            };
+            let frozen = async || {
+                let list = crate::dao::list_mint_authorities(&drk).await.unwrap();
+                tokens
+                    .iter()
+                    .map(|(_, id)| {
+                        let id = id.to_string();
+                        list.iter().find(|a| a.token_id == id).unwrap().frozen
+                    })
+                    .collect::<Vec<_>>()
+            };
+            drk.put_tx_history_record(&tx, "Broadcasted", None)
+                .await
+                .unwrap();
+            assert_eq!(frozen().await, [false, false], "not in a block yet");
+
+            let event = |height, tx_hash: &[u8]| CompactFuncEvent {
+                height,
+                tx_hash: tx_hash.to_vec(),
+                func_code: MONEY_FUNC_AUTH_TOKEN_FREEZE,
+            };
+            // The first one belongs to another wallet.
+            let events = [event(19, &[9; 32]), event(20, tx.hash().inner())];
+            record_func_events(&drk, &events).unwrap();
+            assert_eq!(frozen().await, [false, true]);
+
+            rewind_compact_records(&drk, 19).await.unwrap();
+            assert_eq!(frozen().await, [false, false], "the block is gone");
         });
     }
 }

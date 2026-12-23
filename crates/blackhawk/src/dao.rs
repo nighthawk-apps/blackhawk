@@ -1104,6 +1104,7 @@ pub async fn mint_token(
 ) -> Result<String, String> {
     use darkfi_money_contract::MoneyFunction;
 
+    crate::dao_compact::apply_own_freezes(drk).await?;
     let token = drk
         .get_token(token_id_str.trim().to_string())
         .await
@@ -1147,6 +1148,7 @@ pub async fn freeze_token(
 
 /// Mint keys this phone holds.
 pub async fn list_mint_authorities(drk: &Drk) -> Result<Vec<crate::DrkMintAuthority>, String> {
+    crate::dao_compact::apply_own_freezes(drk).await?;
     let authorities = drk
         .get_mint_authorities()
         .await
