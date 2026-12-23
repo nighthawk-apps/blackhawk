@@ -47,6 +47,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test blackhawk (darkirc, nym)
         run: cargo test -p blackhawk --features darkirc,nym --locked
+      # Not a workspace member, so the tests of its lost-packet fix run on their own.
+      - name: Test the vendored nym-sdk
+        run: |
+          cp Cargo.lock vendor/nym-sdk/
+          cargo test --manifest-path vendor/nym-sdk/Cargo.toml --target-dir target --lib
+          rm vendor/nym-sdk/Cargo.lock
 
   deny:
     runs-on: ubuntu-latest
