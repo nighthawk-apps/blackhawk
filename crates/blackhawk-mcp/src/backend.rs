@@ -1705,6 +1705,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         if dao_trimmed.is_empty() || recipient_trimmed.is_empty() {
             return Err("dao_name and recipient must not be empty".to_string());
         }
+        crate::policy::check_proposed_payment(&self.spend_policy, amount)?;
         let normalized_token = normalize_token(token_id).map(str::to_string);
         self.with_wallet(|handle| {
             self.check_wallet_ready_and_fee(handle)?;

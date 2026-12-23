@@ -235,6 +235,19 @@ pub fn check_spend_capability(policy: &SpendPolicy, token_id: Option<&str>) -> R
     Ok(())
 }
 
+/// A proposal asks a DAO treasury to pay `amount`. When a limit per transfer is
+/// set, the agent may not propose more than it may send.
+pub fn check_proposed_payment(policy: &SpendPolicy, amount: &str) -> Result<(), String> {
+    let atomic = parse_drk_amount_atomic(amount)?;
+    if policy.max_send_atomic > 0 && atomic > policy.max_send_atomic {
+        return Err(format!(
+            "proposed amount {atomic} atomic exceeds configured max_send_atomic limit {}",
+            policy.max_send_atomic
+        ));
+    }
+    Ok(())
+}
+
 /// Enforce every safety and balance invariant before building or broadcasting a transfer.
 pub fn check_spend_allowed(
     policy: &SpendPolicy,
@@ -341,6 +354,19 @@ mod tests {
         assert_eq!(decode_tx_hash_hex(&valid).unwrap(), [0xab; 32]);
         assert!(decode_tx_hash_hex("ab").is_err());
         assert!(decode_tx_hash_hex(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn a_proposal_stays_within_the_transfer_limit_when_one_is_set() {
+        let mut policy = SpendPolicy {
+            allow_dao_write: true,
+            ..Default::default()
+        };
+        assert!(check_proposed_payment(&policy, "500").is_ok());
+        assert!(check_proposed_payment(&policy, "0").is_err());
+        policy.max_send_atomic = 100_000_000;
+        assert!(check_proposed_payment(&policy, "1").is_ok());
+        assert!(check_proposed_payment(&policy, "1.00000001").is_err());
     }
 
     #[test]

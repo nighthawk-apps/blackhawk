@@ -23,6 +23,7 @@
 - `dao_treasury` says "No key to see the treasury" to a member whose DAO file has no notes key, such as a voter. It said "0 DRK", as if the treasury were empty. Apps must translate this sentence.
 - In strict UnifOMR mode every member with the notes key finds payments into the DAO's treasury. The clue was made for the paying wallet only. A payment from a member without the notes key still carries no clue: registering the DAO's key on the server would show it who shares that key.
 - In strict UnifOMR mode a member who gets the notes key later finds the treasury's earlier payments too. The scan now goes back to the block of the DAO, as trial decryption already did.
+- `blackhawk-mcp`: `--max-send-atomic` also limits a payment that the agent proposes to a DAO.
 - Importing a DAO file with fewer keys no longer removes the keys that the wallet already holds for that DAO.
 - `dao_treasury` counts only what the network has confirmed. A payment into the treasury showed as soon as it was sent, although the apps say that it shows once it is confirmed, and a payment that the network never took stayed there.
 - A silent Nym tunnel is replaced after about 11 seconds. Before, a tunnel that had worked within the last 30 seconds was kept, and requests kept failing on it.

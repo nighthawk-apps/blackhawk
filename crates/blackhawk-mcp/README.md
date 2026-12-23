@@ -115,7 +115,7 @@ The usual order of calls:
 | `Tor is still starting` | The first start with `--use-tor` takes up to two minutes. |
 | The server exits at startup with a wallet error | Only one server can open a wallet directory at a time. Close the other host. |
 
-`--max-send-atomic` limits **each** transfer, not the total. An agent can make several, so keep only what you can afford to lose in its wallet.
+`--max-send-atomic` limits **each** transfer, not the total. An agent can make several, so keep only what you can afford to lose in its wallet. When set, it also limits a payment the agent proposes to a DAO. It does not limit `darkfi_dao_exec`, which pays what the DAO voted for, or `darkfi_token_mint`, which spends no DRK but the fee.
 
 ---
 
