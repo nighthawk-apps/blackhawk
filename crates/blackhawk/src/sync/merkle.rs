@@ -641,7 +641,7 @@ pub(crate) async fn rewind_wallet_after_reorg(
     drk.wallet
         .exec_sql(
             &format!(
-                "UPDATE {coins_table} SET is_spent = 0, spent_height = NULL, spent_tx_hash = NULL WHERE spent_height > ?1"
+                "UPDATE {coins_table} SET is_spent = 0, spent_height = NULL, spent_tx_hash = '-' WHERE spent_height > ?1"
             ),
             vec![drk::walletdb::Value::from(i64::from(rollback_height))],
         )

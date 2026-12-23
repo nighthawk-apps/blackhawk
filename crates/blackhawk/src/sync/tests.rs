@@ -1713,6 +1713,55 @@ fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
     });
 }
 
+/// The rewind wrote a value that drk cannot read back, and the wallet could
+/// not load any coin from then on.
+#[test]
+fn a_reorg_that_undoes_a_payment_gives_the_coin_back() {
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{BaseBlind, FuncId, Keypair, ScalarBlind};
+    use darkfi_sdk::pasta::pallas;
+
+    with_test_wallet("reorg-spent", async |drk, _| {
+        let keys = Keypair::random(&mut rand::rngs::OsRng);
+        let note = MoneyNote {
+            value: 5,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::from(0),
+            coin_blind: BaseBlind::random(&mut rand::rngs::OsRng),
+            value_blind: ScalarBlind::random(&mut rand::rngs::OsRng),
+            token_blind: BaseBlind::random(&mut rand::rngs::OsRng),
+            memo: Vec::new(),
+        };
+        let coin = CoinAttributes {
+            public_key: keys.public,
+            value: note.value,
+            token_id: note.token_id,
+            spend_hook: note.spend_hook,
+            user_data: note.user_data,
+            blind: note.coin_blind,
+        }
+        .to_coin();
+        remember_own_output(&drk, 50, &coin, &note, &keys.secret)
+            .await
+            .unwrap();
+        let owned = drk.get_coins(false).await.unwrap().remove(0).0;
+        let nullifier = owned.nullifier();
+        let own = [(nullifier.to_bytes(), (coin.to_bytes(), owned.leaf_position))];
+        drk.mark_spent_coins(None, &own.into(), &[nullifier], &Some(90), "tx")
+            .await
+            .unwrap();
+        persist_scanned_height(&drk, 95).unwrap();
+        assert!(drk.get_coins(false).await.unwrap().is_empty());
+
+        rewind_wallet_after_reorg(&drk, None, 80).await.unwrap();
+        let coins = drk.get_coins(false).await.unwrap();
+        assert_eq!(coins.len(), 1);
+        assert_eq!((coins[0].2, coins[0].3), (false, None));
+    });
+}
+
 #[test]
 fn closing_a_wallet_empties_the_write_ahead_log() {
     with_test_wallet("checkpoint", async |drk, dir| {
