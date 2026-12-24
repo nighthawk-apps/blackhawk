@@ -3,6 +3,8 @@ use super::*;
 pub(super) struct TrialBatch {
     /// Last height covered from the start of this batch. `None` is a hole.
     reached: Option<u32>,
+    /// Block hashes the download named, also below the start of this batch.
+    named: std::collections::BTreeMap<u32, [u8; 32]>,
     window: PreparedOmrWindow,
 }
 
@@ -49,6 +51,7 @@ pub(super) async fn prepare_trial_batch(
         .into_iter()
         .filter(|(height, _)| *height >= start && *height <= end)
         .collect();
+    let named = hashes_named_by(&rows);
     let blocks = trial_blocks_from_bodies(rows, start, end)?;
     let reached = Some(end);
     let scan_end = end;
@@ -85,6 +88,7 @@ pub(super) async fn prepare_trial_batch(
     };
     Ok(TrialBatch {
         reached,
+        named,
         window: PreparedOmrWindow {
             scan_start: start,
             scan_end,
@@ -176,11 +180,24 @@ pub(super) async fn trial_decrypt_range(
                 Some(cursor - 1)
             });
         };
+        // The padded download also names the blocks before this batch. Another
+        // hash there means the blocks scanned so far are not on the chain: stop
+        // before adding to them, and let the next cycle roll back.
+        if chain_was_replaced(
+            &sync_engine.recent_accepted_blocks(),
+            &prepared.named,
+            batch_start,
+        ) {
+            tracing::warn!(target: "wallet-sync", "the chain below the scanned height was replaced");
+            sync_engine.flag_reorg();
+            sync_engine.request_sync();
+            return Ok(cursor.checked_sub(1).filter(|_| cursor > start));
+        }
         let next_start = batch_end.saturating_add(1);
         let apply_fut = async {
             let wallet = drk.write().await;
             apply_omr_sparse_window(&wallet, &prepared.window).await?;
-            record_window_accepted_block(sync_engine, &prepared.window.blocks);
+            accept_window(&wallet, sync_engine, &prepared.window)?;
             Ok::<(), String>(())
         };
         if reached == batch_end && next_start <= end {
@@ -256,7 +273,7 @@ pub(super) async fn try_trial_decryption_sync(
             target: "wallet-sync",
             "scanning again from {scanned} for payments the wallet could not see before"
         );
-        sync_engine.clear_last_accepted_block();
+        sync_engine.forget_accepted_blocks_above(scanned);
     }
     sync_engine.set_scanned_height(scanned);
 

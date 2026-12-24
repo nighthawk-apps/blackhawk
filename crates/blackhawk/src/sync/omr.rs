@@ -846,7 +846,7 @@ pub(super) async fn try_omr_sync(
                 target: "wallet-sync",
                 "scanning again from {scanned} for payments to a key the wallet got later"
             );
-            sync_engine.clear_last_accepted_block();
+            sync_engine.forget_accepted_blocks_above(scanned);
         }
         let birthday = first_payment_height(&wallet, sync_engine.birthday_height()).await;
         let default_secret = wallet
@@ -1044,7 +1044,7 @@ pub(super) async fn try_omr_sync(
                 let wallet = drk.write().await;
                 apply_omr_sparse_window(&wallet, &window).await?;
                 sync_engine.set_scanned_height(window.scan_end);
-                record_window_accepted_block(sync_engine, &window.blocks);
+                accept_window(&wallet, sync_engine, &window)?;
                 Ok::<(), String>(())
             };
             let prefetch_fut = prepare_omr_window(
@@ -1069,11 +1069,19 @@ pub(super) async fn try_omr_sync(
             let wallet = drk.write().await;
             apply_omr_sparse_window(&wallet, &window).await?;
             sync_engine.set_scanned_height(window.scan_end);
-            record_window_accepted_block(sync_engine, &window.blocks);
+            accept_window(&wallet, sync_engine, &window)?;
         }
         cursor = next_cursor;
     }
 
+    let reached = sync_engine.scanned_height();
+    if let Err(e) = anchor_passed_snapshot(drk, sync_engine, client, scanned, reached).await {
+        tracing::debug!(
+            target: "wallet-sync",
+            "snapshot height not anchored: {}",
+            redact_sync_error(&e)
+        );
+    }
     Ok(())
 }
 
@@ -1253,7 +1261,8 @@ pub(super) fn own_fee_transaction(own_outputs: &OwnOutputs) -> Option<String> {
 
 pub(super) async fn confirm_tx_history_row(drk: &drk::Drk, tx_hash: &str, height: u32) {
     let query = "UPDATE transactions_history SET status = 'Confirmed', block_height = ?1 \
-                 WHERE transaction_hash = ?2 AND status IN ('Broadcasted', 'PendingBroadcast');";
+                 WHERE transaction_hash = ?2 \
+                 AND status IN ('Broadcasted', 'PendingBroadcast', 'Reverted', 'Failed');";
     if let Err(e) = drk
         .wallet
         .exec_sql(
@@ -1432,7 +1441,14 @@ pub(super) async fn apply_omr_sparse_window(
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, status, _)| status == "Broadcasted" || status == "PendingBroadcast")
+        // "Reverted" too: after a reorg, another block can hold the transaction.
+        // A lost send can still land as well.
+        .filter(|(_, status, _)| {
+            matches!(
+                status.as_str(),
+                "Broadcasted" | "PendingBroadcast" | "Reverted" | LOST_SEND
+            )
+        })
         .map(|(h, _, _)| h)
         .collect();
 

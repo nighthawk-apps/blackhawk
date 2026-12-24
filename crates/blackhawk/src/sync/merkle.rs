@@ -721,6 +721,7 @@ pub(crate) async fn rewind_wallet_after_reorg(
     // get_last_scanned_block reads the highest key, so drop the stale tail first.
     remove_scanned_blocks_above(&drk.cache.scanned_blocks, scan_height)?;
     persist_scanned_height(drk, scan_height)?;
+    save_block_anchors(drk, &load_block_anchors(drk, scan_height))?;
     if trial_scan_height(drk).is_some_and(|height| height > scan_height) {
         set_trial_scan_height(drk, scan_height)?;
     }

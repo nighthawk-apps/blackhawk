@@ -1560,7 +1560,7 @@ fn precompute_omr_window_hits_includes_extra_mint_heights_when_matching_empty() 
 }
 
 /// Runs `check` on a new empty wallet in its own directory.
-fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
+pub(super) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
     let dir = std::env::temp_dir().join(format!(
         "nh-{name}-{}-{}",
         std::process::id(),
@@ -1946,4 +1946,339 @@ fn a_sync_request_ends_the_retry_pause() {
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert!(!engine.take_sync_request(), "one request, one extra cycle");
+}
+
+/// A coin of `value` paid to `keys`, with a call that a transaction can carry.
+pub(super) fn payment_to(
+    keys: &darkfi_sdk::crypto::Keypair,
+    value: u64,
+) -> (
+    darkfi_money_contract::client::MoneyNote,
+    darkfi_money_contract::model::Coin,
+) {
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{BaseBlind, FuncId, ScalarBlind};
+    use darkfi_sdk::pasta::pallas;
+
+    let mut rng = rand::rngs::OsRng;
+    let note = darkfi_money_contract::client::MoneyNote {
+        value,
+        token_id: *DARK_TOKEN_ID,
+        spend_hook: FuncId::none(),
+        user_data: pallas::Base::from(0),
+        coin_blind: BaseBlind::random(&mut rng),
+        value_blind: ScalarBlind::random(&mut rng),
+        token_blind: BaseBlind::random(&mut rng),
+        memo: Vec::new(),
+    };
+    let coin = CoinAttributes {
+        public_key: keys.public,
+        value,
+        token_id: note.token_id,
+        spend_hook: note.spend_hook,
+        user_data: note.user_data,
+        blind: note.coin_blind,
+    }
+    .to_coin();
+    (note, coin)
+}
+
+/// A wallet with one coin of 9 that a send reserved, and the change of 4 that
+/// the wallet noted for that send. Returns the hash of the send.
+pub(super) async fn reserve_for_send(drk: &drk::Drk) -> String {
+    use darkfi_money_contract::{
+        model::{Input, MoneyTransferParamsV1, Output},
+        MoneyFunction,
+    };
+    use darkfi_sdk::crypto::{
+        contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, Keypair, MerkleNode,
+    };
+    use darkfi_sdk::{dark_tree::DarkLeaf, pasta::pallas, ContractCall};
+
+    let mut rng = rand::rngs::OsRng;
+    let keys = Keypair::random(&mut rng);
+    drk.import_money_secrets(vec![keys.secret], &mut Vec::new())
+        .await
+        .unwrap();
+    let (note, coin) = payment_to(&keys, 9);
+    remember_own_output(drk, 50, &coin, &note, &keys.secret)
+        .await
+        .unwrap();
+    let nullifier = drk.get_coins(false).await.unwrap()[0].0.nullifier();
+
+    let (change, change_coin) = payment_to(&keys, 4);
+    let (commit, token) = (pallas::Point::default(), pallas::Base::from(0));
+    let params = MoneyTransferParamsV1 {
+        inputs: vec![Input {
+            value_commit: commit,
+            token_commit: token,
+            nullifier,
+            merkle_root: MerkleNode::from(pallas::Base::from(1)),
+            user_data_enc: pallas::Base::from(0),
+            signature_public: keys.public,
+            tx_local: false,
+        }],
+        outputs: vec![Output {
+            value_commit: commit,
+            token_commit: token,
+            coin: change_coin,
+            note: AeadEncryptedNote::encrypt(&change, &keys.public, &mut rng).unwrap(),
+            tx_local: false,
+        }],
+    };
+    let mut data = vec![MoneyFunction::TransferV1 as u8];
+    data.extend(darkfi_serial::serialize(&params));
+    let call = ContractCall {
+        contract_id: *MONEY_CONTRACT_ID,
+        data,
+    };
+    let tx = darkfi::tx::Transaction {
+        calls: vec![DarkLeaf {
+            data: call,
+            parent_index: None,
+            children_indexes: vec![],
+        }],
+        ..Default::default()
+    };
+    crate::transactions::PendingBroadcast::reserve(drk, &tx)
+        .await
+        .unwrap();
+    drk.put_tx_history_record(&tx, "PendingBroadcast", None)
+        .await
+        .unwrap();
+    remember_own_outputs_from_tx(drk, &tx).await.unwrap();
+    tx.hash().to_string()
+}
+
+/// Values of the coins the wallet would spend.
+pub(super) async fn spendable(drk: &DrkPtr) -> Vec<u64> {
+    let coins = drk.read().await.get_coins(false).await.unwrap();
+    coins.iter().map(|row| row.0.note.value).collect()
+}
+
+/// A send whose answer was lost kept its coins reserved for good when the
+/// transaction never reached the chain.
+#[test]
+fn a_send_that_never_lands_gives_its_coins_back() {
+    with_test_wallet("lost-send", async |drk, _| {
+        let tx_hash = reserve_for_send(&drk).await;
+        let drk: DrkPtr = std::sync::Arc::new(smol::lock::RwLock::new(drk));
+        assert_eq!(
+            spendable(&drk).await,
+            [4],
+            "the change was noted, the input is held"
+        );
+        let check = async |tip: u32, answer: Result<bool, String>| {
+            let answer = &answer;
+            reservations::release_lost_sends(&drk, tip, async |_| answer.clone()).await
+        };
+
+        // Absent at once is normal: an unconfirmed block may hold it.
+        assert_eq!(check(100, Ok(false)).await, Ok(0));
+        assert_eq!(check(109, Ok(false)).await, Ok(0));
+        assert_eq!(check(110, Ok(false)).await, Ok(0));
+        assert_eq!(check(129, Ok(false)).await, Ok(0));
+        // No answer proves nothing.
+        assert_eq!(check(130, Err("timed out".into())).await, Ok(0));
+        assert_eq!(spendable(&drk).await, [4]);
+
+        assert_eq!(check(131, Ok(false)).await, Ok(1));
+        assert_eq!(
+            spendable(&drk).await,
+            [9],
+            "the input is back, its change is gone"
+        );
+        let history = drk.read().await.get_txs_history().await.unwrap();
+        assert_eq!(history, [(tx_hash, "Failed".to_string(), None)]);
+        assert_eq!(check(200, Ok(false)).await, Ok(0));
+    });
+}
+
+#[test]
+fn a_send_the_server_still_has_keeps_its_coins() {
+    with_test_wallet("pending-send", async |drk, _| {
+        reserve_for_send(&drk).await;
+        let drk: DrkPtr = std::sync::Arc::new(smol::lock::RwLock::new(drk));
+        let check = async |tip: u32, known: bool| {
+            reservations::release_lost_sends(&drk, tip, async |_| Ok(known)).await
+        };
+        assert_eq!(check(100, true).await, Ok(0));
+        assert_eq!(check(110, false).await, Ok(0));
+        // It was seen again, so the wait starts over.
+        assert_eq!(check(130, true).await, Ok(0));
+        assert_eq!(check(140, false).await, Ok(0));
+        assert_eq!(check(159, false).await, Ok(0));
+        assert_eq!(spendable(&drk).await, [4]);
+        // A reset chain restarts the wait instead of holding the coins until
+        // the new chain is as long as the old one.
+        assert_eq!(check(20, false).await, Ok(0));
+        assert_eq!(check(30, false).await, Ok(0));
+        assert_eq!(check(50, false).await, Ok(1));
+        assert_eq!(spendable(&drk).await, [9]);
+    });
+}
+
+fn body_row(
+    height: u32,
+    hash: u8,
+    prev_hash: u8,
+) -> crate::lightwallet_client::CompactOutputBodyDto {
+    crate::lightwallet_client::CompactOutputBodyDto {
+        height,
+        hash: vec![hash; 32],
+        prev_hash: vec![prev_hash; 32],
+        coin: Vec::new(),
+        encrypted_note: Vec::new(),
+        omr_clue: Vec::new(),
+        omr_metadata_enc: Vec::new(),
+        tx_hash: Vec::new(),
+        func_code: 0,
+        timestamp: 0,
+    }
+}
+
+/// The wallet compared hashes only at the tip height, so a replacement chain
+/// that was already longer went unnoticed.
+#[test]
+fn a_longer_replacement_chain_is_noticed() {
+    let anchors = [(99, [9; 32]), (100, [10; 32])];
+    let same = hashes_named_by(&[body_row(100, 10, 9), body_row(101, 11, 10)]);
+    assert!(!chain_was_replaced(&anchors, &same, 101));
+    let other = hashes_named_by(&[body_row(100, 77, 9), body_row(101, 78, 77)]);
+    assert!(chain_was_replaced(&anchors, &other, 101));
+    // At the edge of a padded bucket only the parent hash names block 100.
+    let edge = hashes_named_by(&[body_row(101, 78, 77)]);
+    assert!(chain_was_replaced(&anchors, &edge, 101));
+    // A block the wallet is about to scan again is no contradiction.
+    assert!(!chain_was_replaced(&anchors, &other, 100));
+}
+
+#[test]
+fn a_reorg_during_a_restart_is_noticed() {
+    with_test_wallet("reorg-restart", async |drk, _| {
+        persist_scanned_height(&drk, 100).unwrap();
+        save_block_anchors(&drk, &[(99, [9; 32]), (100, [10; 32])]).unwrap();
+
+        // A new engine, as after a restart. The tip is at the scanned height.
+        let engine = SyncEngine::new("http://127.0.0.1:9067".into());
+        assert!(
+            !engine.update_chain_tip_hash(100, &[77; 32]),
+            "nothing to compare with"
+        );
+        let engine = SyncEngine::new("http://127.0.0.1:9067".into());
+        engine.restore_accepted_blocks(load_block_anchors(&drk, 100));
+        assert!(engine.update_chain_tip_hash(100, &[77; 32]));
+
+        // Rolling back keeps the anchors below, also on disk.
+        rewind_wallet_after_reorg(&drk, None, 99).await.unwrap();
+        engine.rewind_to_height(99);
+        assert_eq!(engine.recent_accepted_blocks(), [(99, [9; 32])]);
+        assert_eq!(load_block_anchors(&drk, u32::MAX), [(99, [9; 32])]);
+    });
+}
+
+#[test]
+fn a_rollback_goes_to_the_newest_block_still_on_the_chain() {
+    let anchors = [(98, [8; 32]), (99, [9; 32]), (100, [10; 32])];
+    let served = |good: u32| {
+        move |height: u32| {
+            let hash = if height <= good {
+                height as u8 - 90
+            } else {
+                77
+            };
+            std::future::ready(Ok(vec![hash; 32]))
+        }
+    };
+    smol::block_on(async {
+        let newest = newest_anchor_on_chain(&anchors, 100, 120, 94, served(99)).await;
+        assert_eq!(newest, Ok(99));
+        // Every anchor is gone: the old guess of 94 could still be above the fork.
+        let newest = newest_anchor_on_chain(&anchors, 100, 120, 94, served(1)).await;
+        assert_eq!(newest, Ok(0));
+        let newest = newest_anchor_on_chain(&[], 100, 120, 94, served(1)).await;
+        assert_eq!(newest, Ok(94));
+        let missing = async |_| Err("GetBlock RPC: Block not found at height 1".to_string());
+        assert_eq!(
+            newest_anchor_on_chain(&anchors, 100, 120, 94, missing).await,
+            Ok(0)
+        );
+        let offline = async |_| Err("GetBlock RPC: transport error".to_string());
+        assert!(newest_anchor_on_chain(&anchors, 100, 120, 94, offline)
+            .await
+            .is_err());
+    });
+}
+
+struct FakeChain {
+    tip: u32,
+    /// Blocks from this height on were replaced.
+    fork: u32,
+    asked: std::sync::Mutex<Vec<Vec<u32>>>,
+}
+
+impl FakeChain {
+    fn hash(&self, height: u32) -> Vec<u8> {
+        vec![if height >= self.fork { 0xFF } else { 1 }; 32]
+    }
+}
+
+impl continuity::ChainProbe for FakeChain {
+    async fn tip(&self) -> Result<crate::lightwallet_client::ChainTipNotice, String> {
+        Ok(crate::lightwallet_client::ChainTipNotice {
+            height: self.tip,
+            hash: self.hash(self.tip),
+            prev_hash: self.hash(self.tip - 1),
+            timestamp: 0,
+        })
+    }
+
+    async fn hashes(&self, heights: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        self.asked.lock().unwrap().push(heights.to_vec());
+        Ok(heights.iter().map(|h| (*h, self.hash(*h))).collect())
+    }
+
+    async fn snapshot_hash(&self, height: u32) -> Result<Vec<u8>, String> {
+        self.asked.lock().unwrap().push(vec![height]);
+        Ok(self.hash(height))
+    }
+}
+
+#[test]
+fn strict_unifomr_notices_a_replaced_chain_without_naming_its_cursor() {
+    let anchors = [(2048, [1; 32]), (2100, [1; 32])];
+    let check = |tip: u32, fork: u32| {
+        let chain = FakeChain {
+            tip,
+            fork,
+            asked: Default::default(),
+        };
+        let replaced = smol::block_on(strict_chain_was_replaced(&chain, &anchors, tip)).unwrap();
+        (replaced, chain.asked.into_inner().unwrap())
+    };
+    assert_eq!(check(2101, 2101), (false, vec![]));
+    assert_eq!(check(2101, 2100), (true, vec![]));
+    // The heights follow from the tip, not from the 2100 the wallet scanned.
+    let near: Vec<u32> = (2078..=2110).collect();
+    assert_eq!(check(2110, 2101), (false, vec![near.clone()]));
+    assert_eq!(check(2110, 2100), (true, vec![near]));
+    // Far behind: only the public snapshot height.
+    assert_eq!(check(9000, 2040), (true, vec![vec![2048]]));
+    assert_eq!(check(9000, 2050), (false, vec![vec![2048]]));
+}
+
+#[test]
+fn old_anchors_thin_out_to_the_snapshot_heights() {
+    let engine = SyncEngine::new("http://127.0.0.1:9067".into());
+    for height in 1000..=2100u32 {
+        engine.record_accepted_block(height, &[1; 32]);
+    }
+    let heights: Vec<u32> = engine
+        .recent_accepted_blocks()
+        .iter()
+        .map(|a| a.0)
+        .collect();
+    let mut expected = vec![1024, 2048];
+    expected.extend(2069..=2100);
+    assert_eq!(heights, expected);
 }

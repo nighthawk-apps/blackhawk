@@ -1,0 +1,3 @@
+- Coins of a send that never reaches a block are spendable again. When the answer to `SendTransaction` was lost, they stayed reserved for good. The wallet now asks lightwalletd about such a send after 10 blocks. It gives the coins back, removes the change it had noted, and marks the payment `Failed` once the transaction has been unknown for 20 more blocks.
+- A payment marked `Failed` or `Reverted` becomes `Confirmed` when a later block holds it.
+- The error of a send that may still go through now says so, and asks to check the history before sending again.

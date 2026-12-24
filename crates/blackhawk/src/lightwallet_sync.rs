@@ -249,10 +249,8 @@ pub struct SyncEngine {
     pub reorg_callback: std::sync::Mutex<Option<std::sync::Arc<dyn crate::ReorgEventCallback>>>,
     /// Wallet birthday height (never trial-decrypt below this).
     birthday_height: std::sync::atomic::AtomicU32,
-    /// Last compact block (height, hash) accepted after parent-hash chaining (R2).
-    /// Last block accepted by sync (height, 32-byte hash) for fork/reorg checks.
-    last_accepted_block: std::sync::Mutex<Option<(u32, [u8; 32])>>,
-    /// Recent accepted blocks (up to 32) for exact fork discovery on reorg.
+    /// Blocks accepted by sync (height, 32-byte hash), ascending, for reorg
+    /// detection and exact fork discovery. See [`retain_block_anchors`].
     accepted_blocks: std::sync::Mutex<Vec<(u32, [u8; 32])>>,
     /// Last verified lightwalletd `chain_name` (S3). Survives in-process until reset.
     verified_chain_name: std::sync::Mutex<Option<String>>,
@@ -281,6 +279,30 @@ const DEFAULT_MAX_OMR_FAILURES: u32 = 5;
 /// Maximum backoff cycles (2^MAX_BACKOFF_EXPONENT = 64 cycles).
 const MAX_BACKOFF_EXPONENT: u32 = 6;
 
+/// Accepted blocks kept without gaps, so a short reorg is rolled back exactly.
+const RECENT_BLOCK_ANCHORS: usize = 32;
+
+/// Heights kept for longer, so a deep reorg does not have to go back to the
+/// start. lightwalletd keeps a Merkle snapshot at the same heights.
+pub(crate) const BLOCK_ANCHOR_STRIDE: u32 = 1024;
+
+/// Cap on all kept anchors.
+const MAX_BLOCK_ANCHORS: usize = 128;
+
+/// Drop the anchors that are neither recent nor on [`BLOCK_ANCHOR_STRIDE`].
+/// `blocks` is ascending by height.
+fn retain_block_anchors(blocks: &mut Vec<(u32, [u8; 32])>) {
+    let recent = blocks.len().saturating_sub(RECENT_BLOCK_ANCHORS);
+    let mut index = 0;
+    blocks.retain(|(height, _)| {
+        let keep = index >= recent || height % BLOCK_ANCHOR_STRIDE == 0;
+        index += 1;
+        keep
+    });
+    let excess = blocks.len().saturating_sub(MAX_BLOCK_ANCHORS);
+    blocks.drain(..excess);
+}
+
 impl SyncEngine {
     /// Create a new sync engine targeting the given lightwallet server.
     pub fn new(server_endpoint: String) -> Self {
@@ -305,7 +327,6 @@ impl SyncEngine {
             last_tip_update: std::sync::atomic::AtomicU64::new(0),
             reorg_callback: std::sync::Mutex::new(None),
             birthday_height: std::sync::atomic::AtomicU32::new(0),
-            last_accepted_block: std::sync::Mutex::new(None),
             accepted_blocks: std::sync::Mutex::new(Vec::new()),
             verified_chain_name: std::sync::Mutex::new(None),
             data_dir: std::sync::Mutex::new(None),
@@ -352,7 +373,6 @@ impl SyncEngine {
             last_tip_update: std::sync::atomic::AtomicU64::new(0),
             reorg_callback: std::sync::Mutex::new(None),
             birthday_height: std::sync::atomic::AtomicU32::new(0),
-            last_accepted_block: std::sync::Mutex::new(None),
             accepted_blocks: std::sync::Mutex::new(Vec::new()),
             verified_chain_name: std::sync::Mutex::new(None),
             data_dir: std::sync::Mutex::new(None),
@@ -456,10 +476,7 @@ impl SyncEngine {
     }
 
     pub fn last_accepted_block(&self) -> Option<(u32, [u8; 32])> {
-        *self
-            .last_accepted_block
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.recent_accepted_blocks().last().copied()
     }
 
     pub fn recent_accepted_blocks(&self) -> Vec<(u32, [u8; 32])> {
@@ -469,35 +486,63 @@ impl SyncEngine {
             .clone()
     }
 
-    pub fn record_accepted_block(&self, height: u32, hash: &[u8]) {
-        if hash.len() != 32 {
-            return;
-        }
-        let mut h = [0u8; 32];
-        h.copy_from_slice(hash);
+    /// Replace the accepted blocks with the ones the wallet saved, so a reorg
+    /// that happened while the app was closed is still found.
+    pub(crate) fn restore_accepted_blocks(&self, mut blocks: Vec<(u32, [u8; 32])>) {
+        blocks.sort_by_key(|(height, _)| *height);
+        blocks.dedup_by_key(|(height, _)| *height);
         *self
-            .last_accepted_block
+            .accepted_blocks
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((height, h));
-        let mut ring = self
+            .unwrap_or_else(|e| e.into_inner()) = blocks;
+    }
+
+    pub fn record_accepted_block(&self, height: u32, hash: &[u8]) {
+        let Ok(hash) = <[u8; 32]>::try_from(hash) else {
+            return;
+        };
+        let mut blocks = self
             .accepted_blocks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if ring.last().is_some_and(|(prev_h, _)| *prev_h >= height) {
-            ring.retain(|(existing_h, _)| *existing_h < height);
-        }
-        ring.push((height, h));
-        if ring.len() > 32 {
-            let excess = ring.len() - 32;
-            ring.drain(0..excess);
+        blocks.retain(|(existing, _)| *existing < height);
+        blocks.push((height, hash));
+        retain_block_anchors(&mut blocks);
+    }
+
+    /// Add a block that lies below the newest accepted one.
+    pub(crate) fn insert_accepted_block(&self, height: u32, hash: &[u8]) {
+        let Ok(hash) = <[u8; 32]>::try_from(hash) else {
+            return;
+        };
+        let mut blocks = self
+            .accepted_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(index) = blocks.binary_search_by_key(&height, |(existing, _)| *existing) {
+            blocks.insert(index, (height, hash));
+            retain_block_anchors(&mut blocks);
         }
     }
 
-    pub fn clear_last_accepted_block(&self) {
-        *self
-            .last_accepted_block
+    /// Forget accepted blocks above `height`. The ones below stay: they are
+    /// what a later check compares the chain with.
+    pub fn forget_accepted_blocks_above(&self, height: u32) {
+        self.accepted_blocks
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(existing, _)| *existing <= height);
+    }
+
+    /// Have the next sync cycle roll back to the last block still on the chain.
+    pub(crate) fn flag_reorg(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reorg_detected = true;
+    }
+
+    pub fn clear_last_accepted_block(&self) {
         self.accepted_blocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -689,13 +734,11 @@ impl SyncEngine {
 
         // Detect reorg case 3: server tip matches a previously accepted height
         // with a different block hash.
-        let accepted_mismatch = self
-            .last_accepted_block
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|(ah, ahash)| {
-                ah == height && !hash.is_empty() && ahash.as_slice() != hash
-            });
+        let accepted_mismatch = !hash.is_empty()
+            && self
+                .recent_accepted_blocks()
+                .iter()
+                .any(|(ah, ahash)| *ah == height && ahash.as_slice() != hash);
 
         let reorg_detected = same_height_reorg || tip_regression || accepted_mismatch;
 
@@ -962,7 +1005,7 @@ impl SyncEngine {
         state.status = LightSyncStatus::Syncing;
         state.refresh_messages();
         drop(state);
-        self.clear_last_accepted_block();
+        self.forget_accepted_blocks_above(target_height);
 
         tracing::info!(
             target: "sync-engine",

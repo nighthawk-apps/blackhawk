@@ -1,0 +1,328 @@
+//! Whole sync cycles against a lightwalletd on a real socket.
+
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::lightwallet_client::lightwallet_proto as proto;
+
+/// The chain the server serves. Every block has one output and a hash made of
+/// its height and the branch it is on.
+#[derive(Clone, Copy)]
+struct Chain {
+    tip: u32,
+    /// First height of the replacement branch.
+    fork: u32,
+}
+
+impl Chain {
+    fn hash(self, height: u32) -> Vec<u8> {
+        let mut hash = vec![u8::from(height >= self.fork) + 1; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        hash
+    }
+
+    fn coin(self, height: u32) -> Vec<u8> {
+        let mut coin = vec![0; 32];
+        coin[0] = u8::from(height >= self.fork) + 1;
+        coin[1..5].copy_from_slice(&height.to_le_bytes());
+        coin
+    }
+
+    fn body(self, height: u32) -> proto::CompactOutputBody {
+        proto::CompactOutputBody {
+            height,
+            hash: self.hash(height),
+            prev_hash: height.checked_sub(1).map_or(vec![0; 32], |h| self.hash(h)),
+            coin: self.coin(height),
+            encrypted_note: vec![5; 64],
+            tx_hash: self.coin(height),
+            func_code: 2,
+            timestamp: 1_766_000_000,
+            ..Default::default()
+        }
+    }
+}
+
+/// Answers any request with what `answer` makes of it.
+struct Respond<F>(F);
+
+impl<Q, A, F> tonic::server::UnaryService<Q> for Respond<F>
+where
+    F: FnMut(Q) -> Result<A, tonic::Status>,
+{
+    type Response = A;
+    type Future = std::future::Ready<Result<tonic::Response<A>, tonic::Status>>;
+
+    fn call(&mut self, request: tonic::Request<Q>) -> Self::Future {
+        std::future::ready((self.0)(request.into_inner()).map(tonic::Response::new))
+    }
+}
+
+impl<Q, A, F> tonic::server::ServerStreamingService<Q> for Respond<F>
+where
+    A: Send + 'static,
+    F: FnMut(Q) -> Vec<A>,
+{
+    type Response = A;
+    type ResponseStream = futures::stream::Iter<std::vec::IntoIter<Result<A, tonic::Status>>>;
+    type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, tonic::Status>>;
+
+    fn call(&mut self, request: tonic::Request<Q>) -> Self::Future {
+        let rows: Vec<_> = (self.0)(request.into_inner()).into_iter().map(Ok).collect();
+        std::future::ready(Ok(tonic::Response::new(futures::stream::iter(rows))))
+    }
+}
+
+#[derive(Clone)]
+struct Server(Arc<Mutex<Chain>>);
+
+impl tonic::server::NamedService for Server {
+    const NAME: &'static str = "darkfi.lightwallet.DarkFiLightWallet";
+}
+
+type HttpRequest = tonic::codegen::http::Request<tonic::body::Body>;
+type HttpResponse = tonic::codegen::http::Response<tonic::body::Body>;
+
+async fn unary<Q, A>(
+    request: HttpRequest,
+    answer: impl FnMut(Q) -> Result<A, tonic::Status>,
+) -> HttpResponse
+where
+    Q: prost::Message + Default + Send + 'static,
+    A: prost::Message + Send + 'static,
+{
+    tonic::server::Grpc::new(tonic_prost::ProstCodec::<A, Q>::default())
+        .unary(Respond(answer), request)
+        .await
+}
+
+async fn stream<Q, A>(request: HttpRequest, rows: impl FnMut(Q) -> Vec<A>) -> HttpResponse
+where
+    Q: prost::Message + Default + Send + 'static,
+    A: prost::Message + Send + 'static,
+{
+    tonic::server::Grpc::new(tonic_prost::ProstCodec::<A, Q>::default())
+        .server_streaming(Respond(rows), request)
+        .await
+}
+
+impl tower::Service<HttpRequest> for Server {
+    type Response = HttpResponse;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<HttpResponse, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: HttpRequest) -> Self::Future {
+        let chain = *self.0.lock().unwrap();
+        let heights = move |r: proto::BlockRange| r.start_height..=r.end_height.min(chain.tip);
+        let method = request.uri().path().rsplit('/').next().unwrap().to_string();
+        Box::pin(async move {
+            Ok(match method.as_str() {
+                "GetLightInfo" => {
+                    unary(request, move |_: proto::Empty| {
+                        Ok(proto::LightInfo {
+                            chain_name: "darkfi-testnet".into(),
+                            block_height: chain.tip,
+                            best_block_hash: chain.hash(chain.tip),
+                            proto_version: crate::lightwallet_client::CLIENT_PROTO_VERSION.into(),
+                            ..Default::default()
+                        })
+                    })
+                    .await
+                }
+                "GetChainTip" => {
+                    unary(request, move |_: proto::Empty| {
+                        let body = chain.body(chain.tip);
+                        Ok(proto::ChainTip {
+                            height: chain.tip,
+                            hash: body.hash,
+                            prev_hash: body.prev_hash,
+                            ..Default::default()
+                        })
+                    })
+                    .await
+                }
+                "GetBlock" => {
+                    unary(request, move |r: proto::BlockHeight| {
+                        let body = chain.body(r.height);
+                        Ok(proto::CompactBlock {
+                            height: r.height,
+                            hash: body.hash,
+                            prev_hash: body.prev_hash,
+                            timestamp: body.timestamp,
+                            ..Default::default()
+                        })
+                    })
+                    .await
+                }
+                "GetCompactOutputBodies" => {
+                    stream(request, move |r| {
+                        heights(r).map(|h| chain.body(h)).collect()
+                    })
+                    .await
+                }
+                "GetNoteCommitments" => {
+                    stream(request, move |r| {
+                        heights(r)
+                            .map(|height| proto::NoteCommitmentUpdate {
+                                height,
+                                coins: vec![chain.coin(height)],
+                            })
+                            .collect()
+                    })
+                    .await
+                }
+                "GetNullifiers" => {
+                    stream(request, move |r| {
+                        heights(r)
+                            .map(|height| proto::NullifierUpdate {
+                                height,
+                                nullifiers: Vec::new(),
+                            })
+                            .collect()
+                    })
+                    .await
+                }
+                "GetCompactDaoCalls" => {
+                    stream(request, |_: proto::BlockRange| {
+                        Vec::<proto::CompactDaoCall>::new()
+                    })
+                    .await
+                }
+                "GetCompactOutputsByFunc" => {
+                    stream(request, |_: proto::FuncBlockRange| {
+                        Vec::<proto::CompactOutputBody>::new()
+                    })
+                    .await
+                }
+                _ => {
+                    unary(request, |_: proto::Empty| {
+                        Err::<proto::Empty, _>(tonic::Status::not_found("not found"))
+                    })
+                    .await
+                }
+            })
+        })
+    }
+}
+
+/// Serve `chain` until the test ends.
+fn serve(chain: &Arc<Mutex<Chain>>) -> String {
+    let server = Server(Arc::clone(chain));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender.send(listener.local_addr().unwrap()).unwrap();
+            let incoming = async_stream::stream! {
+                loop {
+                    yield listener.accept().await.map(|(socket, _)| socket);
+                }
+            };
+            let _ = tonic::transport::Server::builder()
+                .add_service(server)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+    });
+    format!("http://{}", receiver.recv().unwrap())
+}
+
+async fn scanned(drk: &DrkPtr) -> u32 {
+    drk.read().await.get_last_scanned_block().unwrap().0
+}
+
+/// A coin that the wallet holds from block `height`.
+async fn hold_coin_from(drk: &DrkPtr, height: u32) {
+    let keys = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
+    let (note, coin) = tests::payment_to(&keys, 9);
+    let wallet = drk.read().await;
+    remember_own_output(&wallet, height, &coin, &note, &keys.secret)
+        .await
+        .unwrap();
+}
+
+/// Scan to block 50, then let blocks 41 and up be replaced by a longer branch.
+fn after_a_reorg(name: &str, restart: bool, new_tip: u32) {
+    tests::with_test_wallet(name, async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let url = serve(&chain);
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        let mut engine = SyncEngine::new(url.clone());
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        assert_eq!(scanned(&drk).await, 50);
+        hold_coin_from(&drk, 45).await;
+        hold_coin_from(&drk, 30).await;
+
+        *chain.lock().unwrap() = Chain {
+            tip: new_tip,
+            fork: 41,
+        };
+        if restart {
+            engine = SyncEngine::new(url);
+        }
+        for _ in 0..3 {
+            run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        }
+        assert_eq!(scanned(&drk).await, new_tip);
+        let wallet = drk.read().await;
+        let coins = wallet.get_coins(true).await.unwrap();
+        let heights: Vec<u32> = coins.iter().map(|row| row.1).collect();
+        assert_eq!(heights, [30], "the coin from the replaced block 45 is gone");
+        let anchors = load_block_anchors(&wallet, u32::MAX);
+        let served = Chain {
+            tip: new_tip,
+            fork: 41,
+        };
+        assert!(anchors.iter().all(|(h, hash)| served.hash(*h) == hash));
+    });
+}
+
+#[test]
+fn a_running_wallet_follows_a_longer_replacement_chain() {
+    after_a_reorg("cycle-longer", false, 60);
+}
+
+#[test]
+fn a_restarted_wallet_follows_a_longer_replacement_chain() {
+    after_a_reorg("cycle-restart", true, 60);
+}
+
+#[test]
+fn a_restarted_wallet_follows_a_replacement_chain_of_the_same_length() {
+    after_a_reorg("cycle-same", true, 50);
+}
+
+/// The sync cycle itself has to ask about a lost send, not only the function
+/// that does it.
+#[test]
+fn syncing_gives_back_the_coins_of_a_lost_send() {
+    tests::with_test_wallet("cycle-lost-send", async |drk, _| {
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let engine = SyncEngine::new(serve(&chain));
+        tests::reserve_for_send(&drk).await;
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        for (tip, spendable) in [(50, 4), (60, 4), (79, 4), (80, 9)] {
+            chain.lock().unwrap().tip = tip;
+            run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+            assert_eq!(scanned(&drk).await, tip);
+            assert_eq!(tests::spendable(&drk).await, [spendable], "at {tip}");
+        }
+    });
+}

@@ -274,16 +274,18 @@ where
             if is_merkle_root_not_found_err(&e) {
                 crate::sync::clear_spendable_merkle_flags(drk);
             }
-            if send_may_have_landed(&e) {
+            let landed = send_may_have_landed(&e);
+            if landed {
                 let _ = drk
                     .put_tx_history_record(tx, "PendingBroadcast", None)
                     .await;
             } else {
                 pending.release(drk).await;
             }
+            let advice = if landed { MAY_STILL_LAND } else { "" };
             return Err(format!(
                 "SendTransaction via lightwalletd failed ({e}). No darkfid fallback: \
-                 the UnifOMR clue hint was not stored."
+                 the UnifOMR clue hint was not stored.{advice}"
             ));
         }
     };
@@ -298,10 +300,15 @@ where
         .map_err(|e| {
             format!(
                 "Transaction {MEMPOOL_UNCONFIRMED} ({e}). \
-                 Inputs stay reserved as PendingBroadcast and are not spendable."
+                 Inputs stay reserved as PendingBroadcast and are not spendable.{MAY_STILL_LAND}"
             )
         })
 }
+
+/// Ends the error of a send that may still go through: the apps show it, and a
+/// second payment is the one thing the user must not do now.
+pub(crate) const MAY_STILL_LAND: &str =
+    " The payment may still go through. Check your history before you send it again.";
 
 /// Error text for a SendTransaction that succeeded but returned a hash other than
 /// the transaction's own: it may still be mined.
@@ -760,7 +767,11 @@ pub(crate) fn is_outgoing_transaction(
     has_sent_scheme: bool,
 ) -> bool {
     net_atomic < 0
-        || (net_atomic == 0 && (status == "Broadcasted" || has_recipient || has_sent_scheme))
+        || (net_atomic == 0
+            && (status == "Broadcasted"
+                || status == crate::sync::LOST_SEND
+                || has_recipient
+                || has_sent_scheme))
 }
 
 /// Decode the actual `u64` little-endian fee embedded in `MoneyFunction::FeeV1`
@@ -1090,6 +1101,7 @@ mod tests {
 
         // Net zero but has recipient or sent scheme or broadcasted pending.
         assert!(is_outgoing_transaction(0, "Broadcasted", false, false));
+        assert!(is_outgoing_transaction(0, "Failed", false, false));
         assert!(is_outgoing_transaction(0, "Confirmed", true, false));
         assert!(is_outgoing_transaction(0, "Confirmed", false, true));
 

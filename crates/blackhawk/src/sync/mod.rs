@@ -39,16 +39,22 @@ use smol::Executor;
 use crate::lightwallet_sync::{LightSyncStatus, LightSyncType, SyncEngine};
 use crate::DrkPtr;
 
+mod continuity;
+#[cfg(test)]
+mod cycle_tests;
 mod merkle;
 mod omr;
 mod pir_fetch;
+mod reservations;
 #[cfg(test)]
 mod tests;
 mod trial;
 
+use continuity::*;
 pub use merkle::*;
 pub use omr::*;
 use pir_fetch::*;
+pub(crate) use reservations::LOST_SEND;
 pub(crate) use trial::*;
 
 /// Apply a full darkfid [`BlockInfo`] through official `Drk::scan_block`.
@@ -653,20 +659,15 @@ pub(super) async fn discover_reorg_rollback_height(
     sync_engine: &SyncEngine,
     current_scanned: u32,
     confirmation_threshold: u32,
-) -> u32 {
-    let fallback = current_scanned.saturating_sub(confirmation_threshold);
-    let recent = sync_engine.recent_accepted_blocks();
-    for (height, expected_hash) in recent.into_iter().rev() {
-        if height > current_scanned {
-            continue;
-        }
-        if let Ok(block) = client.get_block(height).await {
-            if block.hash.as_slice() == expected_hash.as_slice() {
-                return height;
-            }
-        }
-    }
-    fallback
+) -> Result<u32, String> {
+    newest_anchor_on_chain(
+        &sync_engine.recent_accepted_blocks(),
+        current_scanned,
+        sync_engine.chain_tip(),
+        current_scanned.saturating_sub(confirmation_threshold),
+        async |height| client.get_block(height).await.map(|block| block.hash),
+    )
+    .await
 }
 
 pub(super) async fn try_lightwallet_sync(
@@ -717,6 +718,13 @@ pub(super) async fn try_lightwallet_sync(
     }
     sync_engine.set_proto_version_mismatch(false);
 
+    // The hashes the wallet saved, so a reorg from before this start is seen.
+    {
+        let wallet = drk.read().await;
+        let (scanned, _) = wallet.get_last_scanned_block().map_err(|e| e.to_string())?;
+        sync_engine.restore_accepted_blocks(load_block_anchors(&wallet, scanned));
+    }
+
     // Hash check must see the previous tip height. set_chain_tip() first makes
     // every new block look like a same-height hash change.
     if !server_info.best_block_hash.is_empty() {
@@ -744,6 +752,14 @@ pub(super) async fn try_lightwallet_sync(
         );
     }
 
+    if sync_engine.strict_omr_only() && !sync_engine.needs_reorg_recovery() {
+        let anchors = sync_engine.recent_accepted_blocks();
+        if strict_chain_was_replaced(&client, &anchors, sync_engine.chain_tip()).await? {
+            tracing::warn!(target: "wallet-sync", "the chain below the scanned height was replaced");
+            sync_engine.flag_reorg();
+        }
+    }
+
     // Discover exact fork height outside drk.write().await so RPCs never stall readers.
     let mut reorg_plan: Option<(u32, u32)> = None;
     if sync_engine.needs_reorg_recovery() {
@@ -764,7 +780,7 @@ pub(super) async fn try_lightwallet_sync(
             current_scanned,
             confirmation_threshold,
         )
-        .await;
+        .await?;
         reorg_plan = Some((current_scanned, rollback_height));
     }
 
@@ -897,6 +913,23 @@ pub(super) async fn try_lightwallet_sync(
     if sync_result.is_ok() {
         let guard = drk.read().await;
         publish_scan_status(sync_engine, &guard);
+    }
+
+    let tip = sync_engine.chain_tip();
+    if sync_result.is_ok()
+        && sync_type != LightSyncType::Idle
+        && !backend_syncing
+        && !sync_engine.needs_reorg_recovery()
+        && sync_engine.scanned_height() >= tip
+    {
+        let on_server = async |hash: [u8; 32]| Ok(client.get_transaction(&hash).await?.is_some());
+        if let Err(e) = reservations::release_lost_sends(drk, tip, on_server).await {
+            tracing::warn!(
+                target: "wallet-sync",
+                "coins of lost sends not released: {}",
+                redact_sync_error(&e)
+            );
+        }
     }
 
     // If sync succeeded and the tree and cursor are at the tip, warm ZkAS proving keys.
