@@ -1,6 +1,6 @@
 [package]
 name = "blackhawk"
-version = "0.4.10"
+version = "0.4.11"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT"
@@ -38,8 +38,8 @@ required-features = ["localnet"]
 [dependencies]
 # X25519MLKEM768 TLS and ML-KEM-768 DM keys, pure Rust (keeps F-Droid builds reproducible).
 blackhawk-pq = { path = "../blackhawk-pq" }
-blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.10" }
-blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.10" }
+blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.11" }
+blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.11" }
 
 drk = { path = "../../third_party/darkfi/bin/drk" }
 darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }

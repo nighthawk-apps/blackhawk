@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.11 (2026-12-24)
+
 ### Added
 
 - `DarkfiWalletHandle::sync_now` ends the wait before the next sync attempt, for a Refresh button. It is a Rust method, the UniFFI interface is unchanged.
@@ -13,6 +15,7 @@
 
 ### Fixed
 
+- A send that never landed on chain returns its coins after sync, and a reorg the wallet missed while it was closed is caught on the next open.
 - A restored or rescanned wallet shows its own payments as sent. Trial decryption learns which coins are spent, but not by which transaction, so the change of a payment came back as money received. The transaction whose fee change belongs to the wallet is now taken as the one that spent them. Two own payments in one block stay undecided. Existing wallets need a full rescan.
 - A burst of new blocks no longer stops the sync. The limit of 12 chain tip requests a minute returned an error, so the wallet showed a lost connection and waited up to five minutes, and DAO actions failed. Requests over the limit, now 30 a minute, wait their turn.
 - A Nym tunnel no longer goes silent after the first lost packet. The Nym library held back everything after a lost packet until 8 MiB of later data had arrived, so a wallet or chat over Nym stopped working after a few seconds to a minute, and creating a wallet over Nym often failed. `vendor/nym-sdk` passes the packets on as they arrive. Apps that build Blackhawk from source need the new `[patch."https://github.com/nymtech/nym.git"]` entry from `Cargo.toml`.
