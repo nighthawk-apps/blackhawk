@@ -29,7 +29,7 @@ pub(super) fn load_block_anchors(drk: &drk::Drk, scanned: u32) -> Vec<BlockAncho
     let Ok(Some(raw)) = tree.get(KEY_BLOCK_ANCHORS) else {
         return Vec::new();
     };
-    let (rows, _) = raw.as_slice().as_chunks::<ANCHOR_BYTES>();
+    let (rows, _) = raw.as_chunks::<ANCHOR_BYTES>();
     rows.iter()
         .filter_map(|row| {
             let (height, hash) = row.split_at(4);
