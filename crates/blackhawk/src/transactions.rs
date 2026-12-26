@@ -149,21 +149,12 @@ pub async fn prefetch_contract_zkas(
     contract_ids: &[&str],
 ) -> Result<(), String> {
     drk::rpc::set_zkas_lookup_fallback(Some(zkas_lookup_fallback));
-    let warmed = crate::zkas_cache::warm_zkas_cache(lwd, contract_ids).await?;
-    if warmed == 0 {
-        let missing = contract_ids.iter().any(|id| {
-            crate::zkas_cache::global_zkas_cache()
-                .entries_for_contract(id)
-                .is_empty()
-        });
-        if missing {
-            return Err(format!(
-                "LookupZkas returned no circuits for {}",
-                contract_ids.join(", ")
-            ));
-        }
+    crate::zkas_cache::warm_zkas_cache(lwd, contract_ids).await?;
+    let cache = crate::zkas_cache::global_zkas_cache();
+    if contract_ids.iter().all(|id| cache.is_complete(id)) {
+        return Ok(());
     }
-    Ok(())
+    Err("could not download the proof circuits from the server; check your connection and try again".into())
 }
 
 /// Conservative TransferV1+FeeV1 schedule used by estimate (no Halo2 / darkfid).

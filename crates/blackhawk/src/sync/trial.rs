@@ -263,10 +263,9 @@ pub(super) async fn try_trial_decryption_sync(
     }
     let ((scanned, went_back), birthday) = {
         let wallet = drk.write().await;
-        (
-            resume_trial_scan(&wallet)?,
-            first_payment_height(&wallet, sync_engine.birthday_height()).await,
-        )
+        let resumed = resume_trial_scan(&wallet)?;
+        let birthday = usable_birthday(&wallet, sync_engine, resumed.0)?;
+        (resumed, first_payment_height(&wallet, birthday).await)
     };
     if went_back {
         tracing::info!(

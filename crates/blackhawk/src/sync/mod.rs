@@ -723,6 +723,7 @@ pub(super) async fn try_lightwallet_sync(
         let wallet = drk.read().await;
         let (scanned, _) = wallet.get_last_scanned_block().map_err(|e| e.to_string())?;
         sync_engine.restore_accepted_blocks(load_block_anchors(&wallet, scanned));
+        sync_engine.set_scanned_height(scanned);
     }
 
     // Hash check must see the previous tip height. set_chain_tip() first makes
@@ -760,9 +761,34 @@ pub(super) async fn try_lightwallet_sync(
         }
     }
 
+    // A chain that was restarted while the app was closed is shorter than what
+    // the wallet has read, so no window is ever fetched that could show it.
+    if sync_engine.server_is_behind_wallet()
+        && !sync_engine.strict_omr_only()
+        && !sync_engine.needs_reorg_recovery()
+    {
+        let anchors = sync_engine.recent_accepted_blocks();
+        if newest_shared_anchor_differs(&anchors, sync_engine.chain_tip(), async |height| {
+            client.get_block(height).await.map(|block| block.hash)
+        })
+        .await?
+        {
+            tracing::warn!(target: "wallet-sync", "the chain below the scanned height was replaced");
+            sync_engine.flag_reorg();
+        }
+    }
+
     // Discover exact fork height outside drk.write().await so RPCs never stall readers.
     let mut reorg_plan: Option<(u32, u32)> = None;
-    if sync_engine.needs_reorg_recovery() {
+    let rescan = sync_engine.rescan_requested();
+    if rescan {
+        let (scanned, _) = drk
+            .read()
+            .await
+            .get_last_scanned_block()
+            .map_err(|e| e.to_string())?;
+        reorg_plan = Some((scanned, 0));
+    } else if sync_engine.needs_reorg_recovery() {
         let (current_scanned, network) = {
             let drk_guard = drk.read().await;
             let (scanned, _) = drk_guard
@@ -792,8 +818,8 @@ pub(super) async fn try_lightwallet_sync(
 
         tracing::warn!(
             target: "wallet-sync",
-            "Executing reorg recovery: rolling back from {} to {}",
-            current_scanned, rollback_height,
+            "Executing {}: rolling back from {} to {}",
+            if rescan { "rescan" } else { "reorg recovery" }, current_scanned, rollback_height,
         );
 
         let blocks_invalidated = current_scanned.saturating_sub(rollback_height);
@@ -803,17 +829,19 @@ pub(super) async fn try_lightwallet_sync(
         let txs_affected =
             rewind_wallet_after_reorg(&drk_guard, Some(&client), rollback_height).await?;
         sync_engine.rewind_to_height(rollback_height);
+        sync_engine.finish_rescan_request();
 
         tracing::info!(
             target: "wallet-sync",
-            "Reorg recovery complete. Wallet will re-scan from height {} ({} txs affected).",
+            "Rollback complete. Wallet will re-scan from height {} ({} txs affected).",
             rollback_height,
             txs_affected,
         );
 
         // Collect the event; fire the callback after dropping `drk_guard`
         // so Kotlin `onReorg` can re-enter `confirmed_balance` / `list_transactions`.
-        pending_reorg = Some(crate::ReorgEvent {
+        // A rescan was asked for, so there is no reorg to report.
+        pending_reorg = (!rescan).then(|| crate::ReorgEvent {
             detected_at_height: current_scanned,
             rewound_to: rollback_height,
             blocks_invalidated,

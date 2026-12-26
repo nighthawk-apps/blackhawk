@@ -186,6 +186,47 @@ pub(crate) fn rescan_from(drk: &drk::Drk, height: u32) -> Result<(), String> {
     Ok(())
 }
 
+const KEY_BIRTHDAY_DROPPED: &[u8] = b"birthday_dropped";
+
+/// The birthday to scan from.
+///
+/// A wallet that has to read blocks below its birthday, on a chain that has
+/// not reached the birthday, got it from a chain that was restarted. Skipping
+/// to it would pass every payment unseen, so it is dropped for good.
+pub(super) fn usable_birthday(
+    drk: &drk::Drk,
+    engine: &SyncEngine,
+    scanned: u32,
+) -> Result<u32, String> {
+    let birthday = engine.birthday_height();
+    if birthday == 0 {
+        return Ok(0);
+    }
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .map_err(|e| format!("open merkle meta: {e}"))?;
+    if tree
+        .get(KEY_BIRTHDAY_DROPPED)
+        .map_err(|e| format!("read birthday_dropped: {e}"))?
+        .is_some()
+    {
+        return Ok(0);
+    }
+    let tip = engine.chain_tip();
+    if birthday <= tip || scanned >= tip {
+        return Ok(birthday);
+    }
+    tree.insert(KEY_BIRTHDAY_DROPPED, &[1])
+        .map_err(|e| format!("set birthday_dropped: {e}"))?;
+    tracing::warn!(
+        target: "wallet-sync",
+        "wallet birthday {birthday} is above the chain tip {tip}; scanning from the start"
+    );
+    Ok(0)
+}
+
 /// First height that can hold a payment to this wallet: its birthday, or the
 /// block of the oldest DAO whose treasury it can read when that is earlier.
 pub(super) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> u32 {

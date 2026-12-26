@@ -1214,6 +1214,13 @@ impl DarkfiWalletHandle {
         self.sync_engine.request_sync();
     }
 
+    /// Read the chain again from the wallet birthday and rebuild balances and
+    /// history from it. The sync thread starts on it right after the window it
+    /// is scanning now.
+    pub fn rescan(&self) {
+        self.sync_engine.request_rescan();
+    }
+
     /// Enable or disable strict UnifOMR-only sync (no trial-decrypt fallback).
     pub fn set_strict_omr_only(&self, strict: bool) {
         self.sync_engine.set_strict_omr_only(strict);

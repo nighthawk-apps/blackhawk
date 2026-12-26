@@ -203,6 +203,23 @@ pub(super) async fn anchor_passed_snapshot(
     save_block_anchors(&wallet, &engine.recent_accepted_blocks())
 }
 
+/// Whether the server has another block at the newest anchor its chain reaches.
+/// Without such an anchor there is nothing to compare, so the answer is no.
+pub(super) async fn newest_shared_anchor_differs<F, Fut>(
+    anchors: &[BlockAnchor],
+    tip: u32,
+    mut served_hash: F,
+) -> Result<bool, String>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    match anchors.iter().rev().find(|(height, _)| *height <= tip) {
+        Some((height, hash)) => Ok(served_hash(*height).await?.as_slice() != hash.as_slice()),
+        None => Ok(false),
+    }
+}
+
 /// Height of the newest anchor that is still on the chain.
 ///
 /// `fallback` is used by a wallet without anchors. When it has some and none

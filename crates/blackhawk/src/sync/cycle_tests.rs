@@ -326,3 +326,112 @@ fn syncing_gives_back_the_coins_of_a_lost_send() {
         }
     });
 }
+
+/// A testnet that starts over is much shorter than what the wallet has read,
+/// so no window is fetched that could show the replaced blocks.
+#[test]
+fn a_restarted_wallet_follows_a_chain_that_started_over() {
+    tests::with_test_wallet("cycle-started-over", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let url = serve(&chain);
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        run_sync_cycle_fenced(&drk, &SyncEngine::new(url.clone()))
+            .await
+            .unwrap();
+        hold_coin_from(&drk, 45).await;
+
+        let served = Chain { tip: 25, fork: 1 };
+        *chain.lock().unwrap() = served;
+        let engine = SyncEngine::new(url);
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+
+        assert_eq!(engine.status(), LightSyncStatus::Synced);
+        assert_eq!(scanned(&drk).await, 25);
+        let wallet = drk.read().await;
+        assert!(wallet.get_coins(true).await.unwrap().is_empty());
+        let anchors = load_block_anchors(&wallet, u32::MAX);
+        assert!(anchors.iter().any(|(height, _)| *height == 25));
+        assert!(anchors.iter().all(|(h, hash)| served.hash(*h) == hash));
+    });
+}
+
+/// A wallet made before the testnet started over: nothing it knows is on the
+/// new chain. It must not claim to be synced, and Rescan must read every block.
+#[test]
+fn a_birthday_above_the_tip_is_reported_and_rescan_reads_the_whole_chain() {
+    const BIRTHDAY: u32 = 99_000;
+    tests::with_test_wallet("cycle-birthday", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        crate::birthday::seed_birthday_scan_cursor(&drk, BIRTHDAY)
+            .await
+            .unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 20,
+            fork: u32::MAX,
+        }));
+        let url = serve(&chain);
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        let engine = SyncEngine::new(url.clone());
+        engine.set_birthday_height(BIRTHDAY);
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        assert_eq!(engine.status(), LightSyncStatus::Scanning);
+        let message = engine.snapshot().status_message;
+        assert!(message.contains("server is at block 20"), "{message}");
+
+        engine.request_rescan();
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        assert_eq!(engine.status(), LightSyncStatus::Synced);
+        assert!(!engine.rescan_requested());
+
+        // The old birthday comes back with every start of the app.
+        chain.lock().unwrap().tip = 30;
+        let engine = SyncEngine::new(url);
+        engine.set_birthday_height(BIRTHDAY);
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        assert_eq!(engine.status(), LightSyncStatus::Synced);
+        let read: Vec<u32> = load_block_anchors(&*drk.read().await, u32::MAX)
+            .iter()
+            .map(|(height, _)| *height)
+            .collect();
+        assert_eq!(read, (0..=30).collect::<Vec<u32>>());
+    });
+}
+
+/// Rescan rebuilds from the chain, starts at the birthday and reports no reorg.
+#[test]
+fn a_rescan_starts_at_the_birthday() {
+    struct Reorgs(std::sync::atomic::AtomicU32);
+    impl crate::ReorgEventCallback for Reorgs {
+        fn on_reorg(&self, _: crate::ReorgEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    tests::with_test_wallet("cycle-rescan", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        let engine = SyncEngine::new(serve(&chain));
+        engine.set_birthday_height(30);
+        let reorgs = Arc::new(Reorgs(std::sync::atomic::AtomicU32::new(0)));
+        *engine.reorg_callback.lock().unwrap() = Some(reorgs.clone());
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        hold_coin_from(&drk, 45).await;
+
+        engine.request_rescan();
+        run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+        assert_eq!(engine.status(), LightSyncStatus::Synced);
+        assert_eq!(scanned(&drk).await, 50);
+        let wallet = drk.read().await;
+        assert!(wallet.get_coins(true).await.unwrap().is_empty());
+        let first = load_block_anchors(&wallet, u32::MAX)[0].0;
+        assert_eq!(first, 30);
+        assert_eq!(reorgs.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    });
+}

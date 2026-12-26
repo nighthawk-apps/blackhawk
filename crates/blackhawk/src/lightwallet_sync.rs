@@ -185,7 +185,14 @@ impl LightSyncState {
                 }
             }
             LightSyncStatus::Scanning => {
-                if self.chain_tip > 0 {
+                if self.chain_tip > 0 && self.scanned_height > self.chain_tip {
+                    format!(
+                        "This server is at block {}, but your wallet is at block {}. The server \
+                         may be catching up, or its chain was restarted. Wait, choose another \
+                         server, or use Rescan.",
+                        self.chain_tip, self.scanned_height
+                    )
+                } else if self.chain_tip > 0 {
                     format!(
                         "Scanning block {} of {} — send disabled until synced",
                         self.scanned_height, self.chain_tip
@@ -262,11 +269,18 @@ pub struct SyncEngine {
     stop: std::sync::atomic::AtomicBool,
     /// Set by [`Self::request_sync`] to end the pause between two cycles.
     sync_requested: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::request_rescan`]. The sync loop does the rewind itself:
+    /// done from another thread, a scan that is still running would write its
+    /// old position back and the rescan would silently not happen.
+    rescan_requested: std::sync::atomic::AtomicBool,
 }
 
 /// Threshold: a tip advance of >100 blocks between two GetLightInfo calls
 /// indicates the backend (darkfid) is still catching up.
 const BACKEND_CATCHUP_THRESHOLD: u32 = 100;
+
+/// Blocks a server may be behind the wallet before it is worth telling.
+const SERVER_LAG_TOLERANCE: u32 = 20;
 
 /// Threshold: after this many consecutive OMR failures, apply exponential
 /// backoff before retrying. Slightly raised (S14) so transient OMR blips
@@ -332,6 +346,7 @@ impl SyncEngine {
             data_dir: std::sync::Mutex::new(None),
             stop: std::sync::atomic::AtomicBool::new(false),
             sync_requested: std::sync::atomic::AtomicBool::new(false),
+            rescan_requested: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -349,6 +364,32 @@ impl SyncEngine {
     pub fn request_sync(&self) {
         self.sync_requested
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Scan the chain again from the wallet birthday, starting with the next cycle.
+    pub fn request_rescan(&self) {
+        self.rescan_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.request_sync();
+    }
+
+    pub(crate) fn rescan_requested(&self) -> bool {
+        self.rescan_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn finish_rescan_request(&self) {
+        self.rescan_requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the wallet has read further than this server's chain goes. The
+    /// server is still catching up, or its chain was restarted. A few blocks
+    /// are the normal difference between two servers.
+    pub fn server_is_behind_wallet(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.chain_tip > 0
+            && state.scanned_height > state.chain_tip.saturating_add(SERVER_LAG_TOLERANCE)
     }
 
     pub(crate) fn take_sync_request(&self) -> bool {
@@ -378,6 +419,7 @@ impl SyncEngine {
             data_dir: std::sync::Mutex::new(None),
             stop: std::sync::atomic::AtomicBool::new(false),
             sync_requested: std::sync::atomic::AtomicBool::new(false),
+            rescan_requested: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

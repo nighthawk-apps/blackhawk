@@ -8,7 +8,7 @@
 //! `cache_path/zkas_cache/` directory. Staleness is detected with SHA-256
 //! of the bincode bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -29,6 +29,9 @@ pub struct ZkasCacheEntry {
 pub struct ZkasCache {
     /// In-memory entries keyed by `(contract_id, namespace)`.
     memory: Arc<RwLock<HashMap<(String, String), ZkasCacheEntry>>>,
+    /// Contracts whose every circuit is stored. A warm-up can be dropped half
+    /// way (app closed, server changed), so "has entries" is not enough.
+    complete: Arc<RwLock<HashSet<String>>>,
     /// Optional explicit cache root (used by unit tests; defaults to `DISK_CACHE_DIR`).
     disk_dir: Option<PathBuf>,
 }
@@ -76,6 +79,12 @@ fn disk_namespaces_file(dir: &Path, contract_id: &str) -> PathBuf {
         "{}_namespaces.txt",
         sanitize_component(contract_id)
     ))
+}
+
+/// Lists the circuits the server returned, written once all are on disk.
+fn disk_complete_file(dir: &Path, contract_id: &str) -> PathBuf {
+    dir.join("zkas_cache")
+        .join(format!("{}_complete.txt", sanitize_component(contract_id)))
 }
 
 static DISK_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -206,6 +215,7 @@ impl ZkasCache {
     pub fn new() -> Self {
         Self {
             memory: Arc::new(RwLock::new(HashMap::new())),
+            complete: Arc::new(RwLock::new(HashSet::new())),
             disk_dir: None,
         }
     }
@@ -214,6 +224,7 @@ impl ZkasCache {
     pub fn with_disk_dir(dir: PathBuf) -> Self {
         Self {
             memory: Arc::new(RwLock::new(HashMap::new())),
+            complete: Arc::new(RwLock::new(HashSet::new())),
             disk_dir: Some(dir),
         }
     }
@@ -261,25 +272,31 @@ impl ZkasCache {
     }
 
     /// All cached `(namespace, bincode)` pairs for a contract (falling back to
-    /// `DISK_CACHE_DIR/zkas_cache/` and populating memory when memory is empty).
+    /// `DISK_CACHE_DIR/zkas_cache/` and populating memory with what it lacked).
     pub fn entries_for_contract(&self, contract_id: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
         if let Ok(guard) = self.memory.read() {
             let mem_entries: Vec<(String, Vec<u8>)> = guard
                 .iter()
                 .filter(|((cid, _), _)| cid == contract_id)
                 .map(|((_, ns), e)| (ns.clone(), e.bincode.clone()))
                 .collect();
-            if !mem_entries.is_empty() {
+            // `get` can load a single circuit, so a few entries in memory do
+            // not mean the others are not on disk.
+            if self.complete_in_memory(contract_id) || self.effective_disk_dir().is_none() {
                 return mem_entries;
             }
+            out = mem_entries;
         }
         let Some(dir) = self.effective_disk_dir() else {
-            return Vec::new();
+            return out;
         };
         let namespaces = discover_disk_namespaces(&dir, contract_id);
         let mut loaded = Vec::new();
-        let mut out = Vec::new();
         for ns in namespaces {
+            if out.iter().any(|(name, _)| *name == ns) {
+                continue;
+            }
             if let Some(entry) = load_entry_from(&dir, contract_id, &ns) {
                 out.push((entry.namespace.clone(), entry.bincode.clone()));
                 loaded.push(entry);
@@ -294,6 +311,43 @@ impl ZkasCache {
             }
         }
         out
+    }
+
+    fn complete_in_memory(&self, contract_id: &str) -> bool {
+        self.complete
+            .read()
+            .is_ok_and(|done| done.contains(contract_id))
+    }
+
+    /// Whether every circuit the server listed for this contract is stored.
+    pub fn is_complete(&self, contract_id: &str) -> bool {
+        if self.complete_in_memory(contract_id) {
+            return true;
+        }
+        let Some(listed) = self
+            .effective_disk_dir()
+            .and_then(|dir| std::fs::read_to_string(disk_complete_file(&dir, contract_id)).ok())
+        else {
+            return false;
+        };
+        let stored = self.entries_for_contract(contract_id);
+        let mut names = listed.lines().filter(|l| !l.is_empty()).peekable();
+        if names.peek().is_none() || !names.all(|n| stored.iter().any(|(name, _)| name == n)) {
+            return false;
+        }
+        if let Ok(mut done) = self.complete.write() {
+            done.insert(contract_id.to_string());
+        }
+        true
+    }
+
+    fn mark_complete(&self, contract_id: &str, namespaces: &[String]) {
+        if let Some(dir) = self.effective_disk_dir() {
+            let _ = std::fs::write(disk_complete_file(&dir, contract_id), namespaces.join("\n"));
+        }
+        if let Ok(mut done) = self.complete.write() {
+            done.insert(contract_id.to_string());
+        }
     }
 
     /// Insert or update a cache entry.
@@ -351,6 +405,9 @@ impl ZkasCache {
         if let Ok(mut guard) = self.memory.write() {
             guard.clear();
         }
+        if let Ok(mut done) = self.complete.write() {
+            done.clear();
+        }
     }
 }
 
@@ -381,8 +438,8 @@ fn compile_proving_key_bytes(bincode: &[u8]) -> Option<Vec<u8>> {
 /// Warm the zkas cache by fetching bincodes for known contract IDs.
 ///
 /// Called after sync reaches the chain tip. Runs at low priority.
-/// If bincodes are already cached (in memory or on disk), skips `LookupZkas`
-/// and avoids rewriting `.bin` files on every `Synced` cycle.
+/// Once every circuit of a contract is cached (in memory or on disk), skips
+/// `LookupZkas` and avoids rewriting `.bin` files on every `Synced` cycle.
 pub async fn warm_zkas_cache(
     client: &crate::lightwallet_client::LightwalletClient,
     contract_ids: &[&str],
@@ -406,61 +463,49 @@ where
     let mut warmed = 0u32;
 
     for contract_id in contract_ids {
-        let cached = cache.entries_for_contract(contract_id);
-        if !cached.is_empty() {
-            for (namespace, bincode) in cached {
-                let needs_pk = cache
-                    .get(contract_id, &namespace, None)
-                    .is_some_and(|e| e.proving_key.is_none());
-                if needs_pk {
-                    let bincode_clone = bincode.clone();
-                    if let Some(pk_bytes) =
-                        smol::unblock(move || compile_proving_key_bytes(&bincode_clone)).await
-                    {
-                        cache.set_proving_key(contract_id, &namespace, pk_bytes);
-                        warmed += 1;
-                    }
-                }
-            }
-            continue;
-        }
-
-        match fetch_zkas(contract_id).await {
-            Ok(bincodes) => {
-                for (namespace, bincode) in bincodes {
-                    let bincode_hash = sha256_hex(&bincode);
-                    if let Some(existing) = cache.get(contract_id, &namespace, Some(&bincode_hash))
-                    {
-                        if existing.proving_key.is_none() {
-                            let bincode_clone = bincode.clone();
-                            if let Some(pk_bytes) =
-                                smol::unblock(move || compile_proving_key_bytes(&bincode_clone))
-                                    .await
-                            {
-                                cache.set_proving_key(contract_id, &namespace, pk_bytes);
-                                warmed += 1;
-                            }
+        if !cache.is_complete(contract_id) {
+            match fetch_zkas(contract_id).await {
+                Ok(bincodes) if bincodes.is_empty() => {}
+                Ok(bincodes) => {
+                    // Store every circuit before compiling any key: compiling
+                    // takes seconds, and closing the app or changing servers
+                    // drops this future.
+                    let mut namespaces = Vec::with_capacity(bincodes.len());
+                    for (namespace, bincode) in bincodes {
+                        let hash = sha256_hex(&bincode);
+                        if cache.get(contract_id, &namespace, Some(&hash)).is_none() {
+                            cache.insert_bincode(contract_id, &namespace, bincode);
+                            warmed += 1;
                         }
-                        continue;
+                        namespaces.push(namespace);
                     }
-                    cache.insert_bincode(contract_id, &namespace, bincode.clone());
-                    if let Some(pk_bytes) =
-                        smol::unblock(move || compile_proving_key_bytes(&bincode)).await
-                    {
-                        cache.set_proving_key(contract_id, &namespace, pk_bytes);
-                    }
-                    warmed += 1;
+                    cache.mark_complete(contract_id, &namespaces);
                     tracing::info!(
                         target: "zkas-cache",
-                        "Cached bincode for {contract_id}/{namespace} (hash={bincode_hash})"
+                        "Cached {} circuits for {contract_id}",
+                        namespaces.len()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "zkas-cache",
+                        "LookupZkas failed for {contract_id}: {e}"
                     );
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    target: "zkas-cache",
-                    "LookupZkas failed for {contract_id}: {e}"
-                );
+        }
+
+        for (namespace, bincode) in cache.entries_for_contract(contract_id) {
+            let needs_pk = cache
+                .get(contract_id, &namespace, None)
+                .is_some_and(|e| e.proving_key.is_none());
+            if !needs_pk {
+                continue;
+            }
+            if let Some(pk_bytes) = smol::unblock(move || compile_proving_key_bytes(&bincode)).await
+            {
+                cache.set_proving_key(contract_id, &namespace, pk_bytes);
+                warmed += 1;
             }
         }
     }
@@ -567,6 +612,7 @@ mod tests {
             let seed = ZkasCache::with_disk_dir(dir.clone());
             seed.insert_bincode("cid_warm", "Fee_V1", b"fee_bin".to_vec());
             seed.set_proving_key("cid_warm", "Fee_V1", b"fee_pk".to_vec());
+            seed.mark_complete("cid_warm", &["Fee_V1".into()]);
         }
 
         let cold_cache = ZkasCache::with_disk_dir(dir.clone());
@@ -580,6 +626,47 @@ mod tests {
         assert_eq!(rpc_calls, 0, "must not call LookupZkas when cached on disk");
         assert_eq!(warmed, 0);
         assert_eq!(cold_cache.entries_for_contract("cid_warm").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing the app or switching servers drops the warm-up half way. The
+    /// next pass must fetch the circuits that are still missing.
+    #[test]
+    fn an_interrupted_warm_up_is_completed_by_the_next_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "nh_zkas_partial_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        ZkasCache::with_disk_dir(dir.clone()).insert_bincode(
+            "cid_partial",
+            "Fee_V1",
+            b"fee_bin".to_vec(),
+        );
+
+        let after_restart = ZkasCache::with_disk_dir(dir.clone());
+        smol::block_on(warm_zkas_cache_with(
+            &after_restart,
+            &["cid_partial"],
+            |_| async {
+                Ok(vec![
+                    ("Fee_V1".into(), b"fee_bin".to_vec()),
+                    ("Burn_V1".into(), b"burn_bin".to_vec()),
+                    ("Mint_V1".into(), b"mint_bin".to_vec()),
+                ])
+            },
+        ))
+        .unwrap();
+
+        let mut names: Vec<_> = after_restart
+            .entries_for_contract("cid_partial")
+            .into_iter()
+            .map(|(namespace, _)| namespace)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Burn_V1", "Fee_V1", "Mint_V1"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

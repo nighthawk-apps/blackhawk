@@ -848,7 +848,8 @@ pub(super) async fn try_omr_sync(
             );
             sync_engine.forget_accepted_blocks_above(scanned);
         }
-        let birthday = first_payment_height(&wallet, sync_engine.birthday_height()).await;
+        let birthday = usable_birthday(&wallet, sync_engine, scanned)?;
+        let birthday = first_payment_height(&wallet, birthday).await;
         let default_secret = wallet
             .default_secret()
             .await
@@ -1935,7 +1936,7 @@ pub(super) fn publish_scan_status(sync_engine: &SyncEngine, _drk: &drk::Drk) {
     if current == LightSyncStatus::Error {
         return;
     }
-    if scanned < tip {
+    if scanned < tip || sync_engine.server_is_behind_wallet() {
         sync_engine.set_status(LightSyncStatus::Scanning);
     } else if current != LightSyncStatus::Degraded {
         sync_engine.set_status(LightSyncStatus::Synced);

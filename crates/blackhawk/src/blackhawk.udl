@@ -348,6 +348,10 @@ interface DarkfiWalletHandle {
     DrkSyncSnapshot sync_snapshot();
 
     DrkLightSyncState light_sync_snapshot();
+    /// Sync now instead of at the end of the current pause.
+    void sync_now();
+    /// Read the chain again from the wallet birthday and rebuild balances and history.
+    void rescan();
 
     /// Enable or disable strict UnifOMR-only sync (no trial-decrypt fallback).
     void set_strict_omr_only(boolean strict);
