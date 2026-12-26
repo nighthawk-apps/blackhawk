@@ -28,7 +28,7 @@ zpasta = { package = "zakura-pasta-curves", version = "=7.0.0", default-features
 [dev-dependencies]
 darkfi-sdk = { path = "../../third_party/darkfi/src/sdk" }
 darkfi-serial = { path = "../../third_party/darkfi/src/serial" }
-rand = "0.8.5"
+rand = "0.10.5"
 
 [lints.rust]
 warnings = "deny"
