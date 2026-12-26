@@ -59,7 +59,7 @@ arti-client = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/cor
 tor-rtcompat = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/core/arti", rev = "e81072df59d675305d0f763afc39cb52da6668d1", features = ["async-std", "rustls"] }
 bip39 = "2.2.2"
 blake3 = "1.8.3"
-bech32 = "0.11"
+bech32 = "0.12"
 base64 = "0.22"
 bs58 = "0.5.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
