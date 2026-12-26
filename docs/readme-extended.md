@@ -74,7 +74,7 @@ Run the tests with `cargo test -p blackhawk-scan`.
 
 ## Publishing & consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.10`; light-wallet proto is `3.0.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
+Crate version, `bridge_version()`, and git tag are `v0.4.11`; light-wallet proto is `3.0.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (pure Rust, MIT)
 
@@ -87,7 +87,7 @@ It is not on crates.io yet. Until it is, consume via git or path dependency:
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.10" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.11" }
 ```
 
 ### 2. `blackhawk` Rust FFI crate
