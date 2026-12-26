@@ -52,6 +52,15 @@ claude mcp add darkfi -- /path/to/blackhawk/target/release/blackhawk-mcp --netwo
 
 For a local server, use `"--network", "localnet"` alone. It connects to `http://127.0.0.1:9067` and needs no pin.
 
+> **Localnet gotchas (verified with live Claude Haiku agents):**
+> - `darkfi-lightwalletd`'s `lightwalletd.toml` **must** set `chain_name = "darkfi-localnet"` (not `"darkfi-testnet"`, which `e2e_localnet_clients.sh` uses). Otherwise `darkfi_network_info` and `darkfi_send_transfer` fail with `server chain_name 'darkfi-testnet' does not match configured network 'localnet'`, while `darkfi_wallet_sync_status` and `darkfi_wallet_balance` still return data.
+> - `darkfi_send_transfer` checks `chain_name` and protocol compatibility *before* `--max-send-atomic`, so fix `chain_name` before testing spend-cap refusals.
+> - The wallet address tool is **`darkfi_wallet_addresses`** (plural), not `darkfi_wallet_address`.
+> - On localnet, `blackhawk-mcp --network localnet` outputs testnet-prefixed (`f...`, `0xAF`) addresses, whereas `drk` on `network = "localnet"` expects mainnet/localnet-prefixed (`D...`, `0x39`) addresses with the inner 4-byte BLAKE3 checksum (`BLAKE3(body[:33])[:4]`; see `darkfi-lightwalletd/scripts/e2e_1000_mixed.sh`).
+> - With localnet difficulty `1`, `xmrig` mines blocks faster than `drk scan` catches up. Pause or stop `xmrig` once the faucet is funded, prove/broadcast funding transfers, then resume briefly for confirmation blocks.
+> - Avoid restarting `darkfi-lightwalletd` mid-session while agents are syncing — let the wallet reconnect cleanly if `darkfi_wallet_sync_status` reports `"Connection lost, retrying"` with `scanned_blocks: 0`.
+> - On disk-constrained hosts, pass `CARGO_TARGET_DIR=/tmp/bh-mcp-target` and place the localnet workdir under `/tmp/`.
+
 ### With a wallet
 
 Give the agent its own wallet. Never reuse a personal seed.

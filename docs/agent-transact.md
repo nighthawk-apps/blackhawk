@@ -39,7 +39,7 @@ The rest of this guide gives a Rust-capable AI agent everything needed to open a
 |---|---|---|
 | Testnet (live) | `https://testnet.lightwalletd.com:443` | Active. On 2026-12-21 `GetLightInfo` returned proto `3.0.0`, `chain_name` `darkfi-testnet`, server `0.3.22` |
 | Mainnet (later) | `https://mainnet.lightwalletd.com:443` | Hostname does not resolve yet. Do **not** send real funds there |
-| Local dev | `http://127.0.0.1:9067` (or `localhost` / `[::1]`) | Cleartext and unpinned allowed for loopback only |
+| Local dev | `http://127.0.0.1:9067` (or `localhost` / `[::1]`) | Cleartext and unpinned allowed for loopback only. For `blackhawk-mcp --network localnet`, set `chain_name = "darkfi-localnet"` in `lightwalletd.toml` (not `"darkfi-testnet"`). |
 
 **TLS pinning is mandatory for every public host.** `validate_bootstrap` and `LightwalletClient` reject remote `https://` endpoints without a leaf-certificate DER SHA-256 pin (32 bytes; not SPKI). Never disable pinning for a public host.
 
