@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "addchain"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6197d231bf46c01da9e5cc6df822fbae247d160dc94bfb1b2034800bdd9038a9"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1424,7 +1435,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "darkfi-sdk",
  "darkfi-serial",
- "pasta_curves",
+ "pasta_curves 0.6.4",
  "rand 0.8.8",
  "zakura-pasta-curves",
 ]
@@ -2898,7 +2909,7 @@ dependencies = [
  "num",
  "num-bigint",
  "num-traits",
- "pasta_curves",
+ "pasta_curves 0.5.2",
  "rand 0.8.8",
  "rand_core 0.6.4",
  "sha2 0.11.3",
@@ -2917,7 +2928,7 @@ dependencies = [
  "futures-lite",
  "kvdb-overlay",
  "num-bigint",
- "pasta_curves",
+ "pasta_curves 0.5.2",
  "semver",
  "url",
 ]
@@ -4025,8 +4036,25 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
 dependencies = [
+ "bitvec",
+ "ff_derive",
  "rand_core 0.10.1",
  "subtle",
+]
+
+[[package]]
+name = "ff_derive"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "241afe8c15ffa21933eaefe8a563af36fd9fc98a3e8a044e8f7db52eb1fae3d8"
+dependencies = [
+ "addchain",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4680,7 +4708,7 @@ dependencies = [
  "halo2_poseidon",
  "halo2_proofs",
  "lazy_static",
- "pasta_curves",
+ "pasta_curves 0.5.2",
  "rand 0.8.8",
  "sinsemilla",
  "subtle",
@@ -4695,7 +4723,7 @@ dependencies = [
  "bitvec",
  "ff 0.13.1",
  "group 0.13.0",
- "pasta_curves",
+ "pasta_curves 0.5.2",
 ]
 
 [[package]]
@@ -4708,7 +4736,7 @@ dependencies = [
  "group 0.13.0",
  "indexmap 1.9.3",
  "maybe-rayon",
- "pasta_curves",
+ "pasta_curves 0.5.2",
  "rand_core 0.6.4",
  "tracing",
 ]
@@ -8886,6 +8914,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pasta_curves"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4600446f600184497beb7dbe6edfc7a6edb5c999a75f4fd4808f4757063152f"
+dependencies = [
+ "blake2b_simd",
+ "ff 0.14.0",
+ "group 0.14.0",
+ "lazy_static",
+ "rand 0.10.5",
+ "static_assertions",
+ "subtle",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11361,7 +11404,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d268ae0ea06faafe1662e9967cd4f9022014f5eeb798e0c302c876df8b7af9c"
 dependencies = [
  "group 0.13.0",
- "pasta_curves",
+ "pasta_curves 0.5.2",
  "subtle",
 ]
 
