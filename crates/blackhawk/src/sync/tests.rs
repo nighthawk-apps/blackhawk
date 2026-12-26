@@ -1832,6 +1832,17 @@ fn a_key_that_came_later_moves_the_unifomr_scan_back_once() {
     });
 }
 
+#[test]
+fn rescan_from_keeps_the_earlier_unifomr_height() {
+    with_test_wallet("unifomr-rescan-min", async |drk, _| {
+        persist_scanned_height(&drk, 90).unwrap();
+        rescan_from(&drk, 10).unwrap();
+        rescan_from(&drk, 50).unwrap();
+        assert_eq!(trial_scan_height(&drk), Some(9));
+        assert_eq!(resume_unifomr_scan(&drk).unwrap(), (9, true));
+    });
+}
+
 /// A wallet that starts at its birthday scans only the nullifiers after it. A
 /// DAO proposal needs the tree that the chain has, with every one of them.
 #[test]

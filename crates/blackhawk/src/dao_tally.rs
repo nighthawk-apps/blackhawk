@@ -36,10 +36,34 @@ impl Votes {
     /// `early-exec.zk` constrain them.
     fn passes(self, dao: &Dao, quorum: u64) -> bool {
         let (yes, all) = (self.yes, self.all);
-        all >= u128::from(quorum)
-            && all.saturating_mul(u128::from(dao.approval_ratio_quot))
-                <= yes.saturating_mul(u128::from(dao.approval_ratio_base))
+        if all < u128::from(quorum) {
+            return false;
+        }
+        let quot = u128::from(dao.approval_ratio_quot);
+        let base = u128::from(dao.approval_ratio_base);
+        match (all.checked_mul(quot), yes.checked_mul(base)) {
+            (Some(lhs), Some(rhs)) => lhs <= rhs,
+            _ => mul_u128(all, quot) <= mul_u128(yes, base),
+        }
     }
+}
+
+/// Exact 256-bit product `(hi, lo)` of two `u128` values, avoiding overflow and
+/// dual saturation when comparing `all * quot <= yes * base`.
+fn mul_u128(a: u128, b: u128) -> (u128, u128) {
+    let mask = u128::from(u64::MAX);
+    let (a_lo, a_hi) = (a & mask, a >> 64);
+    let (b_lo, b_hi) = (b & mask, b >> 64);
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = (p0 >> 64) + (p1 & mask) + (p2 & mask);
+    let lo = (p0 & mask) | (mid << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    (hi, lo)
 }
 
 /// `part` of `whole` in percent, rounded down to a tenth: 66.6 % must not look
@@ -315,5 +339,22 @@ mod tests {
             (confirmed.own_vote, confirmed.own_vote_pending),
             (Some(true), false)
         );
+    }
+
+    #[test]
+    fn passes_does_not_saturate_on_large_products() {
+        let dao = dao(1, 1, 50);
+        // Both `all * 50` and `yes * 100` overflow u128; saturating_mul would
+        // yield `u128::MAX <= u128::MAX` and falsely pass at < 50% yes.
+        let votes = Votes {
+            yes: u128::MAX / 81,
+            all: u128::MAX / 40,
+        };
+        assert!(!votes.passes(&dao, 1));
+        assert!(Votes {
+            yes: u128::MAX / 80 + 1,
+            all: u128::MAX / 40,
+        }
+        .passes(&dao, 1));
     }
 }

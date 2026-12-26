@@ -343,7 +343,29 @@ impl ZkasCache {
 
     fn mark_complete(&self, contract_id: &str, namespaces: &[String]) {
         if let Some(dir) = self.effective_disk_dir() {
-            let _ = std::fs::write(disk_complete_file(&dir, contract_id), namespaces.join("\n"));
+            let path = disk_complete_file(&dir, contract_id);
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    tracing::warn!(
+                        target: "zkas-cache",
+                        "Failed to create zkas cache directory {}: {e}",
+                        parent.display()
+                    );
+                    return;
+                }
+            }
+            let tmp_path = path.with_extension(format!("complete.tmp.{}", rand::random::<u64>()));
+            if let Err(e) = std::fs::write(&tmp_path, namespaces.join("\n"))
+                .and_then(|()| std::fs::rename(&tmp_path, &path))
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                tracing::warn!(
+                    target: "zkas-cache",
+                    "Failed to persist zkas completion marker {}: {e}",
+                    path.display()
+                );
+                return;
+            }
         }
         if let Ok(mut done) = self.complete.write() {
             done.insert(contract_id.to_string());

@@ -110,7 +110,10 @@ async fn transfer_call(
 ) -> Result<ContractCallLeaf, String> {
     let own_key = PublicKey::from_secret(drk.default_secret().await.map_err(|e| e.to_string())?);
     let tree = drk.get_money_tree().await.map_err(|e| e.to_string())?;
-    let total: u64 = coins.iter().map(|c| c.note.value).sum();
+    let total: u64 = coins
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.note.value))
+        .ok_or_else(|| "total input value overflows u64".to_string())?;
     let inputs = coins
         .into_iter()
         .map(|coin| {

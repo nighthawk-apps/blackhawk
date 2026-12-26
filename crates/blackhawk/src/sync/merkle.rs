@@ -177,10 +177,17 @@ pub(crate) fn rescan_from(drk: &drk::Drk, height: u32) -> Result<(), String> {
         set_trial_scan_height(drk, before)?;
     }
     if before < scanned {
-        drk.cache
+        let tree = drk
+            .cache
             .kvdb
             .open_tree_default(WALLET_MERKLE_META_TREE)
-            .and_then(|tree| tree.insert(KEY_UNIFOMR_SCAN_AGAIN, &before.to_le_bytes()))
+            .map_err(|e| format!("open merkle meta: {e}"))?;
+        let existing = tree
+            .get(KEY_UNIFOMR_SCAN_AGAIN)
+            .map_err(|e| format!("read unifomr_scan_again: {e}"))?
+            .and_then(|raw| Some(u32::from_le_bytes(raw.as_slice().try_into().ok()?)));
+        let target = existing.map_or(before, |prev| prev.min(before));
+        tree.insert(KEY_UNIFOMR_SCAN_AGAIN, &target.to_le_bytes())
             .map_err(|e| format!("set unifomr_scan_again: {e}"))?;
     }
     Ok(())
