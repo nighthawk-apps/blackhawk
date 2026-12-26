@@ -60,7 +60,7 @@ tor-rtcompat = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/co
 bip39 = "2.2.2"
 blake3 = "1.8.3"
 bech32 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 bs58 = "0.5.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
 ed25519-dalek = "3.0.0"
