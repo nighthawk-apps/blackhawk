@@ -71,6 +71,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The changelog check compares the last two commits.
+          fetch-depth: 2
           submodules: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Package blackhawk-unifomr
@@ -84,13 +86,15 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           EVENT_NAME: ${{ github.event_name }}
           LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            if echo "$LABELS_JSON" | grep -qE '"(skip-changelog|release)"'; then
+            if [ "$PR_AUTHOR" = "dependabot[bot]" ] ||
+              echo "$LABELS_JSON" | grep -qE '"(skip-changelog|release)"'; then
               SKIP_CHANGELOG_CHECK=1 python3 scripts/check-changelog.py
             else
-              git fetch origin "$BASE_REF" --depth=1
-              python3 scripts/check-changelog.py --pr-base "origin/$BASE_REF"
+              # HEAD is the merge of the pull request into its base branch.
+              python3 scripts/check-changelog.py --pr-base HEAD^1
             fi
           else
             python3 scripts/check-changelog.py
