@@ -140,12 +140,12 @@ impl MobileBlockCache {
         if end < start {
             return Ok(false);
         }
-        let expected = u64::from(end - start) + 1;
+        let expected = i64::from(end - start) + 1;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare("SELECT COUNT(*) FROM compact_blocks WHERE height >= ?1 AND height <= ?2")
             .map_err(|e| e.to_string())?;
-        let actual: u64 = stmt
+        let actual: i64 = stmt
             .query_row(params![start, end], |row| row.get(0))
             .map_err(|e| e.to_string())?;
         Ok(actual == expected)

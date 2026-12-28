@@ -1,0 +1,1 @@
+- The block cache uses SQLite 3.54.1 instead of 3.50, which could read uninitialized memory when somebody put a crafted file next to the database (RUSTSEC-2026-0459).
