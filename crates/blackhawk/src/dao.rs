@@ -1166,6 +1166,7 @@ pub async fn list_mint_authorities(drk: &Drk) -> Result<Vec<crate::DrkMintAuthor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transactions::MAY_STILL_LAND;
 
     async fn empty_wallet(dir: &std::path::Path, ex: &darkfi::system::ExecutorPtr) -> Drk {
         let drk = Drk::new(
@@ -1614,6 +1615,7 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert!(dao_send_may_have_landed(&err), "{err}");
+        assert!(err.ends_with(MAY_STILL_LAND), "{err}");
         let (tx_hash, rows) = history;
         assert!(
             rows.iter()

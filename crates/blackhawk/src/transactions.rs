@@ -284,7 +284,9 @@ where
         .put_tx_history_record(tx, "PendingBroadcast", None)
         .await;
     if tx_hash_bytes.as_slice() != tx.hash().inner().as_slice() {
-        return Err(format!("lightwalletd {HASH_MISMATCH} on SendTransaction"));
+        return Err(format!(
+            "lightwalletd {HASH_MISMATCH} on SendTransaction.{MAY_STILL_LAND}"
+        ));
     }
     lwd.confirm_transaction_in_mempool(&tx_hash_bytes)
         .await
