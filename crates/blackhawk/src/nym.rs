@@ -106,6 +106,14 @@ impl DnsCache {
 static DNS_CACHE: StdMutex<Option<DnsCache>> = StdMutex::new(None);
 static NYM_THREAD: StdMutex<Option<std::thread::JoinHandle<()>>> = StdMutex::new(None);
 
+/// Resets [`NYM_REBUILDING`], also when the bootstrap is cancelled.
+struct RebuildingGuard;
+impl Drop for RebuildingGuard {
+    fn drop(&mut self) {
+        NYM_REBUILDING.store(false, Ordering::SeqCst);
+    }
+}
+
 fn take_finished_nym_thread() -> Option<std::thread::JoinHandle<()>> {
     let mut slot = match NYM_THREAD.lock() {
         Ok(g) => g,
@@ -118,17 +126,21 @@ fn take_finished_nym_thread() -> Option<std::thread::JoinHandle<()>> {
 }
 
 /// Wait for a proxy that was stopped, or whose tunnel failed, to exit. Until
-/// then it holds the port: a start would be taken for a duplicate, or fail to bind.
-fn wait_for_previous_proxy() {
+/// then it holds the port: a start would be taken for a duplicate, or fail to
+/// bind. False when it is still there after [`RESTART_WAIT`].
+fn previous_proxy_is_gone() -> bool {
     let deadline = Instant::now() + RESTART_WAIT;
-    while Instant::now() < deadline {
+    loop {
         let state = NYM_STATE.load(Ordering::SeqCst);
         let stopping = NYM_STOP_REQUESTED.load(Ordering::SeqCst) && state != NYM_STOPPED;
         let slot = NYM_THREAD.lock().unwrap_or_else(|e| e.into_inner());
         let alive = slot.as_ref().is_some_and(|thread| !thread.is_finished());
         drop(slot);
         if !alive || !(stopping || state == NYM_FAILED) {
-            return;
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -144,7 +156,12 @@ pub fn start_nym_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNativ
     crate::darkirc_daemon::init_logging();
     let _ = crate::lightwallet_client::ring_crypto_provider().install_default();
 
-    wait_for_previous_proxy();
+    // Two proxies would fight over the port and the state.
+    if !previous_proxy_is_gone() {
+        return Err(crate::DarkfiWalletNativeError::NativeDrkUnavailable(
+            "Nym is still stopping, try again in a moment".into(),
+        ));
+    }
     if let Some(h) = take_finished_nym_thread() {
         let _ = h.join();
     }
@@ -532,8 +549,16 @@ async fn fill_slot(
     let start = Instant::now();
     let rebuilding = NYM_STATE.load(Ordering::SeqCst) == NYM_CONNECTED;
     NYM_REBUILDING.store(rebuilding, Ordering::SeqCst);
+    let guard = RebuildingGuard;
     let built = build.await;
-    NYM_REBUILDING.store(false, Ordering::SeqCst);
+    drop(guard);
+    // `close_tunnel` may have given up on this bootstrap already.
+    if NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
+        if let Ok(tunnel) = built {
+            tokio::spawn(async move { tunnel.shutdown().await });
+        }
+        return Err("Nym proxy stopping".into());
+    }
     let tunnel = built.inspect_err(|_| {
         if rebuilding {
             NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
@@ -1206,9 +1231,30 @@ mod tests {
             leaving.store(true, Ordering::SeqCst);
         }));
         NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
-        wait_for_previous_proxy();
+        assert!(previous_proxy_is_gone());
         NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
         assert!(left.load(Ordering::SeqCst));
+        NYM_THREAD.lock().unwrap().take();
+    }
+
+    /// A second proxy next to one that hangs could not bind the port, and the
+    /// old one would overwrite its state. One that runs is not in the way.
+    #[test]
+    fn a_start_is_refused_only_while_the_old_proxy_hangs() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        *NYM_THREAD.lock().unwrap() = Some(std::thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
+        assert!(!start_nym_proxy(1).unwrap());
+        NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
+        assert!(start_nym_proxy(1).is_err());
+        drop(end);
+        assert!(previous_proxy_is_gone());
+        NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
         NYM_THREAD.lock().unwrap().take();
     }
 

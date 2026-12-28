@@ -1,0 +1,3 @@
+- A mesh message whose earlier messages are missing is left out completely. Its header stayed in the DarkIRC event graph, which then asked for a message that no peer has.
+- An interrupted write no longer leaves a broken proving key or block time file behind.
+- A TURN address with an invalid port is refused instead of using the default port.

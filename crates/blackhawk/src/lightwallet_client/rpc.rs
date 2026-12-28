@@ -1859,7 +1859,13 @@ impl LightwalletClient {
     ) -> Result<(), String> {
         let timeout = self.fast_rpc_timeout();
         let result = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
+            // One connection is one Tor circuit. Addresses registered over the
+            // same one could be linked to each other.
+            let channel = if self.has_socks5_proxy() {
+                self.dial_fresh_channel().await?
+            } else {
+                self.connect_channel().await?
+            };
             let mut client = lwd_client(channel);
             if let Err(status) = client
                 .register_clue_public_key(self.timed_request(
@@ -1962,6 +1968,7 @@ impl LightwalletClient {
             "SendTransaction" => {
                 let tx = lightwallet_proto::RawTransaction::decode(body)
                     .map_err(|e| format!("SendTransaction decode: {e}"))?;
+                let clue_accepted = !tx.omr_clue.is_empty();
                 let hash = self
                     .send_transaction_inner(
                         tx.data,
@@ -1974,7 +1981,7 @@ impl LightwalletClient {
                 Ok(lightwallet_proto::SendResponse {
                     tx_hash: hash,
                     error: String::new(),
-                    clue_accepted: true,
+                    clue_accepted,
                 }
                 .encode_to_vec())
             }

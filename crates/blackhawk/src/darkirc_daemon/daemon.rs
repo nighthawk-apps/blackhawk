@@ -17,11 +17,29 @@ pub(super) async fn mesh_gossip_event(event: &darkfi::event_graph::Event, blob: 
 /// Largest event content that DarkIRC peers take from each other. They drop a
 /// peer that serves more, so an event from the mesh must not bring it in.
 pub(super) const MAX_EVENT_CONTENT_BYTES: usize = 4 * 1024;
+/// Largest RLN proof that DarkIRC peers take from each other.
+pub(super) const MAX_RLN_BLOB_BYTES: usize = 8299;
 
 /// Whether an event from a mesh neighbour may go into the DAG.
 pub(super) fn mesh_event_fits(event: &darkfi::event_graph::Event, blob: &[u8]) -> bool {
-    event.content().len() <= MAX_EVENT_CONTENT_BYTES
-        && blob.len() <= darkfi::event_graph::EventGraph::MAX_MESH_EVENT_BLOB
+    event.content().len() <= MAX_EVENT_CONTENT_BYTES && blob.len() <= MAX_RLN_BLOB_BYTES
+}
+
+/// Whether the DAG has the messages this event answers to. The event graph
+/// stores a header before it looks at the message, so a header whose event it
+/// then refuses would stay there for good.
+async fn mesh_parents_are_known(
+    eg: &darkfi::event_graph::EventGraph,
+    event: &darkfi::event_graph::Event,
+) -> bool {
+    for parent in &event.header.parents {
+        if *parent != darkfi::event_graph::NULL_ID
+            && !matches!(eg.fetch_event_from_dags(parent).await, Ok(Some(_)))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
@@ -32,23 +50,32 @@ pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
         let Ok(event) = deserialize_async::<darkfi::event_graph::Event>(&ev_bytes).await else {
             continue;
         };
-        if !mesh_event_fits(&event, &blob) || !event.validate_new() {
-            continue;
-        }
         let id16 = mesh_event_id16(&event);
-        let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
-        let _ = eg
-            .header_dag_insert(vec![event.header.clone()], &dag_name)
-            .await;
-        match eg.ingest_mesh_event(event, blob, &dag_name).await {
-            Ok(ids) => {
-                if !ids.is_empty() {
-                    mark_mesh_sourced(id16);
-                }
-            }
+        match admit_mesh_event(eg, event, blob).await {
+            Ok(true) => mark_mesh_sourced(id16),
+            Ok(false) => {}
             Err(e) => tracing::debug!("mesh ingest skipped: {e}"),
         }
     }
+}
+
+/// Put an event from a mesh neighbour into the DAG. True when it is new.
+pub(super) async fn admit_mesh_event(
+    eg: &darkfi::event_graph::EventGraph,
+    event: darkfi::event_graph::Event,
+    blob: Vec<u8>,
+) -> darkfi::Result<bool> {
+    if !mesh_event_fits(&event, &blob)
+        || !event.validate_new()
+        || !mesh_parents_are_known(eg, &event).await
+    {
+        return Ok(false);
+    }
+    let dag_name = eg.current_genesis.read().await.header.timestamp.to_string();
+    eg.header_dag_insert(vec![event.header.clone()], &dag_name)
+        .await?;
+    let ids = eg.ingest_mesh_event(event, blob, &dag_name).await?;
+    Ok(!ids.is_empty())
 }
 
 pub(super) fn mark_mesh_sourced(id: [u8; 16]) {
@@ -538,6 +565,14 @@ pub(super) fn send_chat_message_inner(
         ));
     }
 
+    let trimmed_channel = channel.trim();
+    if trimmed_channel.starts_with('#')
+        && (!(2..=MAX_NICK_LEN).contains(&trimmed_channel.len()) || nick.len() > MAX_NICK_LEN)
+    {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+            "a channel and a name can have at most {MAX_NICK_LEN} characters"
+        )));
+    }
     if channel.len() > MAX_PRIVMSG_FIELD_LEN
         || nick.len() > MAX_PRIVMSG_FIELD_LEN
         || message.len() > MAX_PRIVMSG_FIELD_LEN
@@ -635,7 +670,14 @@ pub(super) async fn publish_dm(
         Err(e) => return Err(DarkfiWalletNativeError::NativeDrkUnavailable(e)),
     };
 
-    let event = match darkfi::event_graph::Event::new(serialize_async(&msg).await, &eg).await {
+    let serialized_msg = serialize_async(&msg).await;
+    if serialized_msg.len() > MAX_EVENT_CONTENT_BYTES {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(format!(
+            "encoded chat message exceeds {} bytes",
+            MAX_EVENT_CONTENT_BYTES
+        )));
+    }
+    let event = match darkfi::event_graph::Event::new(serialized_msg, &eg).await {
         Ok(ev) => ev,
         Err(e) => {
             tracing::error!("Failed building Event: {}", e);

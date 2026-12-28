@@ -236,8 +236,19 @@ pub fn check_spend_capability(policy: &SpendPolicy, token_id: Option<&str>) -> R
 }
 
 /// A proposal asks a DAO treasury to pay `amount`. When a limit per transfer is
-/// set, the agent may not propose more than it may send.
-pub fn check_proposed_payment(policy: &SpendPolicy, amount: &str) -> Result<(), String> {
+/// set, the agent may not propose more than it may send. The limit is in DRK and
+/// says nothing about another token, so those need `allow_token_spend`.
+pub fn check_proposed_payment(
+    policy: &SpendPolicy,
+    amount: &str,
+    token_id: Option<&str>,
+) -> Result<(), String> {
+    if normalize_token(token_id).is_some() && !policy.allow_token_spend {
+        return Err(
+            "proposals that pay a custom token are disabled (restart with --allow-token-spend to allow them)"
+                .to_string(),
+        );
+    }
     let atomic = parse_drk_amount_atomic(amount)?;
     if policy.max_send_atomic > 0 && atomic > policy.max_send_atomic {
         return Err(format!(
@@ -362,11 +373,14 @@ mod tests {
             allow_dao_write: true,
             ..Default::default()
         };
-        assert!(check_proposed_payment(&policy, "500").is_ok());
-        assert!(check_proposed_payment(&policy, "0").is_err());
+        assert!(check_proposed_payment(&policy, "500", None).is_ok());
+        assert!(check_proposed_payment(&policy, "0", None).is_err());
         policy.max_send_atomic = 100_000_000;
-        assert!(check_proposed_payment(&policy, "1").is_ok());
-        assert!(check_proposed_payment(&policy, "1.00000001").is_err());
+        assert!(check_proposed_payment(&policy, "1", Some("DRK")).is_ok());
+        assert!(check_proposed_payment(&policy, "1.00000001", None).is_err());
+        assert!(check_proposed_payment(&policy, "1", Some("token")).is_err());
+        policy.allow_token_spend = true;
+        assert!(check_proposed_payment(&policy, "1", Some("token")).is_ok());
     }
 
     #[test]

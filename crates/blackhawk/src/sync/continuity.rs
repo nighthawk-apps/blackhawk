@@ -152,7 +152,7 @@ pub(super) async fn strict_chain_was_replaced(
     let Some(&(height, hash)) = anchors.iter().rev().find(|(height, _)| *height < tip) else {
         return Ok(false);
     };
-    if tip == height + 1 {
+    if height.checked_add(1) == Some(tip) {
         let notice = probe.tip().await?;
         if notice.height == tip && notice.prev_hash.len() == 32 {
             return Ok(notice.prev_hash.as_slice() != hash.as_slice());
@@ -161,9 +161,12 @@ pub(super) async fn strict_chain_was_replaced(
     if tip - height <= TIP_PROBE_BLOCKS {
         let heights: Vec<u32> = (tip.saturating_sub(TIP_PROBE_BLOCKS)..=tip).collect();
         let served = probe.hashes(&heights).await?;
-        return Ok(served
-            .iter()
-            .any(|(served, other)| *served == height && other.as_slice() != hash.as_slice()));
+        let Some((_, other)) = served.iter().find(|(served, _)| *served == height) else {
+            return Err(format!(
+                "lightwalletd omitted anchor height {height} from block-hash response"
+            ));
+        };
+        return Ok(other.as_slice() != hash.as_slice());
     }
     let snapshot = anchors
         .iter()
@@ -257,4 +260,60 @@ where
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubProbe {
+        tip_notice: crate::lightwallet_client::ChainTipNotice,
+        hashes_resp: Vec<(u32, Vec<u8>)>,
+    }
+
+    impl ChainProbe for StubProbe {
+        async fn tip(&self) -> Result<crate::lightwallet_client::ChainTipNotice, String> {
+            Ok(self.tip_notice.clone())
+        }
+        async fn hashes(&self, _heights: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+            Ok(self.hashes_resp.clone())
+        }
+        async fn snapshot_hash(&self, _height: u32) -> Result<Vec<u8>, String> {
+            Err("not retained".into())
+        }
+    }
+
+    #[test]
+    fn strict_chain_check_errors_when_anchor_height_is_omitted_and_handles_u32_max() {
+        smol::block_on(async {
+            let probe = StubProbe {
+                tip_notice: crate::lightwallet_client::ChainTipNotice {
+                    height: 100,
+                    hash: vec![1u8; 32],
+                    prev_hash: vec![],
+                    timestamp: 0,
+                },
+                hashes_resp: vec![(100, vec![1u8; 32])],
+            };
+            let err = strict_chain_was_replaced(&probe, &[(95, [2u8; 32])], 100)
+                .await
+                .unwrap_err();
+            assert!(err.contains("omitted anchor height 95"), "{err}");
+
+            let max_probe = StubProbe {
+                tip_notice: crate::lightwallet_client::ChainTipNotice {
+                    height: u32::MAX,
+                    hash: vec![1u8; 32],
+                    prev_hash: vec![2u8; 32],
+                    timestamp: 0,
+                },
+                hashes_resp: vec![(u32::MAX - 1, vec![2u8; 32])],
+            };
+            assert!(
+                !strict_chain_was_replaced(&max_probe, &[(u32::MAX - 1, [2u8; 32])], u32::MAX)
+                    .await
+                    .unwrap()
+            );
+        });
+    }
 }

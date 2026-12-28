@@ -16,7 +16,10 @@ use darkfi_money_contract::model::{Coin, CoinAttributes};
 use darkfi_sdk::crypto::note::AeadEncryptedNote;
 use darkfi_sdk::crypto::util::fp_mod_fv;
 use darkfi_sdk::crypto::{PublicKey, SecretKey};
-use darkfi_sdk::pasta::{group::Group, pallas};
+use darkfi_sdk::pasta::{
+    group::{ff::Field, Group},
+    pallas,
+};
 use darkfi_serial::Decodable;
 use rayon::prelude::*;
 
@@ -126,7 +129,7 @@ fn open_chunk(
 ///
 /// The sender writes the note and consensus does not compare it with the coin,
 /// so a note that only decrypts can claim any amount.
-pub(crate) fn open_own_note(
+pub fn open_own_note(
     secrets: &[SecretKey],
     note: &AeadEncryptedNote,
     coin: &Coin,
@@ -139,7 +142,8 @@ pub(crate) fn open_own_note(
 }
 
 fn note_matches_coin(note: &MoneyNote, secret: &SecretKey, coin: &[u8]) -> bool {
-    if coin.len() != 32 {
+    // The public key of a zero secret has no coordinates, and `to_coin` needs them.
+    if coin.len() != 32 || bool::from(secret.inner().is_zero()) {
         return false;
     }
     let attrs = CoinAttributes {
@@ -218,5 +222,11 @@ mod tests {
         assert!(found[2].is_none(), "coin mismatch");
         let sequential = own_enc.decrypt::<MoneyNote>(&key.secret).unwrap();
         assert_eq!(sequential, own);
+    }
+
+    #[test]
+    fn a_zero_secret_owns_no_coin() {
+        let zero = SecretKey::from(pallas::Base::ZERO);
+        assert!(!note_matches_coin(&sample_note(1), &zero, &[1; 32]));
     }
 }

@@ -1365,7 +1365,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
     let repeated = dup_in_extra.txs[0].outputs[0].clone();
     dup_in_extra.txs[0].outputs.push(repeated);
     let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra.clone()], None).unwrap_err();
-    assert!(err.contains("Duplicate coin in extra"), "{err}");
+    assert!(err.contains("Duplicate coin"), "{err}");
 
     let mut base = vec![make_omr_block(
         100,
@@ -1377,7 +1377,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
         mint_code,
     )];
     let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra], None).unwrap_err();
-    assert!(err.contains("Duplicate coin in extra"), "{err}");
+    assert!(err.contains("Duplicate coin"), "{err}");
 
     // Intra-source duplicate within PIR (`base`) rejected.
     let mut dup_in_base = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
@@ -2108,24 +2108,56 @@ fn a_send_that_never_lands_gives_its_coins_back() {
 }
 
 /// A rescan deletes the history and puts the own transactions back. One that
-/// stopped half way lost them, and with them the hold on their coins.
+/// stopped half way lost them, and with them the hold on their coins. The coin
+/// tree and the scan position were gone already, so the next sync has to reset
+/// again instead of going on.
 #[test]
-fn a_rescan_that_fails_changes_nothing() {
+fn a_rescan_that_fails_is_done_again() {
     with_test_wallet("rescan-fails", async |drk, _| {
         persist_scanned_height(&drk, 60).unwrap();
         let tx_hash = reserve_for_send(&drk).await;
-        let refuse = "CREATE TRIGGER full BEFORE INSERT ON transactions_history \
-                      BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
-        drk.wallet.exec_sql(refuse, vec![]).await.unwrap();
+        let sql = async |query| drk.wallet.exec_sql(query, vec![]).await.unwrap();
+        sql("CREATE TRIGGER full BEFORE INSERT ON transactions_history \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+        .await;
+        assert!(!rescan_pending(&drk).unwrap());
 
-        let engine = SyncEngine::new("http://127.0.0.1:1".into());
-        let rescan = reset_for_rescan(&drk, &engine.lightwallet_client()).await;
-        assert!(rescan.is_err());
-        let history = drk.get_txs_history().await.unwrap();
-        assert_eq!(history, [(tx_hash, "PendingBroadcast".to_string(), None)]);
+        let client = SyncEngine::new("http://127.0.0.1:1".into()).lightwallet_client();
+        assert!(reset_for_rescan(&drk, &client).await.is_err());
+        let sent = [(tx_hash, "PendingBroadcast".to_string(), None)];
+        assert_eq!(drk.get_txs_history().await.unwrap(), sent);
         let coins = drk.get_coins(true).await.unwrap();
         let held: Vec<_> = coins.iter().map(|row| (row.0.note.value, row.2)).collect();
         assert_eq!(held, [(9, true), (4, false)]);
+        assert!(rescan_pending(&drk).unwrap());
+
+        sql("DROP TRIGGER full;").await;
+        reset_for_rescan(&drk, &client).await.unwrap();
+        assert_eq!(drk.get_txs_history().await.unwrap(), sent);
+        assert!(drk.get_coins(true).await.unwrap().is_empty());
+        assert_eq!(drk.get_last_scanned_block().unwrap().0, 0);
+        set_rescan_pending(&drk, false).unwrap();
+        assert!(!rescan_pending(&drk).unwrap());
+    });
+}
+
+/// A rescan can follow a chain restart. A send of the old chain must not stay
+/// `Confirmed` at a height where the new chain does not have it.
+#[test]
+fn a_rescan_confirms_the_own_sends_again() {
+    with_test_wallet("rescan-confirmed", async |drk, _| {
+        persist_scanned_height(&drk, 60).unwrap();
+        let tx_hash = reserve_for_send(&drk).await;
+        let (_, _, _, tx) = drk.get_tx_history_record(&tx_hash).await.unwrap();
+        drk.put_tx_history_record(&tx, "Confirmed", Some(50))
+            .await
+            .unwrap();
+        let engine = SyncEngine::new("http://127.0.0.1:1".into());
+        reset_for_rescan(&drk, &engine.lightwallet_client())
+            .await
+            .unwrap();
+        let history = drk.get_txs_history().await.unwrap();
+        assert_eq!(history, [(tx_hash, "Reverted".to_string(), None)]);
     });
 }
 
@@ -2447,4 +2479,44 @@ fn old_anchors_thin_out_to_the_snapshot_heights() {
     let mut expected = vec![1024, 2048];
     expected.extend(2069..=2100);
     assert_eq!(heights, expected);
+}
+
+/// A send that a reorg undid can still be in the mempool. And when the wallet
+/// file cannot be read, no coin may be taken for a free one.
+#[test]
+fn inputs_of_a_reverted_send_stay_reserved() {
+    with_test_wallet("reverted-inputs", async |drk, _| {
+        let tx_hash = reserve_for_send(&drk).await;
+        let coins = drk.get_coins(true).await.unwrap();
+        let spent = coins.iter().find(|row| row.2).unwrap().0.nullifier();
+        let history = [(tx_hash.clone(), "Reverted".to_string(), None)];
+        let inputs = reservations::inputs_of_pending_sends(&drk, &history).await;
+        assert_eq!(
+            inputs.unwrap().get(spent.to_bytes().as_slice()),
+            Some(&tx_hash)
+        );
+        drk.wallet
+            .exec_sql("DROP TABLE transactions_history;", vec![])
+            .await
+            .unwrap();
+        let inputs = reservations::inputs_of_pending_sends(&drk, &history).await;
+        assert!(inputs.is_err());
+    });
+}
+
+/// A spend the wallet cannot read must stop the scan. Going on would leave the
+/// coin in the balance for good.
+#[test]
+fn a_window_with_a_broken_nullifier_does_not_move_the_cursor() {
+    with_test_wallet("broken-nullifier", async |drk, _| {
+        persist_scanned_height(&drk, 60).unwrap();
+        for broken in [vec![1; 31], vec![0xff; 32]] {
+            let mut window = scan_window(61..=61, true, Vec::new());
+            window.precomputed_hits = Some(Default::default());
+            window.nullifier_updates = vec![(61, vec![broken])];
+            let err = apply_omr_sparse_window(&drk, &window).await.unwrap_err();
+            assert!(err.contains("Invalid nullifier at height 61"), "{err}");
+            assert_eq!(drk.get_last_scanned_block().unwrap().0, 60);
+        }
+    });
 }

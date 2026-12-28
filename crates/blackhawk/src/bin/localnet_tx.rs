@@ -66,7 +66,6 @@ async fn probe_or_recover(wallet: &DrkWalletPtr, recover: bool) -> Result<(), St
     use std::collections::HashSet;
     use std::io::Cursor;
 
-    use darkfi_money_contract::client::MoneyNote;
     use darkfi_sdk::crypto::note::AeadEncryptedNote;
     use darkfi_serial::Decodable;
 
@@ -142,28 +141,28 @@ async fn probe_or_recover(wallet: &DrkWalletPtr, recover: bool) -> Result<(), St
                 let Ok(enc) = AeadEncryptedNote::decode(&mut cursor) else {
                     continue;
                 };
-                for secret in &secrets {
-                    let Ok(note) = enc.decrypt::<MoneyNote>(secret) else {
-                        continue;
-                    };
+                if output.coin.len() != 32 {
+                    continue;
+                }
+                use darkfi_sdk::pasta::group::ff::PrimeField;
+                let mut repr = [0u8; 32];
+                repr.copy_from_slice(&output.coin);
+                let Some(base) = Option::<darkfi_sdk::pasta::pallas::Base>::from(
+                    darkfi_sdk::pasta::pallas::Base::from_repr(repr),
+                ) else {
+                    println!("MISSED coin is not canonical");
+                    continue;
+                };
+                let coin = darkfi_money_contract::model::Coin::from(base);
+                if let Some((note, secret)) = sync::open_own_note(&secrets, &enc, &coin) {
                     missed += 1;
                     println!("MISSED height={} value={}", block.height, note.value);
                     if recover {
-                        use darkfi_sdk::pasta::group::ff::PrimeField;
-                        let mut repr = [0u8; 32];
-                        repr.copy_from_slice(&output.coin);
-                        let Some(base) = Option::<darkfi_sdk::pasta::pallas::Base>::from(
-                            darkfi_sdk::pasta::pallas::Base::from_repr(repr),
-                        ) else {
-                            println!("MISSED coin is not canonical");
-                            break;
-                        };
-                        let coin = darkfi_money_contract::model::Coin::from(base);
                         let drk = wallet.read().await;
-                        sync::remember_own_output(&drk, block.height, &coin, &note, secret).await?;
+                        sync::remember_own_output(&drk, block.height, &coin, &note, &secret)
+                            .await?;
                         println!("REMEMBERED value={}", note.value);
                     }
-                    break;
                 }
             }
         }

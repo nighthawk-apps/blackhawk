@@ -821,6 +821,18 @@ pub(super) fn check_omr_capabilities_for_sync(
 /// Never calls the full-range `GetBlockRange` on this path. The cursor moves
 /// only after commitments, nullifiers and Round 2 succeed. Returns Err when
 /// the server lacks UnifOMR or an RPC fails.
+fn limit_omr_addresses(recipient_pubkeys: &mut Vec<[u8; 32]>) {
+    let max = crate::omr::MAX_OMR_DETECT_PUBKEYS;
+    if recipient_pubkeys.len() > max {
+        tracing::warn!(
+            target: "wallet-sync",
+            "Wallet has {} addresses; OMR queries only the first {max} (default-first)",
+            recipient_pubkeys.len(),
+        );
+        recipient_pubkeys.truncate(max);
+    }
+}
+
 pub(super) async fn try_omr_sync(
     drk: &DrkPtr,
     sync_engine: &SyncEngine,
@@ -846,7 +858,11 @@ pub(super) async fn try_omr_sync(
                 target: "wallet-sync",
                 "scanning again from {scanned} for payments to a key the wallet got later"
             );
-            sync_engine.forget_accepted_blocks_above(scanned);
+            if scanned == 0 {
+                sync_engine.clear_last_accepted_block();
+            } else {
+                sync_engine.forget_accepted_blocks_above(scanned);
+            }
         }
         let birthday = usable_birthday(&wallet, sync_engine, scanned)?;
         let birthday = first_payment_height(&wallet, birthday).await;
@@ -896,14 +912,12 @@ pub(super) async fn try_omr_sync(
             // with no usable UnifOMR server is an error, not "caught up".
             let caps = client.get_omr_capabilities().await?;
             validate_omr_capabilities(&caps)?;
-            let limit = recipient_pubkeys
-                .len()
-                .min(crate::omr::MAX_OMR_DETECT_PUBKEYS);
+            limit_omr_addresses(&mut recipient_pubkeys);
             register_strict_clue_keys(
                 client,
                 sync_engine,
                 omr_network.to_byte(),
-                &recipient_pubkeys[..limit],
+                &recipient_pubkeys,
                 &addr_rows,
                 &default_secret,
                 &hd_secrets,
@@ -931,15 +945,7 @@ pub(super) async fn try_omr_sync(
 
     validate_omr_capabilities(&caps)?;
 
-    if recipient_pubkeys.len() > crate::omr::MAX_OMR_DETECT_PUBKEYS {
-        tracing::warn!(
-            target: "wallet-sync",
-            "Wallet has {} addresses; OMR queries only the first {} (default-first)",
-            recipient_pubkeys.len(),
-            crate::omr::MAX_OMR_DETECT_PUBKEYS
-        );
-        recipient_pubkeys.truncate(crate::omr::MAX_OMR_DETECT_PUBKEYS);
-    }
+    limit_omr_addresses(&mut recipient_pubkeys);
 
     // Register before any "already caught up" return, so a wallet that is at
     // the tip still publishes its clue key.
@@ -1437,11 +1443,14 @@ pub(super) async fn apply_omr_sparse_window(
         .map_err(|e| format!("Failed to load Money Merkle tree: {e}"))?;
     let mut money_smt = open_money_smt(drk)?;
 
-    let history = drk.get_txs_history().await.unwrap_or_default();
+    let history = drk
+        .get_txs_history()
+        .await
+        .map_err(|e| format!("Failed to read transaction history: {e}"))?;
     let held_inputs = if hits.is_empty() {
         HashMap::new()
     } else {
-        reservations::inputs_of_pending_sends(drk, &history).await
+        reservations::inputs_of_pending_sends(drk, &history).await?
     };
     let mut pending_tx_hashes: HashSet<String> = history
         .into_iter()
@@ -1464,24 +1473,26 @@ pub(super) async fn apply_omr_sparse_window(
     // `unspent_by_nf` so confirmation sets `spent_height` and preserves `spent_tx_hash`.
     let mut known_own: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut unspent_by_nf = HashMap::new();
-    if let Ok(wallet_coins) = drk.get_coins(true).await {
-        for (oc, _, is_spent, spent_height, spent_tx_hash) in wallet_coins {
-            known_own.insert(
-                oc.coin.inner().to_repr().to_vec(),
-                oc.coin.to_bytes().to_vec(),
+    let wallet_coins = drk
+        .get_coins(true)
+        .await
+        .map_err(|e| format!("Failed to read wallet coins: {e}"))?;
+    for (oc, _, is_spent, spent_height, spent_tx_hash) in wallet_coins {
+        known_own.insert(
+            oc.coin.inner().to_repr().to_vec(),
+            oc.coin.to_bytes().to_vec(),
+        );
+        if !is_spent || spent_height.is_none() {
+            let nf = oc.nullifier();
+            unspent_by_nf.insert(
+                nf.to_bytes().to_vec(),
+                (
+                    oc.coin.to_bytes(),
+                    oc.leaf_position,
+                    nf.to_bytes(),
+                    spent_tx_hash,
+                ),
             );
-            if !is_spent || spent_height.is_none() {
-                let nf = oc.nullifier();
-                unspent_by_nf.insert(
-                    nf.to_bytes().to_vec(),
-                    (
-                        oc.coin.to_bytes(),
-                        oc.leaf_position,
-                        nf.to_bytes(),
-                        spent_tx_hash,
-                    ),
-                );
-            }
         }
     }
 
@@ -1565,7 +1576,9 @@ pub(super) async fn apply_omr_sparse_window(
 
             let mut marked_leaf = None;
             if append_height {
-                tree.append(MerkleNode::from(coin.inner()));
+                if !tree.append(MerkleNode::from(coin.inner())) {
+                    return Err("Money Merkle tree append failed (capacity reached)".into());
+                }
                 if let Some(sql_key) = known_own.get(coin_bytes.as_slice()) {
                     if let Some(pos) = tree.mark() {
                         marked_leaf = Some(pos);
@@ -1701,76 +1714,67 @@ pub(super) async fn apply_omr_sparse_window(
                 let mut grouped_matches: BTreeMap<String, SpentCoinGroup> = BTreeMap::new();
                 let mut spent_keys = Vec::new();
                 for nf_bytes in nullifiers {
-                    if let Ok(repr) = <[u8; 32]>::try_from(nf_bytes.as_slice()) {
-                        if let Ok(nullifier) =
-                            darkfi_money_contract::model::Nullifier::from_bytes(repr)
-                        {
-                            all_block_nullifiers.push(nullifier);
-                        }
-                    }
+                    let repr = <[u8; 32]>::try_from(nf_bytes.as_slice()).map_err(|_| {
+                        format!(
+                            "Invalid nullifier at height {height}: expected 32 bytes, got {}",
+                            nf_bytes.len()
+                        )
+                    })?;
+                    let nullifier = darkfi_money_contract::model::Nullifier::from_bytes(repr)
+                        .map_err(|_| {
+                            format!(
+                                "Invalid nullifier at height {height}: not a canonical pallas::Base"
+                            )
+                        })?;
+                    all_block_nullifiers.push(nullifier);
                     if let Some((coin_bytes, leaf, nf_key, reserved_tx_hash)) =
                         nullifier_map_lookup(&unspent_by_nf, nf_bytes)
                     {
-                        if let Ok(nullifier) =
-                            darkfi_money_contract::model::Nullifier::from_bytes(*nf_key)
-                        {
-                            let resolved_tx_hash = if !reserved_tx_hash.is_empty()
-                                && reserved_tx_hash != "-"
-                            {
+                        let matched_nullifier =
+                            darkfi_money_contract::model::Nullifier::from_bytes(*nf_key).map_err(
+                                |_| format!("Invalid wallet nullifier at height {height}"),
+                            )?;
+                        let resolved_tx_hash =
+                            if !reserved_tx_hash.is_empty() && reserved_tx_hash != "-" {
                                 reserved_tx_hash.clone()
                             } else if let Some(tx_hex) = nf_to_tx_hash.get(nf_bytes.as_slice()) {
                                 tx_hex.clone()
                             } else {
                                 sent_here.clone().unwrap_or_else(|| String::from("-"))
                             };
-                            if resolved_tx_hash != "-" {
-                                height_confirmed_tx_hashes.insert(resolved_tx_hash.clone());
-                                spend_only_tx_hashes.insert(resolved_tx_hash.clone());
-                            }
-                            let entry = grouped_matches.entry(resolved_tx_hash).or_default();
-                            entry.0.insert(*nf_key, (*coin_bytes, *leaf));
-                            entry.1.push(nullifier);
-                            spent_keys.push(nf_bytes.clone());
+                        if resolved_tx_hash != "-" {
+                            height_confirmed_tx_hashes.insert(resolved_tx_hash.clone());
+                            spend_only_tx_hashes.insert(resolved_tx_hash.clone());
                         }
+                        let entry = grouped_matches.entry(resolved_tx_hash).or_default();
+                        entry.0.insert(*nf_key, (*coin_bytes, *leaf));
+                        entry.1.push(matched_nullifier);
+                        spent_keys.push(nf_bytes.clone());
                     }
                 }
                 if !all_block_nullifiers.is_empty() {
-                    if let Err(e) = drk.smt_insert(&mut money_smt, &all_block_nullifiers) {
-                        tracing::warn!(
-                            target: "wallet-sync",
-                            "smt_insert at height {height} failed: {e}"
-                        );
-                    }
+                    drk.smt_insert(&mut money_smt, &all_block_nullifiers)
+                        .map_err(|e| format!("smt_insert at height {height} failed: {e}"))?;
                 }
                 if !grouped_matches.is_empty() {
                     commit_coin_inserts(drk, &insert_sql, &mut pending_inserts).await?;
-                    let mut all_ok = true;
                     for (tx_hash, (owncoins_nullifiers, matched_nullifiers)) in grouped_matches {
-                        if let Err(e) = drk
-                            .mark_spent_coins(
-                                if trial_decrypt_all {
-                                    None
-                                } else {
-                                    Some(&mut tree)
-                                },
-                                &owncoins_nullifiers,
-                                &matched_nullifiers,
-                                &Some(height),
-                                &tx_hash,
-                            )
-                            .await
-                        {
-                            all_ok = false;
-                            tracing::warn!(
-                                target: "wallet-sync",
-                                "mark_spent_coins at height {height} failed: {e}"
-                            );
-                        }
+                        drk.mark_spent_coins(
+                            if trial_decrypt_all {
+                                None
+                            } else {
+                                Some(&mut tree)
+                            },
+                            &owncoins_nullifiers,
+                            &matched_nullifiers,
+                            &Some(height),
+                            &tx_hash,
+                        )
+                        .await
+                        .map_err(|e| format!("mark_spent_coins at height {height} failed: {e}"))?;
                     }
-                    if all_ok {
-                        for key in spent_keys {
-                            unspent_by_nf.remove(&key);
-                        }
+                    for key in spent_keys {
+                        unspent_by_nf.remove(&key);
                     }
                 }
             }
@@ -2091,7 +2095,9 @@ pub(crate) fn append_commitment_leaves(
     for coin in coins {
         let node =
             merkle_node_from_coin_bytes(coin).ok_or_else(|| "invalid commitment".to_string())?;
-        tree.append(node);
+        if !tree.append(node) {
+            return Err("Money Merkle tree append failed (capacity reached)".into());
+        }
         n += 1;
     }
     Ok(n)

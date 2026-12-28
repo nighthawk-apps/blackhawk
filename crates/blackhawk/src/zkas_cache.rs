@@ -109,7 +109,22 @@ fn record_namespace_in(dir: &Path, contract_id: &str, namespace: &str) {
     }
     updated.push_str(namespace);
     updated.push('\n');
-    let _ = std::fs::write(idx_path, updated);
+    atomic_write(&idx_path, updated.as_bytes());
+}
+
+/// Write `bytes` to a sibling temp file and atomically rename into `path`.
+fn atomic_write(path: &Path, bytes: &[u8]) -> bool {
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
 }
 
 fn persist_entry_in(dir: &Path, entry: &ZkasCacheEntry) {
@@ -121,7 +136,7 @@ fn persist_entry_in(dir: &Path, entry: &ZkasCacheEntry) {
     // [32-byte sha256][bincode]
     let mut blob = bincode_digest.to_vec();
     blob.extend_from_slice(&entry.bincode);
-    if std::fs::write(path, blob).is_ok() {
+    if atomic_write(&path, &blob) {
         record_namespace_in(dir, &entry.contract_id, &entry.namespace);
     }
     if let Some(pk) = &entry.proving_key {
@@ -149,10 +164,13 @@ fn persist_proving_key_in(
     if let Some(parent) = pk_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut blob = Vec::with_capacity(32 + pk.len());
+    // [32-byte bincode_sha256][32-byte pk_sha256][pk bytes]
+    let pk_digest = Sha256::digest(pk);
+    let mut blob = Vec::with_capacity(64 + pk.len());
     blob.extend_from_slice(bincode_sha256);
+    blob.extend_from_slice(pk_digest.as_slice());
     blob.extend_from_slice(pk);
-    let _ = std::fs::write(pk_path, blob);
+    atomic_write(&pk_path, &blob);
 }
 
 fn load_entry_from(dir: &Path, contract_id: &str, namespace: &str) -> Option<ZkasCacheEntry> {
@@ -168,8 +186,9 @@ fn load_entry_from(dir: &Path, contract_id: &str, namespace: &str) -> Option<Zka
     let proving_key = std::fs::read(disk_pk_file(dir, contract_id, namespace))
         .ok()
         .and_then(|pk_blob| {
-            if pk_blob.len() > 32 && &pk_blob[..32] == stored_hash {
-                Some(pk_blob[32..].to_vec())
+            if pk_blob.len() > 64 && &pk_blob[..32] == stored_hash {
+                let (pk_hash, pk_bytes) = pk_blob[32..].split_at(32);
+                (Sha256::digest(pk_bytes).as_slice() == pk_hash).then(|| pk_bytes.to_vec())
             } else {
                 None
             }
@@ -689,6 +708,41 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["Burn_V1", "Fee_V1", "Mint_V1"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_or_corrupted_proving_key_misses_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "nh_zkas_corrupt_pk_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = ZkasCache::with_disk_dir(dir.clone());
+        writer.insert_bincode("cid_pk", "Mint_V1", b"mint_bin".to_vec());
+        writer.set_proving_key("cid_pk", "Mint_V1", b"valid_pk_bytes".to_vec());
+
+        // Legacy/truncated 32B-only or corrupted .pk must safely return None.
+        let pk_path = disk_pk_file(&dir, "cid_pk", "Mint_V1");
+        let mut bytes = std::fs::read(&pk_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&pk_path, &bytes).unwrap();
+
+        let loaded = load_entry_from(&dir, "cid_pk", "Mint_V1").expect("bincode stays valid");
+        assert!(
+            loaded.proving_key.is_none(),
+            "corrupted .pk must miss cache"
+        );
+
+        std::fs::write(&pk_path, &bytes[..32]).unwrap();
+        let legacy = load_entry_from(&dir, "cid_pk", "Mint_V1").expect("bincode stays valid");
+        assert!(
+            legacy.proving_key.is_none(),
+            "legacy 32B-only .pk must miss cache"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

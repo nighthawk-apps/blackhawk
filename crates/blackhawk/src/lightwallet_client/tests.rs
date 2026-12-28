@@ -508,7 +508,14 @@ fn validate_batch_sparse_skips_gap() {
     b.height = 150;
     b.hash = vec![0x22u8; 32];
     b.prev_hash = vec![0xFFu8; 32];
-    assert!(validate_compact_block_batch(&[a, b]).is_ok());
+    b.txs[0].outputs[0].coin = vec![0x33u8; 32];
+    assert!(validate_compact_block_batch(&[a.clone(), b]).is_ok());
+
+    // The same height twice has to be the same block.
+    assert!(validate_compact_block_batch(&[a.clone(), a.clone()]).is_ok());
+    let mut other = a.clone();
+    other.txs[0].tx_hash = vec![0x44u8; 32];
+    assert!(validate_compact_block_batch(&[a, other]).is_err());
 }
 
 #[test]
@@ -1842,4 +1849,79 @@ async fn a_transaction_sent_without_its_clue_may_have_landed() {
         ..Default::default()
     });
     assert_eq!(sent.await, Ok(hash));
+}
+
+#[test]
+fn a_coin_in_two_blocks_is_refused() {
+    let mut first = make_valid_block();
+    first.height = 100;
+    let mut second = make_valid_block();
+    second.height = 150;
+    let err = validate_compact_block_batch(&[first, second]).unwrap_err();
+    assert!(err.contains("Duplicate coin"), "{err}");
+}
+
+/// A SOCKS5 proxy that sends every connection to `server`. The counter is the
+/// number of connections, which is the number of Tor circuits.
+async fn spawn_socks_proxy(server: std::net::SocketAddr) -> (u16, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicU64::new(0));
+    let accepted = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                inbound.read_exact(&mut head).await?;
+                let mut methods = vec![0u8; head[1] as usize];
+                inbound.read_exact(&mut methods).await?;
+                inbound.write_all(&[5, 2]).await?;
+                // RFC 1929: version, then name and password with their lengths.
+                inbound.read_u8().await?;
+                for _ in 0..2 {
+                    let len = inbound.read_u8().await?;
+                    inbound.read_exact(&mut vec![0u8; len as usize]).await?;
+                }
+                inbound.write_all(&[1, 0]).await?;
+                let mut request = [0u8; 10];
+                inbound.read_exact(&mut request).await?;
+                inbound.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                let mut outbound = tokio::net::TcpStream::connect(server).await?;
+                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await
+            });
+        }
+    });
+    (port, count)
+}
+
+/// Addresses that are registered over one Tor circuit can be linked.
+#[tokio::test]
+async fn each_address_is_registered_over_its_own_circuit() {
+    let svc = MockLwdGrpcService {
+        light_info: Arc::new(Some(lightwallet_proto::LightInfo {
+            proto_version: CLIENT_PROTO_VERSION.into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let (endpoint, handle) = spawn_mock_lwd(svc).await;
+    let server = endpoint.strip_prefix("http://").unwrap().parse().unwrap();
+    let (port, circuits) = spawn_socks_proxy(server).await;
+    let client = LightwalletClient::new(&format!("socks5://127.0.0.1:{port}/{server}"));
+
+    // Other requests share one connection.
+    for _ in 0..2 {
+        client.get_light_info().await.unwrap();
+    }
+    assert_eq!(circuits.load(Ordering::SeqCst), 1);
+    for address in 1..=3u8 {
+        // The mock server does not know this method; only the connection counts.
+        let _ = client
+            .register_clue_public_key(vec![address; 32], vec![1; 8], vec![2; 64], 1)
+            .await;
+    }
+    assert_eq!(circuits.load(Ordering::SeqCst), 4);
+    handle.abort();
 }

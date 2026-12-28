@@ -272,7 +272,11 @@ pub(super) async fn try_trial_decryption_sync(
             target: "wallet-sync",
             "scanning again from {scanned} for payments the wallet could not see before"
         );
-        sync_engine.forget_accepted_blocks_above(scanned);
+        if scanned == 0 {
+            sync_engine.clear_last_accepted_block();
+        } else {
+            sync_engine.forget_accepted_blocks_above(scanned);
+        }
     }
     sync_engine.set_scanned_height(scanned);
 

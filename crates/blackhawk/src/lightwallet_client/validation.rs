@@ -159,15 +159,26 @@ pub fn validate_block_follows_parent(
     Ok(())
 }
 
-/// Structural checks plus parent-hash chaining for every adjacent pair in `blocks`.
+/// Structural checks plus parent-hash chaining for every adjacent pair in
+/// `blocks`. No coin may appear twice: the second copy could name another
+/// transaction and take over the payment in the history.
 pub fn validate_compact_block_batch(blocks: &[LightCompactBlock]) -> Result<(), String> {
     let mut by_h: BTreeMap<u32, &LightCompactBlock> = BTreeMap::new();
+    let mut coins = std::collections::HashSet::new();
     for b in blocks {
         validate_compact_block(b)?;
         if let Some(prev) = by_h.insert(b.height, b) {
-            if prev.hash != b.hash {
+            if prev != b {
                 return Err(format!("Conflicting compact blocks at height {}", b.height));
             }
+            continue;
+        }
+        let mut outputs = b.txs.iter().flat_map(|tx| &tx.outputs);
+        if outputs.any(|output| !coins.insert(output.coin.as_slice())) {
+            return Err(format!(
+                "Duplicate coin in compact block at height {}",
+                b.height
+            ));
         }
     }
     for (&h, child) in &by_h {

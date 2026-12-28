@@ -278,6 +278,32 @@ async fn save_dao_scan_floor(drk: &drk::Drk) -> Result<(), String> {
     Ok(())
 }
 
+const KEY_RESCAN_PENDING: &[u8] = b"rescan_pending";
+
+/// Whether a rescan has begun to reset the wallet and did not finish.
+pub(super) fn rescan_pending(drk: &drk::Drk) -> Result<bool, String> {
+    drk.cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| tree.contains_key(KEY_RESCAN_PENDING))
+        .map_err(|e| format!("read rescan_pending: {e}"))
+}
+
+pub(super) fn set_rescan_pending(drk: &drk::Drk, pending: bool) -> Result<(), String> {
+    let kvdb = &drk.cache.kvdb;
+    kvdb.open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| {
+            if pending {
+                tree.insert(KEY_RESCAN_PENDING, b"1")?;
+            } else {
+                tree.remove(KEY_RESCAN_PENDING)?;
+            }
+            kvdb.flush_default_mode()
+        })
+        .map(|_| ())
+        .map_err(|e| format!("save rescan_pending: {e}"))
+}
+
 /// Before UnifOMR moves the cursor of a wallet whose earlier syncs left no
 /// record: nothing from the birthday on is known to be trial-decrypted.
 pub(super) fn note_unifomr_scan(drk: &drk::Drk, birthday: u32) -> Result<(), String> {
@@ -615,7 +641,9 @@ pub(super) async fn append_commitment_suffix(
                     "Invalid note commitment at height {height}: not a canonical pallas::Base"
                 ));
             };
-            tree.append(node);
+            if !tree.append(node) {
+                return Err("Money Merkle tree append failed (capacity reached)".into());
+            }
             if let Some(sql_key) = own.get(coin_bytes.as_slice()) {
                 if let Some(pos) = tree.mark() {
                     let query = format!(
@@ -719,7 +747,10 @@ pub(crate) fn empty_money_tree() -> darkfi_sdk::crypto::MerkleTree {
     use darkfi_sdk::pasta::group::ff::Field;
     use darkfi_sdk::pasta::pallas;
     let mut tree = MerkleTree::new(u32::MAX as usize);
-    tree.append(MerkleNode::from(pallas::Base::ZERO));
+    assert!(
+        tree.append(MerkleNode::from(pallas::Base::ZERO)),
+        "an empty Money Merkle tree has room for the first leaf"
+    );
     let _ = tree.mark();
     tree
 }
@@ -740,6 +771,9 @@ pub(crate) fn merkle_node_from_coin_bytes(
 /// The transactions this wallet made stay in the history: the chain cannot tell
 /// them. Without them a send that waits for a block vanishes and frees the coins
 /// it spends, and a token freeze has no token.
+///
+/// SQLite undoes a reset that fails half way, `kvdb` cannot. The mark tells the
+/// next sync to reset again; the caller removes it when the reset is complete.
 pub(crate) async fn reset_for_rescan(
     drk: &drk::Drk,
     client: &crate::lightwallet_client::LightwalletClient,
@@ -757,6 +791,13 @@ pub(crate) async fn reset_for_rescan(
         };
         // A row that the scan made up from outputs hashes to something else.
         if tx.hash().to_string() == hash {
+            // Like `invalidate_transactions_above`: a send confirmed on the old
+            // chain is `Reverted` until the rescanned chain confirms it again.
+            let (status, height) = if height.is_some() {
+                ("Reverted".to_string(), None)
+            } else {
+                (status, None)
+            };
             own.push((tx, status, height));
         }
     }
@@ -768,6 +809,7 @@ pub(crate) async fn reset_for_rescan(
         let done = drk.wallet.exec_sql(query, vec![]).await;
         done.map_err(|e| format!("rescan {query}: {e}"))
     };
+    set_rescan_pending(drk, true)?;
     sql("BEGIN IMMEDIATE").await?;
     let mut guard = CoinTxRollbackGuard::new(true);
     let reset = async {
@@ -829,25 +871,25 @@ pub(crate) async fn rewind_wallet_after_reorg(
         .reset_to_height(rollback_height, &mut reset_out)
         .await
         .is_ok();
-    let mut scan_height = rollback_height;
+    let scan_height = rollback_height;
     if !reset_ok {
         tracing::warn!(
             target: "wallet-sync",
             "reset_to_height failed (no inverse diffs); clearing Merkle/SMT state to rebuild to {rollback_height}"
         );
-        if let Ok(tree) = drk
+        let smt = drk
             .cache
             .kvdb
             .open_tree_default(drk::cache::KVDB_MONEY_SMT_TREE)
-        {
-            let _ = tree.clear();
-        }
-        let _ = drk.reset_dao_trees(&mut reset_out);
-        let _ = set_merkle_from_genesis(drk, false);
-        let _ = clear_merkle_tree_height(drk);
-        let _ = clear_merkle_rebuild_height(drk);
+            .map_err(|e| format!("open Money SMT tree: {e}"))?;
+        smt.clear()
+            .map_err(|e| format!("clear Money SMT tree: {e}"))?;
+        drk.reset_dao_trees(&mut reset_out)
+            .map_err(|e| format!("reset DAO trees: {e}"))?;
+        set_merkle_from_genesis(drk, false)?;
+        clear_merkle_tree_height(drk)?;
+        clear_merkle_rebuild_height(drk)?;
         let _ = client;
-        scan_height = rollback_height;
     }
 
     // get_last_scanned_block reads the highest key, so drop the stale tail first.
@@ -910,7 +952,9 @@ pub(super) async fn install_prefetched_commitments(
                     "Invalid note commitment at height {height}: not a canonical pallas::Base"
                 ));
             };
-            tree.append(node);
+            if !tree.append(node) {
+                return Err("Money Merkle tree append failed (capacity reached)".into());
+            }
             if let Some(sql_key) = own.get(coin_bytes) {
                 let pos = tree
                     .mark()
@@ -1227,7 +1271,9 @@ fn append_commitments_range_to_tree(
                     "Invalid note commitment at height {h}: not a canonical pallas::Base"
                 ));
             };
-            tree.append(node);
+            if !tree.append(node) {
+                return Err("Money Merkle tree append failed (capacity reached)".into());
+            }
         }
     }
     Ok(())

@@ -1001,6 +1001,76 @@ fn chat_events_stay_below_the_size_peers_accept() {
     assert!(mesh_event_fits(&event(content), &[]));
     let largest = event(vec![1; MAX_EVENT_CONTENT_BYTES]);
     assert!(mesh_event_fits(&largest, &[]));
+    assert!(mesh_event_fits(&largest, &vec![0u8; MAX_RLN_BLOB_BYTES]));
+    assert!(!mesh_event_fits(
+        &largest,
+        &vec![0u8; MAX_RLN_BLOB_BYTES + 1]
+    ));
     let too_large = event(vec![1; MAX_EVENT_CONTENT_BYTES + 1]);
     assert!(!mesh_event_fits(&too_large, &[]));
+}
+
+/// The event graph kept the header of a mesh event that it then refused.
+#[test]
+fn a_mesh_event_without_its_parent_leaves_no_header() {
+    use darkfi::event_graph::{Event, EventGraph, EventGraphConfig, Header, NULL_ID};
+    let dir = std::env::temp_dir().join(format!("nh-mesh-header-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = crate::try_shared_executor().unwrap();
+    smol::block_on(async {
+        let p2p = darkfi::net::P2p::new(Default::default(), ex.clone())
+            .await
+            .unwrap();
+        let config = EventGraphConfig {
+            initial_genesis: DARKIRC_INITIAL_GENESIS,
+            hours_rotation: DARKIRC_HOURS_ROTATION,
+            genesis_contents: DARKIRC_GENESIS_CONTENTS.to_vec(),
+            rln_enabled: false,
+            pregenerated_identity_commitments: Vec::new(),
+            max_dags: Some(DARKIRC_MAX_DAGS),
+        };
+        let kvdb = kvdb_overlay::Database::open_default(&dir.join("db")).unwrap();
+        let eg = EventGraph::new(p2p, kvdb, dir.clone(), false, config, ex.clone())
+            .await
+            .unwrap();
+        let dag = eg.current_genesis.read().await.header.timestamp.to_string();
+        let headers = async || {
+            let headers = eg.fetch_headers_with_tips(&dag, &Default::default()).await;
+            headers.unwrap().len()
+        };
+
+        let parent = Event::new(vec![1; 8], &eg).await.unwrap();
+        let content = vec![2; 8];
+        let mut header = Header::new(&content, &eg).await.unwrap();
+        header.layer = parent.header.layer + 1;
+        header.parents = header.parents.map(|_| NULL_ID);
+        header.parents[0] = parent.id();
+        let child = Event { header, content };
+
+        // The header of the parent came from a peer, its message did not. The
+        // graph has the header of its genesis too.
+        let known = vec![parent.header.clone()];
+        eg.header_dag_insert(known, &dag).await.unwrap();
+        assert!(!admit_mesh_event(&eg, child.clone(), vec![]).await.unwrap());
+        assert_eq!(headers().await, 2);
+
+        assert!(admit_mesh_event(&eg, parent, vec![]).await.unwrap());
+        assert!(admit_mesh_event(&eg, child, vec![]).await.unwrap());
+        assert_eq!(headers().await, 3);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_contact_key_that_gives_everyone_the_shared_key_is_refused() {
+    let own = [7u8; 32];
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    for weak in [[0u8; 32], one] {
+        assert!(register_dm_contact("weak".into(), own.to_vec(), weak.to_vec(), None).is_err());
+    }
+    let good = crypto_box::SecretKey::from([9u8; 32]).public_key();
+    let no_secret = vec![0; 32];
+    assert!(register_dm_contact("weak".into(), no_secret, good.to_bytes().to_vec(), None).is_err());
 }

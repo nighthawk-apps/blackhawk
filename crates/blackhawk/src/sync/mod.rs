@@ -50,6 +50,8 @@ mod reservations;
 mod tests;
 mod trial;
 
+#[cfg(feature = "localnet")]
+pub use crate::note_batch::open_own_note;
 use continuity::*;
 pub use merkle::*;
 pub use omr::*;
@@ -780,7 +782,7 @@ pub(super) async fn try_lightwallet_sync(
 
     // Discover exact fork height outside drk.write().await so RPCs never stall readers.
     let mut reorg_plan: Option<(u32, u32)> = None;
-    let rescan = sync_engine.rescan_requested();
+    let rescan = sync_engine.rescan_requested() || rescan_pending(&*drk.read().await)?;
     if rescan {
         let (scanned, _) = drk
             .read()
@@ -833,7 +835,10 @@ pub(super) async fn try_lightwallet_sync(
             rewind_wallet_after_reorg(&drk_guard, Some(&client), rollback_height).await?
         };
         sync_engine.rewind_to_height(rollback_height);
-        sync_engine.finish_rescan_request();
+        if rescan {
+            set_rescan_pending(&drk_guard, false)?;
+            sync_engine.finish_rescan_request();
+        }
 
         tracing::info!(
             target: "wallet-sync",

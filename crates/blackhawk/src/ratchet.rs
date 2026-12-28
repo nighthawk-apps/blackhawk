@@ -134,7 +134,7 @@ pub struct RatchetSession {
 /// Deterministic X25519 shared secret extraction via `crypto_box::ChaChaBox`
 /// (same Curve25519 scalar multiplication + HSalsa20 key schedule used by
 /// DarkIRC `saltbox`), domain-separated with BLAKE3, rejecting small-order points.
-fn dh_shared(
+pub(crate) fn dh_shared(
     my_sk_bytes: &[u8; 32],
     their_pk_bytes: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, String> {

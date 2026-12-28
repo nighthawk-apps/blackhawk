@@ -97,8 +97,11 @@ fn flush_locked(store: &mut BlockTimeStore) {
         body.push_str(&format!("\"{height}\":{timestamp}"));
     }
     body.push('}');
-    if std::fs::write(&path, body).is_ok() {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
         store.dirty = 0;
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

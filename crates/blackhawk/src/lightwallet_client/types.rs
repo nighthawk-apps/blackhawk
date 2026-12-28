@@ -115,7 +115,7 @@ pub mod lightwallet_proto {
 
 /// Compact block representation received from the lightwallet server.
 /// Mirrors the protobuf `CompactBlock` message in `lightwallet.proto`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightCompactBlock {
     pub height: u32,
     /// 32-byte blake3 header hash
@@ -129,7 +129,7 @@ pub struct LightCompactBlock {
 
 /// A compact transaction within a compact block.
 /// Mirrors the protobuf `CompactTx` message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightCompactTx {
     /// 32-byte blake3 transaction hash
     pub tx_hash: Vec<u8>,
@@ -152,7 +152,7 @@ pub struct LightCompactTx {
 ///
 /// Clients trial-decrypt `encrypted_note` using DH (with `ephem_public` inside
 /// the encrypted note) + ChaCha20Poly1305.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightCompactOutput {
     /// Coin commitment (32 bytes)
     pub coin: Vec<u8>,

@@ -101,8 +101,13 @@ fn register_dm_contact_inner(
         return Err("invalid ML-KEM-768 contact key".into());
     }
     let mut secret_zero = Zeroizing::new(secret_arr);
+    if *secret_zero == [0u8; 32] {
+        return Err("the DM secret key is empty".into());
+    }
     let my_sk = crypto_box::SecretKey::from(*secret_zero);
     let their_pk = crypto_box::PublicKey::from_slice(their_public).map_err(|e| e.to_string())?;
+    // Everyone can compute the shared key of a small-order public key.
+    crate::ratchet::dh_shared(&secret_zero, &their_arr)?;
     let my_pk = my_sk.public_key();
     let mut contacts = DM_CONTACTS.write().map_err(|e| e.to_string())?;
     let existing_key = if contacts.contains_key(clean_nick) {

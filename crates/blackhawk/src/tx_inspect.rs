@@ -103,7 +103,9 @@ async fn sum_own_drk_outputs(drk: &Drk, tx: &Transaction) -> Result<u64, String>
     for output in crate::lightwallet_client::visible_money_outputs(tx).await? {
         let own = crate::note_batch::open_own_note(&secrets, &output.note, &output.coin);
         if let Some((note, _)) = own {
-            if note.token_id == *DARK_TOKEN_ID {
+            if note.token_id == *DARK_TOKEN_ID
+                && note.spend_hook == darkfi_sdk::crypto::FuncId::none()
+            {
                 total = total.saturating_add(note.value);
             }
         }
@@ -165,6 +167,108 @@ mod tests {
                 Some("drk_recipient_1")
             );
             crate::sync::clear_payment_meta_key();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sum_own_drk_outputs_ignores_hooked_notes() {
+        use darkfi_money_contract::client::MoneyNote;
+        use darkfi_money_contract::model::{
+            CoinAttributes, MoneyTransferParamsV1, Output, DARK_TOKEN_ID,
+        };
+        use darkfi_sdk::crypto::{Blind, FuncId, Keypair};
+        use darkfi_sdk::pasta::{
+            group::{ff::Field, Group},
+            pallas,
+        };
+        use darkfi_sdk::{dark_tree::DarkLeaf, ContractCall};
+        use darkfi_serial::Encodable;
+        use rand::rngs::OsRng;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nh-tx-inspect-hook-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            let drk = Drk::new(
+                darkfi_sdk::crypto::keypair::Network::Testnet,
+                dir.join("cache").to_string_lossy().into_owned(),
+                dir.join("wallet.db").to_string_lossy().into_owned(),
+                "test-pass".to_string(),
+                None,
+                &ex,
+                false,
+            )
+            .await
+            .unwrap();
+            drk.initialize_wallet().await.unwrap();
+            drk.initialize_money(&mut Vec::new()).await.unwrap();
+            let secret = Keypair::random(&mut OsRng).secret;
+            drk.import_money_secrets(vec![secret], &mut Vec::new())
+                .await
+                .unwrap();
+            let pk = darkfi_sdk::crypto::PublicKey::from_secret(secret);
+
+            let mk_out = |value: u64, spend_hook: FuncId| {
+                let blind = Blind::random(&mut OsRng);
+                let note = MoneyNote {
+                    value,
+                    token_id: *DARK_TOKEN_ID,
+                    spend_hook,
+                    user_data: pallas::Base::ZERO,
+                    coin_blind: blind,
+                    value_blind: Blind::random(&mut OsRng),
+                    token_blind: Blind::random(&mut OsRng),
+                    memo: vec![],
+                };
+                let coin = CoinAttributes {
+                    public_key: pk,
+                    value,
+                    token_id: *DARK_TOKEN_ID,
+                    spend_hook,
+                    user_data: pallas::Base::ZERO,
+                    blind,
+                }
+                .to_coin();
+                let enc =
+                    darkfi_sdk::crypto::note::AeadEncryptedNote::encrypt(&note, &pk, &mut OsRng)
+                        .unwrap();
+                Output {
+                    value_commit: pallas::Point::identity(),
+                    token_commit: pallas::Base::ZERO,
+                    coin,
+                    note: enc,
+                    tx_local: false,
+                }
+            };
+
+            let plain = mk_out(250, FuncId::none());
+            let hooked = mk_out(999, FuncId::from(pallas::Base::from(42u64)));
+            let mut data = vec![MoneyFunction::TransferV1 as u8];
+            MoneyTransferParamsV1 {
+                inputs: vec![],
+                outputs: vec![plain, hooked],
+            }
+            .encode(&mut data)
+            .unwrap();
+            let call = ContractCall {
+                contract_id: *MONEY_CONTRACT_ID,
+                data,
+            };
+            let tx = Transaction {
+                calls: vec![DarkLeaf {
+                    data: call,
+                    parent_index: None,
+                    children_indexes: vec![],
+                }],
+                proofs: vec![],
+                signatures: vec![],
+            };
+            assert_eq!(sum_own_drk_outputs(&drk, &tx).await.unwrap(), 250);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

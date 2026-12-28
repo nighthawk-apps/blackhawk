@@ -1,12 +1,14 @@
 //! What the votes on a proposal add up to, as the DAO contract counts them.
 
-use darkfi::util::parse::encode_base10;
 use darkfi_dao_contract::{
     model::{Dao, DaoProposalBulla, DaoVoteParams},
     DaoFunction,
 };
 use darkfi_money_contract::model::Nullifier;
-use darkfi_sdk::crypto::{util::fp_to_u64, util::poseidon_hash, SecretKey, DAO_CONTRACT_ID};
+use darkfi_sdk::crypto::{
+    note::ElGamalEncryptedNote, pedersen_commitment_u64, util::fp_mod_fv, util::fp_to_u64,
+    util::poseidon_hash, Blind, ScalarBlind, SecretKey, DAO_CONTRACT_ID,
+};
 use darkfi_sdk::pasta::pallas;
 use drk::dao::{DaoRecord, VoteRecord};
 use drk::money::BALANCE_BASE10_DECIMALS;
@@ -75,11 +77,50 @@ fn percent(part: u128, whole: u128) -> f64 {
     (part.saturating_mul(1000) / whole) as f64 / 10.0
 }
 
+/// The amount in tokens. The sum of many votes can be larger than a `u64`.
 fn tokens(value: u128) -> String {
-    encode_base10(
-        u64::try_from(value).unwrap_or(u64::MAX),
-        BALANCE_BASE10_DECIMALS,
-    )
+    let scale = 10u128.pow(BALANCE_BASE10_DECIMALS as u32);
+    let (whole, atoms) = (value / scale, value % scale);
+    let text = format!("{whole}.{atoms:0width$}", width = BALANCE_BASE10_DECIMALS);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// What a vote commits to on chain. The proof of the vote covers both.
+pub(crate) struct VoteCommits {
+    /// The weight if the vote is a yes, otherwise zero.
+    pub yes: pallas::Point,
+    /// The weight, summed over the inputs of the vote.
+    pub all: pallas::Point,
+}
+
+pub(crate) struct OpenedVote {
+    pub yes: bool,
+    pub yes_blind: ScalarBlind,
+    pub weight: u64,
+    pub weight_blind: ScalarBlind,
+}
+
+/// Decrypt a vote and check it against its commitments.
+///
+/// The note is not authenticated: any key opens it to some numbers, and whoever
+/// passes it on can shift them, for example turn a no into a yes.
+pub(crate) fn open_vote(
+    note: &ElGamalEncryptedNote<4>,
+    commits: &VoteCommits,
+    secret: &SecretKey,
+) -> Option<OpenedVote> {
+    let opened = note.decrypt_unsafe(secret).ok()?;
+    let choice = fp_to_u64(opened[0]).filter(|choice| *choice <= 1)?;
+    let vote = OpenedVote {
+        yes: choice == 1,
+        yes_blind: Blind(fp_mod_fv(opened[1])),
+        weight: fp_to_u64(opened[2])?,
+        weight_blind: Blind(fp_mod_fv(opened[3])),
+    };
+    let yes_weight = if vote.yes { vote.weight } else { 0 };
+    let matches = pedersen_commitment_u64(yes_weight, vote.yes_blind) == commits.yes
+        && pedersen_commitment_u64(vote.weight, vote.weight_blind) == commits.all;
+    matches.then_some(vote)
 }
 
 fn tally(dao: &Dao, votes: Votes, own_vote: Option<bool>, pending: Option<bool>) -> DrkDaoTally {
@@ -224,13 +265,19 @@ fn read_vote(data: &[u8], secrets: &[SecretKey]) -> Option<SentVote> {
         return None;
     }
     let params: DaoVoteParams = darkfi_serial::deserialize(params).ok()?;
-    let choice = secrets.iter().find_map(|secret| {
-        let opened = params.note.decrypt_unsafe(secret).ok()?;
-        fp_to_u64(opened[0]).filter(|choice| *choice <= 1)
-    })?;
+    if params.inputs.is_empty() {
+        return None;
+    }
+    let commits = VoteCommits {
+        yes: params.yes_vote_commit,
+        all: params.inputs.iter().map(|input| input.vote_commit).sum(),
+    };
+    let vote = secrets
+        .iter()
+        .find_map(|secret| open_vote(&params.note, &commits, secret))?;
     Some(SentVote {
         proposal: params.proposal_bulla,
-        yes: choice == 1,
+        yes: vote.yes,
     })
 }
 
@@ -304,28 +351,61 @@ mod tests {
 
     #[test]
     fn a_sent_vote_is_read_from_its_transaction() {
-        use darkfi_sdk::{crypto::note::ElGamalEncryptedNote, pasta::group::Group};
+        use darkfi_dao_contract::model::DaoVoteParamsInput;
+        use darkfi_money_contract::model::Nullifier;
+        use darkfi_sdk::pasta::group::Group;
         let votes = Keypair::random(&mut OsRng);
         let proposal = DaoProposalBulla::from(pallas::Base::from(3u64));
+        let option = 0u64;
+        let yes_blind_fp = pallas::Base::from(5u64);
+        let all_val = 40u64;
+        let all_blind_fp = pallas::Base::from(6u64);
+        let yes_commit = pedersen_commitment_u64(option * all_val, Blind(fp_mod_fv(yes_blind_fp)));
+        let all_commit = pedersen_commitment_u64(all_val, Blind(fp_mod_fv(all_blind_fp)));
         let params = DaoVoteParams {
             token_commit: pallas::Base::from(1u64),
             proposal_bulla: proposal,
-            yes_vote_commit: pallas::Point::generator(),
+            yes_vote_commit: yes_commit,
             note: ElGamalEncryptedNote::encrypt_unsafe(
-                [0u64, 5, 40, 6].map(pallas::Base::from),
+                [
+                    pallas::Base::from(option),
+                    yes_blind_fp,
+                    pallas::Base::from(all_val),
+                    all_blind_fp,
+                ],
                 &SecretKey::random(&mut OsRng),
                 &votes.public,
             )
             .unwrap(),
-            inputs: vec![],
+            inputs: vec![DaoVoteParamsInput {
+                vote_commit: all_commit,
+                vote_nullifier: Nullifier::from(pallas::Base::from(9u64)),
+                signature_public: votes.public,
+            }],
         };
         let mut data = vec![DaoFunction::Vote as u8];
         data.extend(darkfi_serial::serialize(&params));
         let vote = read_vote(&data, &[votes.secret]).unwrap();
         assert!(vote.proposal == proposal && !vote.yes);
         assert!(read_vote(&data, &[SecretKey::random(&mut OsRng)]).is_none());
+
+        // The note alone proves nothing: its numbers have to match the commitments.
+        let mut tampered = params;
+        tampered.yes_vote_commit = pallas::Point::generator();
+        let mut tampered_data = vec![DaoFunction::Vote as u8];
+        tampered_data.extend(darkfi_serial::serialize(&tampered));
+        assert!(read_vote(&tampered_data, &[votes.secret]).is_none());
+
         data[0] = DaoFunction::Propose as u8;
         assert!(read_vote(&data, &[votes.secret]).is_none());
+    }
+
+    #[test]
+    fn tokens_formats_u128_without_clamping() {
+        assert_eq!(tokens(0), "0");
+        assert_eq!(tokens(250_000_000), "2.5");
+        let large = u128::from(u64::MAX) + 100_000_000;
+        assert_eq!(tokens(large), "184467440738.09551615");
     }
 
     #[test]

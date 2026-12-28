@@ -1,6 +1,7 @@
-- Rescan keeps the payments this wallet sent. They disappeared from the history, the coins of a payment that was still on its way were free to spend again, and a frozen token was shown as active. A rescan that is interrupted now changes nothing.
+- Rescan keeps the payments this wallet sent. They disappeared from the history, the coins of a payment that was still on its way were free to spend again, and a frozen token was shown as active. A rescan that is interrupted is done again at the next sync.
 - The coins of a payment on its way stay reserved when a chain reorganization removes them and the scan finds them again.
 - After a rescan the wallet builds its coin tree again. The old progress marks stayed, so an empty tree passed as complete and payments failed.
 - A chain that was replaced from its first block is rolled back once, not in every sync.
 - A rescan starts early enough to find a DAO from before the wallet was made.
 - A payment on its way is no longer marked `Failed` too early when the app is opened while lightwalletd is behind the wallet.
+- After a rescan, a payment this wallet sent is `Confirmed` only when the new scan finds it in a block.

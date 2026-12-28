@@ -687,10 +687,12 @@ async fn unconfirmed_coins(drk: &Drk) -> Result<std::collections::HashSet<[u8; 3
         if height.is_some() || status == "Confirmed" {
             continue;
         }
-        let (_, _, _, tx) = drk
-            .get_tx_history_record(&hash)
-            .await
-            .map_err(|e| e.to_string())?;
+        let tx = match drk.get_tx_history_record(&hash).await {
+            Ok((_, _, _, tx)) => tx,
+            Err(e @ darkfi::Error::DatabaseError(_)) => return Err(e.to_string()),
+            // One damaged row must not hide the treasury.
+            Err(_) => continue,
+        };
         let outputs = crate::lightwallet_client::visible_money_outputs(&tx).await?;
         coins.extend(outputs.iter().map(|output| output.coin.to_bytes()));
     }

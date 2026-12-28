@@ -88,17 +88,27 @@ async fn reserved_coins(
 pub(super) async fn inputs_of_pending_sends(
     drk: &drk::Drk,
     history: &[(String, String, Option<u32>)],
-) -> std::collections::HashMap<Vec<u8>, String> {
+) -> Result<std::collections::HashMap<Vec<u8>, String>, String> {
     use darkfi_money_contract::client::money_call_nullifiers;
     use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
 
     let mut inputs = std::collections::HashMap::new();
     for (tx_hash, status, height) in history {
-        if height.is_some() || !matches!(status.as_str(), "Broadcasted" | "PendingBroadcast") {
+        if height.is_some()
+            || !matches!(
+                status.as_str(),
+                "Broadcasted" | "PendingBroadcast" | "Reverted"
+            )
+        {
             continue;
         }
-        let Ok((_, _, _, tx)) = drk.get_tx_history_record(tx_hash).await else {
-            continue;
+        let (_, _, _, tx) = match drk.get_tx_history_record(tx_hash).await {
+            Ok(record) => record,
+            Err(e @ darkfi::Error::DatabaseError(_)) => {
+                return Err(format!("read pending send {tx_hash}: {e}"));
+            }
+            // A damaged row. Only a rescan repairs it.
+            Err(_) => continue,
         };
         for call in &tx.calls {
             if call.data.contract_id != *MONEY_CONTRACT_ID || call.data.data.is_empty() {
@@ -109,7 +119,7 @@ pub(super) async fn inputs_of_pending_sends(
             }
         }
     }
-    inputs
+    Ok(inputs)
 }
 
 /// Give back the coins of sends that the network does not have.

@@ -126,13 +126,16 @@ impl ParsedTurnUri {
         let default_port = if is_tls { 5349 } else { 3478 };
         let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
             let (h, tail) = after_bracket.split_once(']')?;
-            let p = tail
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(default_port);
+            let p = if let Some(port_str) = tail.strip_prefix(':') {
+                port_str.parse::<u16>().ok()?
+            } else if tail.is_empty() {
+                default_port
+            } else {
+                return None;
+            };
             (h.to_string(), p)
         } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
-            let p = p_str.parse::<u16>().ok().unwrap_or(default_port);
+            let p = p_str.parse::<u16>().ok()?;
             (h.to_string(), p)
         } else {
             (hostport.to_string(), default_port)
@@ -2030,5 +2033,17 @@ mod tests {
         assert!(client
             .wrap_send_indication(peer, &overflows_stun_body)
             .is_none());
+    }
+
+    #[test]
+    fn parsed_turn_uri_rejects_invalid_port() {
+        assert!(ParsedTurnUri::parse("turn:relay.example:abc").is_none());
+        assert!(ParsedTurnUri::parse("turns:[::1]:99999").is_none());
+        assert!(ParsedTurnUri::parse("turn:u:p@relay.example:").is_none());
+        let ok = ParsedTurnUri::parse("turns:relay.example:5349").unwrap();
+        assert_eq!(
+            (ok.host.as_str(), ok.port, ok.is_tls),
+            ("relay.example", 5349, true)
+        );
     }
 }

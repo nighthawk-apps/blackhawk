@@ -1668,13 +1668,23 @@ impl DarkfiBackend for LiveDarkfiBackend {
             let confirmed_drk_atomic = handle
                 .confirmed_balance_atomic()
                 .map_err(|e| e.to_string())?;
+            let fee_atomic = handle
+                .estimate_transfer_fee(
+                    handle
+                        .primary_deposit_address()
+                        .map_err(|e| e.to_string())?,
+                    amount_trimmed.to_string(),
+                    normalized_token.clone(),
+                    None,
+                )
+                .unwrap_or(SCHEDULE_TRANSFER_FEE_ATOMIC);
             check_spend_allowed(
                 &self.spend_policy,
                 amount_trimmed,
                 normalized_token.as_deref(),
                 &sync_check,
                 confirmed_drk_atomic,
-                SCHEDULE_TRANSFER_FEE_ATOMIC,
+                fee_atomic,
             )?;
             handle
                 .dao_fund(
@@ -1705,7 +1715,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
         if dao_trimmed.is_empty() || recipient_trimmed.is_empty() {
             return Err("dao_name and recipient must not be empty".to_string());
         }
-        crate::policy::check_proposed_payment(&self.spend_policy, amount)?;
+        crate::policy::check_proposed_payment(&self.spend_policy, amount, token_id)?;
         let normalized_token = normalize_token(token_id).map(str::to_string);
         self.with_wallet(|handle| {
             self.check_wallet_ready_and_fee(handle)?;
