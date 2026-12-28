@@ -1522,6 +1522,7 @@ pub(super) async fn apply_omr_sparse_window(
 
     // Walk heights in order: append commitments, decrypt matches, apply nullifiers.
     let mut prev_compact: Option<(u32, Vec<u8>)> = None;
+    let mut appended: HashSet<[u8; 32]> = HashSet::new();
     for height in scan_start..=tip {
         let coins = coins_by_height.get(&height).cloned().unwrap_or_default();
         let match_block = blocks_by_height.get(&height);
@@ -1562,11 +1563,13 @@ pub(super) async fn apply_omr_sparse_window(
                 None => true,
             };
         for coin_bytes in &coins {
-            if coin_bytes.len() != 32 {
-                continue;
-            }
-            let mut repr = [0u8; 32];
-            repr.copy_from_slice(coin_bytes);
+            // Skipping a coin would move every later leaf.
+            let repr = <[u8; 32]>::try_from(coin_bytes.as_slice()).map_err(|_| {
+                format!(
+                    "Invalid note commitment at height {height}: expected 32 bytes, got {}",
+                    coin_bytes.len()
+                )
+            })?;
             let Some(base) = Option::<pallas::Base>::from(pallas::Base::from_repr(repr)) else {
                 return Err(format!(
                     "Invalid note commitment at height {height}: not a canonical pallas::Base"
@@ -1576,6 +1579,9 @@ pub(super) async fn apply_omr_sparse_window(
 
             let mut marked_leaf = None;
             if append_height {
+                if !appended.insert(repr) {
+                    return Err(format!("Duplicate note commitment at height {height}"));
+                }
                 if !tree.append(MerkleNode::from(coin.inner())) {
                     return Err("Money Merkle tree append failed (capacity reached)".into());
                 }

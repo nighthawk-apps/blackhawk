@@ -1394,12 +1394,17 @@ mod tests {
                 Some([7; 32]),
             );
             let ours = TcpListener::from_std(ours).unwrap();
-            let mut dialled = tokio::select! {
-                accepted = ours.accept() => accepted.unwrap().0,
+            // The client goes on until it was heard, or it hangs up after the dial.
+            let greeted = async {
+                let (mut dialled, _) = ours.accept().await.unwrap();
+                let mut greeting = [0u8; 1];
+                dialled.read_exact(&mut greeting).await.unwrap();
+                (dialled, greeting)
+            };
+            let (dialled, greeting) = tokio::select! {
+                greeted = greeted => greeted,
                 answer = client.get_light_info() => panic!("no dial: {:?}", answer.err()),
             };
-            let mut greeting = [0u8; 1];
-            dialled.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, [0x05]);
             let elsewhere = other.accept().map(|_| ()).map_err(|e| e.kind());
             assert_eq!(elsewhere, Err(std::io::ErrorKind::WouldBlock));

@@ -1620,6 +1620,37 @@ fn scan_window(
     }
 }
 
+/// A coin that is left out, or that comes twice, moves every later leaf.
+#[test]
+fn a_bad_list_of_coins_stops_the_scan() {
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+    use darkfi_sdk::pasta::pallas;
+
+    with_test_wallet("bad-coin-list", async |drk, _| {
+        let coin = |value: u64| pallas::Base::from(value).to_repr().to_vec();
+        install_prefetched_commitments(&drk, vec![(0, vec![coin(1)])], 0)
+            .await
+            .unwrap();
+        let root = async || drk.get_money_tree().await.unwrap().root(0);
+        let before = root().await;
+        for (coins, error) in [
+            (vec![coin(2)[..31].to_vec(), coin(3)], "got 31"),
+            (vec![coin(2), coin(3), coin(2)], "Duplicate"),
+        ] {
+            let mut window = scan_window(1..=1, false, Vec::new());
+            window.commitment_updates = vec![(1, coins.clone())];
+            let err = apply_omr_sparse_window(&drk, &window).await.unwrap_err();
+            assert!(err.contains(error), "{err}");
+            assert!(root().await == before);
+            let updates = vec![(0, vec![coin(1)]), (1, coins)];
+            assert!(install_prefetched_commitments(&drk, updates, 1)
+                .await
+                .is_err());
+            assert!(root().await == before);
+        }
+    });
+}
+
 /// A restored wallet knows its payments only from the chain. Their change came
 /// back as a payment received, because nothing tied the spent coin to it.
 #[test]

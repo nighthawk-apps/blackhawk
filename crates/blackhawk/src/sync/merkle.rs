@@ -945,8 +945,12 @@ pub(super) async fn install_prefetched_commitments(
         }
     }
     let mut tree = empty_money_tree();
+    let mut seen = std::collections::HashSet::new();
     for height in 0..=rollback_height {
         for coin_bytes in by_h.get(&height).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if !seen.insert(coin_bytes.as_slice()) {
+                return Err(format!("Duplicate note commitment at height {height}"));
+            }
             let Some(node) = merkle_node_from_coin_bytes(coin_bytes) else {
                 return Err(format!(
                     "Invalid note commitment at height {height}: not a canonical pallas::Base"
