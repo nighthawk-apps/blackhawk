@@ -1,2 +1,0 @@
-- Nym can be switched off and on again at any time. The second start reported a failure while it was still connecting, a stop during a reconnect could take minutes, and a start shortly after it was ignored.
-- When an old Nym connection hangs, a new start says so instead of failing on the port that is still in use.

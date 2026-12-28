@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "android_log-sys",
  "android_logger",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-mcp"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "blackhawk",
  "hex",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-rtc"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "blackhawk-pq",
  "opus-pure",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-rtc-ffi"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "blackhawk-rtc",
  "log",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-scan"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "blake2b_simd",
  "chacha20poly1305 0.10.1",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-unifomr"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "blake3",
  "fhe",

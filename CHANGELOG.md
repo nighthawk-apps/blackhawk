@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+## 0.4.13 (2026-12-28)
+
+### Security
+
+- A payment whose encrypted note names another amount than its coin is not counted. The sender writes the note and the chain does not compare the two, so a payment of 0.00000001 DRK could show any amount and any message in the history.
+- DarkIRC messages that arrive over the mesh and are larger than 4 KiB are not passed on. DarkIRC nodes disconnect a peer that serves them.
+- A DAO vote is counted only when it matches the commitments in the vote transaction and uses none of the nullifiers of another vote. A server could change the numbers of a vote on its way to the wallet, or send one vote twice. This needs a lightwalletd that sends the commitments (0.3.27).
+- Two outputs with the same coin, two different blocks of the same height, or a coin that is not 32 bytes long stop the scan. The list of coins that the spend proofs are built from is checked the same way.
+- A spend that the wallet cannot read stops the scan. It was skipped, and the spent coin stayed in the balance.
+- With Tor, every address registers its UnifOMR key over a connection of its own. The registrations shared one, so the server could tell that the addresses belong together.
+- A DM contact with a public key for which everyone can compute the shared key is refused.
+- The MCP server lets an agent propose a DAO payment in another token than DRK only with `--allow-token-spend`. The limit per transfer is in DRK and did not apply to it.
+- The block cache uses SQLite 3.54.1 instead of 3.50, which could read uninitialized memory when somebody put a crafted file next to the database (RUSTSEC-2026-0459).
+
+### Fixed
+
+- A chain reorganization that removes a DAO or a proposal also takes back its confirmation in the wallet.
+- A proposal of an unknown DAO that is encrypted to a member no longer makes all DAO transactions of that member fail.
+- Coins of a send that never reaches a block are spendable again. When the answer to `SendTransaction` was lost, they stayed reserved for good. The wallet now asks lightwalletd about such a send after 10 blocks. It gives the coins back, removes the change it had noted, and marks the payment `Failed` once the transaction has been unknown for 20 more blocks.
+- A payment marked `Failed` or `Reverted` becomes `Confirmed` when a later block holds it.
+- The error of a send that may still go through now says so, and asks to check the history before sending again.
+- A mesh message whose earlier messages are missing is left out completely. Its header stayed in the DarkIRC event graph, which then asked for a message that no peer has.
+- An interrupted write no longer leaves a broken proving key or block time file behind.
+- A TURN address with an invalid port is refused instead of using the default port.
+- One mint makes at most 92,233,720,368.54775807 tokens. A larger one was accepted, but no wallet could show it: the balance was cut off there, and Moonshine left the note out.
+- A chain reorganization is found when the new chain is already longer, and when it happened while the app was closed. The wallet compared block hashes only at the tip and forgot them on exit, so coins from replaced blocks could stay in the balance. It now saves the hashes of scanned blocks and checks them against each download. Strict UnifOMR checks them without naming the block it stopped at, and a wallet that was away for long is checked at its last snapshot height.
+- A rollback stops with an error when lightwalletd cannot be read, instead of guessing a height that may be too recent.
+- Nym connects when another program holds its port. The proxy listens on a free port then, and the wallet and DarkIRC dial that one. Apps must read `socksPort` from `transport_snapshot_json` for their own connections, such as price quotes and calls.
+- An exit gateway that never answers costs 20 seconds, not 75. A second attempt starts alongside, and the first tunnel that works is used.
+- The tunnel that is built at launch is kept. A network change reported during the build, which the phones do at every launch, made the next connection drop it and build another.
+- A moment without a network no longer ends the Nym proxy. The next connection tries again, and the status stays `reconnecting` until one succeeds.
+- A Nym connection attempt that fails or is given up no longer goes on sending cover traffic in the background.
+- Nym counts as stopped from the moment it is told to stop. It was reported as connected for a few more seconds.
+- Nym can be switched off and on again at any time. The second start reported a failure while it was still connecting, a stop during a reconnect could take minutes, and a start shortly after it was ignored.
+- When an old Nym connection hangs, a new start says so instead of failing on the port that is still in use.
+- Rescan keeps the payments this wallet sent. They disappeared from the history, the coins of a payment that was still on its way were free to spend again, and a frozen token was shown as active. A rescan that is interrupted is done again at the next sync.
+- The coins of a payment on its way stay reserved when a chain reorganization removes them and the scan finds them again.
+- After a rescan the wallet builds its coin tree again. The old progress marks stayed, so an empty tree passed as complete and payments failed.
+- A chain that was replaced from its first block is rolled back once, not in every sync.
+- A rescan starts early enough to find a DAO from before the wallet was made.
+- A payment on its way is no longer marked `Failed` too early when the app is opened while lightwalletd is behind the wallet.
+- After a rescan, a payment this wallet sent is `Confirmed` only when the new scan finds it in a block.
+- A wallet restored from its recovery phrase finds payments to the additional addresses it had. It looked only for payments to the first address. The scan now also tries the next 5 addresses, and takes in each one that was paid. With UnifOMR on, only the addresses the wallet knows are looked for.
+- A wallet database that cannot be read stops the scan with an error. Some reads were taken as "no keys" or "no DAO", and the scan went on past the payments to them.
+
 ## 0.4.11 (2026-12-24)
 
 ### Added

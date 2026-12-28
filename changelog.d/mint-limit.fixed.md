@@ -1,1 +1,0 @@
-- One mint makes at most 92,233,720,368.54775807 tokens. A larger one was accepted, but no wallet could show it: the balance was cut off there, and Moonshine left the note out.

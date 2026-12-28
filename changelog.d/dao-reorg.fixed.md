@@ -1,2 +1,0 @@
-- A chain reorganization that removes a DAO or a proposal also takes back its confirmation in the wallet.
-- A proposal of an unknown DAO that is encrypted to a member no longer makes all DAO transactions of that member fail.

@@ -1,5 +1,0 @@
-- A payment whose encrypted note names another amount than its coin is not counted. The sender writes the note and the chain does not compare the two, so a payment of 0.00000001 DRK could show any amount and any message in the history.
-- DarkIRC messages that arrive over the mesh and are larger than 4 KiB are not passed on. DarkIRC nodes disconnect a peer that serves them.
-- A DAO vote is counted only when it matches the commitments in the vote transaction and uses none of the nullifiers of another vote. A server could change the numbers of a vote on its way to the wallet, or send one vote twice. This needs a lightwalletd that sends the commitments (0.3.27).
-- Two outputs with the same coin, two different blocks of the same height, or a coin that is not 32 bytes long stop the scan. The list of coins that the spend proofs are built from is checked the same way.
-- A spend that the wallet cannot read stops the scan. It was skipped, and the spent coin stayed in the balance.

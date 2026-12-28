@@ -1,3 +1,0 @@
-- With Tor, every address registers its UnifOMR key over a connection of its own. The registrations shared one, so the server could tell that the addresses belong together.
-- A DM contact with a public key for which everyone can compute the shared key is refused.
-- The MCP server lets an agent propose a DAO payment in another token than DRK only with `--allow-token-spend`. The limit per transfer is in DRK and did not apply to it.
