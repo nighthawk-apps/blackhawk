@@ -1,0 +1,6 @@
+- Nym connects when another program holds its port. The proxy listens on a free port then, and the wallet and DarkIRC dial that one. Apps must read `socksPort` from `transport_snapshot_json` for their own connections, such as price quotes and calls.
+- An exit gateway that never answers costs 20 seconds, not 75. A second attempt starts alongside, and the first tunnel that works is used.
+- The tunnel that is built at launch is kept. A network change reported during the build, which the phones do at every launch, made the next connection drop it and build another.
+- A moment without a network no longer ends the Nym proxy. The next connection tries again, and the status stays `reconnecting` until one succeeds.
+- A Nym connection attempt that fails or is given up no longer goes on sending cover traffic in the background.
+- Nym counts as stopped from the moment it is told to stop. It was reported as connected for a few more seconds.

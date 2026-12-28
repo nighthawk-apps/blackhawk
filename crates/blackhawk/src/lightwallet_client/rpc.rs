@@ -232,10 +232,15 @@ impl LightwalletClient {
             ));
         }
         if let Some((proxy_host, proxy_port)) = socks5_proxy {
-            let proxy = (proxy_host.as_str(), *proxy_port);
             let dest = (clean_host, port);
             let local =
                 proxy_host == "127.0.0.1" || proxy_host == "localhost" || proxy_host == "::1";
+            let proxy_port = if local {
+                crate::transport_manager::loopback_proxy_port(*proxy_port)
+            } else {
+                *proxy_port
+            };
+            let proxy = (proxy_host.as_str(), proxy_port);
             let socks_result = if local {
                 let auth = crate::transport_manager::current_socks_auth();
                 tokio::time::timeout(

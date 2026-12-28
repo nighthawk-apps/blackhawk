@@ -113,6 +113,8 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 # Only to check the DM delivery code's call-frame prefix against the real one.
 blackhawk-rtc = { path = "../blackhawk-rtc" }
+# Paused clock, so the tests of long waits take no time.
+tokio = { version = "1", features = ["test-util"] }
 
 [package.metadata.cargo-machete]
 ignored = ["darkirc"]

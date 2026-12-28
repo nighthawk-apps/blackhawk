@@ -5,7 +5,7 @@ use crate::ip_packet_client::{
     discovery::{get_best_ipr, lookup_node_version},
     MixnetMessageOutcome,
 };
-use crate::mixnet::{MixnetClient, MixnetStream, Recipient};
+use crate::mixnet::{MixnetClient, MixnetClientBuilder, MixnetStream, Recipient};
 use crate::Error;
 use bytes::Bytes;
 use nym_ip_packet_requests::response_helpers;
@@ -133,11 +133,23 @@ impl IpMixStream {
     }
 
     /// Open the mixnet stream and run the version-gated connect handshake.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future, or a failed handshake, stops the client. A client
+    /// that is merely dropped keeps its gateway connection and its cover traffic
+    /// until the runtime ends.
     async fn connect(
         ipr_address: Recipient,
         node_version: Option<semver::Version>,
     ) -> Result<Self, Error> {
-        let mut client = MixnetClient::connect_new().await?;
+        let tasks = nym_task::create_sdk_shutdown_tracker()?;
+        let stop_unless_connected = tasks.clone_shutdown_token().drop_guard();
+        let mut client = MixnetClientBuilder::new_ephemeral()
+            .custom_shutdown(tasks)
+            .build()?
+            .connect_to_mixnet()
+            .await?;
         let mut stream = client.open_stream(ipr_address, Some(10)).await?;
         stream.set_unordered().await;
 
@@ -152,6 +164,7 @@ impl IpMixStream {
                 .map(|m| m.to_string())
                 .unwrap_or_else(|| "v9 (unreported)".into())
         );
+        stop_unless_connected.disarm();
 
         Ok(Self {
             stream,

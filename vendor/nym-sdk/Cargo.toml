@@ -1,4 +1,4 @@
-# nym-sdk 2.0.0 at nymtech/nym 5f0dba82 with one change, see ../README.md.
+# nym-sdk 2.0.0 at nymtech/nym 5f0dba82 with two changes, see ../README.md.
 [package]
 name = "nym-sdk"
 description = "Nym's Rust SDK"

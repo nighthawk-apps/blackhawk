@@ -45,6 +45,7 @@ pub(super) struct TransportPlan {
 
 pub(super) fn transport_plan(transport: crate::DarkircTransport, socks_port: u16) -> TransportPlan {
     let auth = crate::transport_manager::current_socks_auth();
+    let socks_port = crate::transport_manager::loopback_proxy_port(socks_port);
     let proxy = || {
         url::Url::parse(&format!(
             "socks5://{}:{}@127.0.0.1:{socks_port}",

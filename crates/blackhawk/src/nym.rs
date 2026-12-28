@@ -11,7 +11,11 @@
 //!
 //! Status is derived from the actual tunnel bootstrap: it never reports
 //! `Connected` unless a tunnel came up. Transport failures discard the tunnel
-//! and the next connection bootstraps a fresh one.
+//! and the next connection bootstraps a fresh one. After the first tunnel the
+//! proxy runs until it is stopped, however often a replacement fails.
+//!
+//! Another program can hold the configured port. The proxy then listens on a
+//! free one; [`bound_port`] translates.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -64,6 +68,11 @@ const RESTART_WAIT: Duration = Duration::from_secs(3);
 const TUNNEL_DEAD: &str = "Nym tunnel stopped forwarding traffic";
 /// Tunnels to build before giving up. Each one picks an exit gateway at random.
 const TUNNEL_ATTEMPTS: usize = 3;
+/// Build a second tunnel alongside one that has taken this long. A working exit
+/// gateway needs about 10 seconds, a silent one is given up after 75.
+const SECOND_ATTEMPT_AFTER: Duration = Duration::from_secs(20);
+/// Wait this long after a failed attempt. Without a network it fails at once.
+const ATTEMPT_PAUSE: Duration = Duration::from_secs(2);
 
 const NYM_STOPPED: u8 = 0;
 const NYM_BOOTSTRAPPING: u8 = 1;
@@ -79,14 +88,20 @@ static DROP_TUNNEL: AtomicBool = AtomicBool::new(false);
 /// Generation and time of the last proof that the tunnel carries traffic.
 static LAST_HEALTHY: StdMutex<Option<(u64, Instant)>> = StdMutex::new(None);
 
-struct TunnelSlot {
-    tunnel: Option<(u64, Tunnel)>,
+/// The configured port and the one the proxy listens on.
+static SOCKS_PORT: StdMutex<Option<(u16, u16)>> = StdMutex::new(None);
+
+struct TunnelSlot<T = Tunnel> {
+    tunnel: Option<(u64, T)>,
     next_gen: u64,
+    /// When the last build failed, and why.
+    failed: Option<(Instant, String)>,
 }
 
 static TUNNEL: Mutex<TunnelSlot> = Mutex::const_new(TunnelSlot {
     tunnel: None,
     next_gen: 0,
+    failed: None,
 });
 
 struct DnsCache {
@@ -105,14 +120,6 @@ impl DnsCache {
 
 static DNS_CACHE: StdMutex<Option<DnsCache>> = StdMutex::new(None);
 static NYM_THREAD: StdMutex<Option<std::thread::JoinHandle<()>>> = StdMutex::new(None);
-
-/// Resets [`NYM_REBUILDING`], also when the bootstrap is cancelled.
-struct RebuildingGuard;
-impl Drop for RebuildingGuard {
-    fn drop(&mut self) {
-        NYM_REBUILDING.store(false, Ordering::SeqCst);
-    }
-}
 
 fn take_finished_nym_thread() -> Option<std::thread::JoinHandle<()>> {
     let mut slot = match NYM_THREAD.lock() {
@@ -146,7 +153,37 @@ fn previous_proxy_is_gone() -> bool {
     }
 }
 
-/// Start the in-process Nym SOCKS proxy on the given port.
+/// Listen on `configured`, or on a free port when another program holds it.
+///
+/// A restart keeps the port of the previous run, because a running DarkIRC
+/// daemon holds the proxy URL.
+fn bind_socks(configured: u16) -> std::io::Result<std::net::TcpListener> {
+    let bind = |port| std::net::TcpListener::bind(("127.0.0.1", port));
+    let mut ports = SOCKS_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = ports.filter(|(asked, _)| *asked == configured);
+    let listener = previous
+        .and_then(|(_, bound)| bind(bound).ok())
+        .map_or_else(|| bind(configured).or_else(|_| bind(0)), Ok)?;
+    listener.set_nonblocking(true)?;
+    let bound = listener.local_addr()?.port();
+    if bound != configured {
+        tracing::warn!("port {configured} is taken; the Nym proxy listens on {bound}");
+    }
+    *ports = Some((configured, bound));
+    Ok(listener)
+}
+
+/// The port to dial for a Nym proxy that is configured on `configured`.
+pub(crate) fn bound_port(configured: u16) -> u16 {
+    let stopped = lifecycle_state() == NYM_STOPPED;
+    match *SOCKS_PORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((asked, bound)) if asked == configured && !stopped => bound,
+        _ => configured,
+    }
+}
+
+/// Start the in-process Nym SOCKS proxy on the given port, or on a free one
+/// when that is taken (see [`bound_port`]).
 ///
 /// Returns `Ok(true)` when a new bootstrap was kicked off, `Ok(false)` when a
 /// proxy is already running or bootstrapping. Bootstrap proceeds on a
@@ -186,6 +223,12 @@ pub fn start_nym_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNativ
         return Ok(false);
     }
 
+    // Listen before bootstrap so readiness probes see a listening socket while
+    // the mixnet client comes up (same reason as the Arti proxy).
+    let listener = bind_socks(socks_port).map_err(|e| {
+        NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
+        crate::DarkfiWalletNativeError::NativeDrkUnavailable(format!("SOCKS bind failed: {e}"))
+    })?;
     NYM_STOP_REQUESTED.store(false, Ordering::SeqCst);
 
     let handle = std::thread::Builder::new()
@@ -198,7 +241,7 @@ pub fn start_nym_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNativ
                     .enable_all()
                     .build()
                     .map_err(|e| format!("nym runtime: {e}"))?
-                    .block_on(run_socks_proxy(socks_port))
+                    .block_on(run_socks_proxy(listener))
             }));
             match result {
                 Ok(Ok(())) => NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst),
@@ -239,13 +282,22 @@ pub fn stop_nym_proxy() {
 
 /// Whether the mixnet tunnel genuinely came up and the proxy is accepting.
 pub fn is_nym_running() -> bool {
-    NYM_STATE.load(Ordering::SeqCst) == NYM_CONNECTED
+    lifecycle_state() == NYM_CONNECTED
+}
+
+/// [`NYM_STATE`], but stopped from the moment a stop is asked for. The proxy
+/// takes a few seconds to close, and nobody may take it for a usable one then.
+fn lifecycle_state() -> u8 {
+    if NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
+        return NYM_STOPPED;
+    }
+    NYM_STATE.load(Ordering::SeqCst)
 }
 
 /// Proxy lifecycle for UI progress: `stopped` | `bootstrapping` | `connected` |
 /// `reconnecting` (a failed tunnel is being replaced) | `failed`.
 pub fn nym_status() -> String {
-    match NYM_STATE.load(Ordering::SeqCst) {
+    match lifecycle_state() {
         NYM_BOOTSTRAPPING => "bootstrapping",
         NYM_CONNECTED if NYM_REBUILDING.load(Ordering::SeqCst) => "reconnecting",
         NYM_CONNECTED => "connected",
@@ -315,13 +367,9 @@ pub fn wait_until_running(timeout: Duration) -> Result<(), crate::DarkfiWalletNa
 }
 
 /// Bootstrap the tunnel and serve SOCKS5 CONNECT requests until stopped.
-async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
-    // Bind before bootstrap so readiness probes see a listening socket while
-    // the mixnet client comes up (same reason as the Arti proxy).
-    let listener = TcpListener::bind(("127.0.0.1", socks_port))
-        .await
-        .map_err(|e| format!("SOCKS bind on 127.0.0.1:{socks_port} failed: {e}"))?;
-    tracing::info!("nym SOCKS bound on 127.0.0.1:{socks_port}; bootstrapping mixnet tunnel...");
+async fn run_socks_proxy(listener: std::net::TcpListener) -> Result<(), String> {
+    let listener = TcpListener::from_std(listener).map_err(|e| format!("SOCKS listener: {e}"))?;
+    tracing::info!("nym SOCKS listening; bootstrapping mixnet tunnel...");
 
     // A stop (e.g. the user continuing without Nym) abandons a slow bootstrap.
     // The directory fetch times out often on mobile; one failure used to kill
@@ -361,7 +409,7 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
         return Err(bootstrap_err);
     }
     NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
-    tracing::info!("nym SOCKS proxy ready on 127.0.0.1:{socks_port}");
+    tracing::info!("nym SOCKS proxy ready");
 
     struct TunnelCleanupGuard;
     impl Drop for TunnelCleanupGuard {
@@ -375,10 +423,6 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
     let _tunnel_guard = TunnelCleanupGuard;
 
     while !NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
-        if NYM_STATE.load(Ordering::SeqCst) == NYM_FAILED {
-            close_tunnel().await;
-            return Err("Nym tunnel rebuild failed".into());
-        }
         let accepted = tokio::select! {
             r = listener.accept() => r,
             _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
@@ -518,9 +562,14 @@ fn socks_reply(status: u8) -> [u8; 10] {
 }
 
 /// The shared tunnel, bootstrapping one if none is cached. The lock is held
-/// during bootstrap so concurrent callers wait for the same tunnel.
+/// during bootstrap so concurrent callers wait for the same tunnel, and share
+/// its failure.
 async fn get_tunnel() -> Result<(u64, Tunnel), String> {
+    let asked = Instant::now();
     let mut slot = TUNNEL.lock().await;
+    if let Some(error) = slot.failed_since(asked) {
+        return Err(error);
+    }
     if DROP_TUNNEL.swap(false, Ordering::SeqCst) {
         if let Some((_, tunnel)) = slot.tunnel.take() {
             tracing::info!("dropping Nym tunnel after a network change");
@@ -531,43 +580,57 @@ async fn get_tunnel() -> Result<(u64, Tunnel), String> {
     if let Some((gen, tunnel)) = &slot.tunnel {
         return Ok((*gen, tunnel.clone()));
     }
-    let build = first_working(build_tunnel, carries_traffic, |tunnel| {
+    let discard = |tunnel: Tunnel| {
         tokio::spawn(async move { tunnel.shutdown().await });
-    });
+    };
+    let build = async {
+        let tunnel = first_working(build_tunnel, carries_traffic, discard).await?;
+        // `close_tunnel` may have given up on this build already.
+        if NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
+            discard(tunnel);
+            return Err("Nym proxy stopping".into());
+        }
+        Ok(tunnel)
+    };
     fill_slot(&mut slot, build).await
+}
+
+impl<T> TunnelSlot<T> {
+    /// The error of a build that failed after `asked`.
+    fn failed_since(&self, asked: Instant) -> Option<String> {
+        self.failed
+            .as_ref()
+            .filter(|(at, _)| *at > asked)
+            .map(|(_, error)| error.clone())
+    }
 }
 
 /// Build a tunnel into the empty `slot`.
 ///
-/// The proxy tries the first tunnel of a start again by itself. Only a failed
-/// replacement for a tunnel that worked ends it.
-async fn fill_slot(
-    slot: &mut TunnelSlot,
-    build: impl std::future::Future<Output = Result<Tunnel, String>>,
-) -> Result<(u64, Tunnel), String> {
+/// A failure never ends the proxy. The first tunnel of a start is tried again
+/// by the proxy itself, a replacement by the next dial; the status stays
+/// `reconnecting` until then.
+async fn fill_slot<T: Clone>(
+    slot: &mut TunnelSlot<T>,
+    build: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<(u64, T), String> {
     tracing::info!("bootstrapping Nym mixnet tunnel");
     let start = Instant::now();
     let rebuilding = NYM_STATE.load(Ordering::SeqCst) == NYM_CONNECTED;
     NYM_REBUILDING.store(rebuilding, Ordering::SeqCst);
-    let guard = RebuildingGuard;
-    let built = build.await;
-    drop(guard);
-    // `close_tunnel` may have given up on this bootstrap already.
-    if NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
-        if let Ok(tunnel) = built {
-            tokio::spawn(async move { tunnel.shutdown().await });
-        }
-        return Err("Nym proxy stopping".into());
-    }
-    let tunnel = built.inspect_err(|_| {
-        if rebuilding {
-            NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
-        }
-    })?;
+    let tunnel = build
+        .await
+        .inspect_err(|e| slot.failed = Some((Instant::now(), e.clone())))?;
+    NYM_REBUILDING.store(false, Ordering::SeqCst);
+    // The tunnel has just carried traffic, so a network change that was
+    // reported during the build says nothing about it. The platforms report one
+    // at launch, which used to cost every start its first tunnel.
+    DROP_TUNNEL.store(false, Ordering::SeqCst);
     tracing::info!("Nym mixnet tunnel ready in {:?}", start.elapsed());
     let gen = slot.next_gen;
     slot.next_gen += 1;
     slot.tunnel = Some((gen, tunnel.clone()));
+    slot.failed = None;
     NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
     mark_healthy(gen);
     Ok((gen, tunnel))
@@ -581,9 +644,11 @@ async fn build_tunnel() -> Result<Tunnel, String> {
     }
 }
 
-/// The first tunnel that carries traffic. Some exit gateways accept a tunnel
-/// and then forward nothing. A caller given one of those waits for its own
-/// timeouts, over and over, before the tunnel is replaced.
+/// The first tunnel that carries traffic. Some exit gateways never answer, and
+/// some accept a tunnel and then forward nothing. A caller given one of those
+/// waits for its own timeouts, over and over, before the tunnel is replaced.
+///
+/// At most two attempts run at once. Dropping the slower one closes it.
 async fn first_working<T: Clone, B, P>(
     build: impl Fn() -> B,
     works: impl Fn(T) -> P,
@@ -593,15 +658,39 @@ where
     B: std::future::Future<Output = Result<T, String>>,
     P: std::future::Future<Output = bool>,
 {
-    for attempt in 0..TUNNEL_ATTEMPTS {
+    let (build, works, discard) = (&build, &works, &discard);
+    let attempt = |pause: Duration| async move {
+        tokio::time::sleep(pause).await;
         let tunnel = build().await?;
         if works(tunnel.clone()).await {
             return Ok(tunnel);
         }
-        tracing::warn!("Nym exit gateway forwards no traffic (attempt {attempt}); trying another");
         discard(tunnel);
+        Err("Nym exit gateway forwards no traffic".to_string())
+    };
+    let mut running = FuturesUnordered::new();
+    running.push(attempt(Duration::ZERO));
+    let mut left = TUNNEL_ATTEMPTS - 1;
+    loop {
+        let slow = tokio::time::sleep(SECOND_ATTEMPT_AFTER);
+        let pause = tokio::select! {
+            Some(done) = running.next() => match done {
+                Err(e) if left > 0 || !running.is_empty() => {
+                    tracing::warn!("Nym tunnel attempt failed: {e}");
+                    ATTEMPT_PAUSE
+                }
+                done => return done,
+            },
+            _ = slow, if left > 0 && running.len() == 1 => {
+                tracing::warn!("Nym exit gateway is slow to answer; trying another alongside");
+                Duration::ZERO
+            }
+        };
+        if left > 0 {
+            left -= 1;
+            running.push(attempt(pause));
+        }
     }
-    Err("no Nym exit gateway forwards traffic".to_string())
 }
 
 /// Whether a DNS lookup through `tunnel` gets an answer.
@@ -1186,6 +1275,22 @@ mod tests {
         assert_eq!(nym_status(), "stopped");
     }
 
+    /// The proxy needs seconds to close. The apps took it for a working one
+    /// meanwhile, and told the user that Nym was connected.
+    #[test]
+    fn a_proxy_that_was_told_to_stop_is_not_connected() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
+        assert!(is_nym_running());
+        stop_nym_proxy();
+        assert!(!is_nym_running());
+        assert_eq!(nym_status(), "stopped");
+        NYM_STOP_REQUESTED.store(false, Ordering::SeqCst);
+        NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+    }
+
     /// The tunnel counter outlives a stop. The second start in a process then
     /// reported "failed" on its first error, while it was still trying.
     #[test]
@@ -1196,16 +1301,119 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let after_failed_build = |state: u8| {
             NYM_STATE.store(state, Ordering::SeqCst);
-            let mut slot = TunnelSlot {
-                tunnel: None,
-                next_gen: 3,
-            };
+            let mut slot = empty_slot();
             let built = runtime.block_on(fill_slot(&mut slot, async { Err("offline".into()) }));
             assert!(built.is_err());
             NYM_STATE.swap(NYM_STOPPED, Ordering::SeqCst)
         };
         assert_eq!(after_failed_build(NYM_BOOTSTRAPPING), NYM_BOOTSTRAPPING);
-        assert_eq!(after_failed_build(NYM_CONNECTED), NYM_FAILED);
+    }
+
+    fn empty_slot() -> TunnelSlot<u8> {
+        TunnelSlot {
+            tunnel: None,
+            next_gen: 3,
+            failed: None,
+        }
+    }
+
+    /// Two seconds without a network, as in a lift, ended the proxy for good.
+    #[test]
+    fn a_failed_replacement_does_not_end_the_proxy() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut slot = empty_slot();
+            NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
+
+            let before = Instant::now();
+            let failed = fill_slot(&mut slot, async { Err("offline".into()) }).await;
+            assert_eq!(failed, Err("offline".to_string()));
+            assert_eq!(nym_status(), "reconnecting");
+            // The dials that waited share the error, a later one builds again.
+            assert_eq!(slot.failed_since(before), Some("offline".to_string()));
+            assert_eq!(slot.failed_since(Instant::now()), None);
+
+            let built = fill_slot(&mut slot, async { Ok(7) }).await;
+            assert_eq!(built, Ok((3, 7)));
+            assert_eq!(slot.failed_since(before), None);
+            assert_eq!(nym_status(), "connected");
+            NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+        });
+    }
+
+    /// The apps report a network change at launch, while the first tunnel is
+    /// being built. The next dial then dropped that tunnel and built another.
+    #[test]
+    fn a_network_change_during_the_build_does_not_drop_the_new_tunnel() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _cache = DNS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            NYM_STATE.store(NYM_BOOTSTRAPPING, Ordering::SeqCst);
+            let mut slot = empty_slot();
+            let build = async {
+                on_network_changed();
+                Ok(7)
+            };
+            assert!(fill_slot(&mut slot, build).await.is_ok());
+            NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+            assert!(!DROP_TUNNEL.load(Ordering::SeqCst));
+            on_network_changed();
+            assert!(DROP_TUNNEL.swap(false, Ordering::SeqCst));
+        });
+    }
+
+    /// Another program holds the configured port. "Nym: failed" was all the
+    /// user saw then, and the wallet kept dialling that program.
+    #[test]
+    fn a_taken_port_moves_the_proxy_and_every_dial_follows() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            other.set_nonblocking(true).unwrap();
+            let configured = other.local_addr().unwrap().port();
+
+            let ours = bind_socks(configured).unwrap();
+            let bound = ours.local_addr().unwrap().port();
+            assert_ne!(bound, configured);
+            NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
+            assert_eq!(bound_port(configured), bound);
+            assert_eq!(bound_port(bound), bound);
+
+            // The endpoint names the configured port, as a saved setting does.
+            let endpoint = format!("socks5://127.0.0.1:{configured}/https://lw.example:443");
+            let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
+                &endpoint,
+                Some([7; 32]),
+            );
+            let ours = TcpListener::from_std(ours).unwrap();
+            let mut dialled = tokio::select! {
+                accepted = ours.accept() => accepted.unwrap().0,
+                answer = client.get_light_info() => panic!("no dial: {:?}", answer.err()),
+            };
+            let mut greeting = [0u8; 1];
+            dialled.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05]);
+            let elsewhere = other.accept().map(|_| ()).map_err(|e| e.kind());
+            assert_eq!(elsewhere, Err(std::io::ErrorKind::WouldBlock));
+
+            // A restart keeps the port, because DarkIRC holds the proxy URL.
+            drop((dialled, ours, other));
+            let again = bind_socks(configured).unwrap();
+            assert_eq!(again.local_addr().unwrap().port(), bound);
+
+            // The free port means nothing once Nym is off.
+            NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+            assert_eq!(bound_port(configured), configured);
+            *SOCKS_PORT.lock().unwrap() = None;
+        });
     }
 
     /// A stop waited for a dial that was building a new tunnel. A start in the
@@ -1305,7 +1513,7 @@ mod tests {
         assert!(started.elapsed() < DNS_TIMEOUT + Duration::from_secs(1));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_exit_gateway_that_forwards_nothing_is_replaced() {
         let built = AtomicU8::new(0);
         let build = || async { Ok(built.fetch_add(1, Ordering::SeqCst)) };
@@ -1319,14 +1527,81 @@ mod tests {
         let none = first_working(build, |_| async { false }, discard).await;
         assert!(none.is_err());
         assert_eq!(built.load(Ordering::SeqCst), 3 + TUNNEL_ATTEMPTS as u8);
+    }
 
-        let failed = first_working(
-            || async { Err::<u8, _>("no gateway".to_string()) },
-            |_| async { true },
-            discard,
-        )
-        .await;
-        assert_eq!(failed, Err("no gateway".to_string()));
+    /// The directory is out of reach for a moment, for example right after the
+    /// phone switched networks.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_attempt_is_tried_again() {
+        let built = AtomicU8::new(0);
+        let build = |fails: u8| {
+            let turn = built.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if turn < fails {
+                    return Err("no network".to_string());
+                }
+                Ok(turn)
+            }
+        };
+        let working = first_working(|| build(2), |_| async { true }, |_| {}).await;
+        assert_eq!(working, Ok(2));
+
+        built.store(0, Ordering::SeqCst);
+        let never = first_working(|| build(u8::MAX), |_| async { true }, |_| {}).await;
+        assert_eq!(never, Err("no network".to_string()));
+        assert_eq!(built.load(Ordering::SeqCst), TUNNEL_ATTEMPTS as u8);
+    }
+
+    /// One gateway in ten never answers, and the SDK waits 75 seconds for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_exit_gateway_costs_twenty_seconds() {
+        const HEALTHY: Duration = Duration::from_secs(9);
+        let silent = Duration::from_secs(75);
+        let started = tokio::time::Instant::now();
+        let built = AtomicU8::new(0);
+        // Counts the attempts that are running, also when one is dropped.
+        let running = std::sync::Arc::new(());
+        let most = AtomicU8::new(0);
+        let build = |delays: &'static [Duration]| {
+            let turn = built.fetch_add(1, Ordering::SeqCst);
+            let mine = std::sync::Arc::clone(&running);
+            most.fetch_max(
+                std::sync::Arc::strong_count(&mine) as u8 - 1,
+                Ordering::SeqCst,
+            );
+            async move {
+                tokio::time::sleep(delays[usize::from(turn)]).await;
+                drop(mine);
+                Ok(turn)
+            }
+        };
+        let works = |_| async { true };
+
+        // The second attempt wins, and the silent one is dropped.
+        let delays: &[Duration] = Box::leak(Box::new([silent, HEALTHY]));
+        assert_eq!(first_working(|| build(delays), works, |_| {}).await, Ok(1));
+        assert_eq!(started.elapsed(), SECOND_ATTEMPT_AFTER + HEALTHY);
+        assert_eq!(std::sync::Arc::strong_count(&running), 1);
+
+        // A gateway that is only slow may still win.
+        built.store(0, Ordering::SeqCst);
+        let slow: &[Duration] = Box::leak(Box::new([Duration::from_secs(25), HEALTHY]));
+        assert_eq!(first_working(|| build(slow), works, |_| {}).await, Ok(0));
+
+        // A quick one is not joined by another, and no more than two run.
+        built.store(0, Ordering::SeqCst);
+        assert_eq!(
+            first_working(|| build(&[HEALTHY]), works, |_| {}).await,
+            Ok(0)
+        );
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+        built.store(0, Ordering::SeqCst);
+        let all_silent: &[Duration] = Box::leak(Box::new([silent; TUNNEL_ATTEMPTS]));
+        assert_eq!(
+            first_working(|| build(all_silent), works, |_| {}).await,
+            Ok(0)
+        );
+        assert_eq!(most.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1415,7 +1690,64 @@ mod tests {
         );
     }
 
+    /// Live mainnet check that an abandoned attempt leaves its gateway. A Nym
+    /// client that keeps running sends cover traffic all the time.
+    ///
+    /// Idle HTTPS and DNS connections of the directory lookup stay for a while,
+    /// also after a tunnel was closed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn nym_live_dropped_attempt_stops() {
+        let _ = crate::lightwallet_client::ring_crypto_provider().install_default();
+        let mut abandoned = 0;
+        for looks in [3, 6, 9, 12] {
+            // The search for a near gateway opens short connections. Give up only
+            // when one is held, which is the client's own.
+            let give_up = async {
+                let mut held = 0;
+                while held < looks {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    held = if gateway_connections().is_empty() {
+                        0
+                    } else {
+                        held + 1
+                    };
+                }
+                gateway_connections()
+            };
+            let had = tokio::select! {
+                built = build_tunnel() => {
+                    println!("{looks} looks: built {:?}", built.is_ok());
+                    Vec::new()
+                }
+                had = give_up => had,
+            };
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let after = gateway_connections();
+            println!("{looks} looks: had {had:?}, then {after:?}");
+            assert_eq!(after, Vec::<String>::new());
+            abandoned += usize::from(!had.is_empty());
+        }
+        assert!(abandoned > 0, "no attempt was abandoned with a gateway");
+    }
+
+    /// This process's connections, without those to web and DNS servers.
+    fn gateway_connections() -> Vec<String> {
+        let pid = std::process::id().to_string();
+        let listed = std::process::Command::new("lsof")
+            .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:ESTABLISHED", "-Fn"])
+            .output()
+            .expect("lsof");
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| line.split_once("->"))
+            .map(|(_, peer)| peer.to_string())
+            .filter(|peer| !peer.ends_with(":443") && !peer.ends_with(":853"))
+            .collect()
+    }
+
     /// Live mainnet round trip: `cargo test -p blackhawk --features nym nym_live -- --ignored`.
+    /// Another program holds the port that the proxy is asked to use.
     #[test]
     #[ignore]
     fn nym_live_http_through_socks() {
@@ -1423,8 +1755,11 @@ mod tests {
             .with_env_filter(tracing_subscriber::EnvFilter::new("warn,nym_smolmix=info"))
             .with_writer(std::io::stderr)
             .try_init();
-        let port = 19080;
-        assert!(start_nym_proxy(port).unwrap());
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let configured = other.local_addr().unwrap().port();
+        assert!(start_nym_proxy(configured).unwrap());
+        let port = bound_port(configured);
+        assert_ne!(port, configured);
         wait_until_running(Duration::from_secs(150)).unwrap();
         let body = tokio::runtime::Runtime::new().unwrap().block_on(async {
             let auth = crate::transport_manager::current_socks_auth();
