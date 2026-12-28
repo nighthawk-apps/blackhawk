@@ -55,6 +55,11 @@ const TCP_CONNECT_SLOW: Duration = Duration::from_secs(8);
 /// Give up on tunnel bootstrap after this long. The bootstrap holds the
 /// tunnel lock, so a hang here would otherwise block every caller forever.
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longest wait for the tunnel to close. With the one second the accept loop
+/// needs to see a stop, this stays below [`RESTART_WAIT`].
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a start waits for the previous proxy to leave the port.
+const RESTART_WAIT: Duration = Duration::from_secs(3);
 /// Told to the caller of a dial that found the tunnel dead.
 const TUNNEL_DEAD: &str = "Nym tunnel stopped forwarding traffic";
 /// Tunnels to build before giving up. Each one picks an exit gateway at random.
@@ -112,6 +117,23 @@ fn take_finished_nym_thread() -> Option<std::thread::JoinHandle<()>> {
     }
 }
 
+/// Wait for a proxy that was stopped, or whose tunnel failed, to exit. Until
+/// then it holds the port: a start would be taken for a duplicate, or fail to bind.
+fn wait_for_previous_proxy() {
+    let deadline = Instant::now() + RESTART_WAIT;
+    while Instant::now() < deadline {
+        let state = NYM_STATE.load(Ordering::SeqCst);
+        let stopping = NYM_STOP_REQUESTED.load(Ordering::SeqCst) && state != NYM_STOPPED;
+        let slot = NYM_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = slot.as_ref().is_some_and(|thread| !thread.is_finished());
+        drop(slot);
+        if !alive || !(stopping || state == NYM_FAILED) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Start the in-process Nym SOCKS proxy on the given port.
 ///
 /// Returns `Ok(true)` when a new bootstrap was kicked off, `Ok(false)` when a
@@ -122,16 +144,7 @@ pub fn start_nym_proxy(socks_port: u16) -> Result<bool, crate::DarkfiWalletNativ
     crate::darkirc_daemon::init_logging();
     let _ = crate::lightwallet_client::ring_crypto_provider().install_default();
 
-    // A pending stop is still winding down the previous proxy; let it exit
-    // so this start is not mistaken for a duplicate.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while NYM_STOP_REQUESTED.load(Ordering::SeqCst)
-        && !matches!(NYM_STATE.load(Ordering::SeqCst), NYM_STOPPED | NYM_FAILED)
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
+    wait_for_previous_proxy();
     if let Some(h) = take_finished_nym_thread() {
         let _ = h.join();
     }
@@ -346,11 +359,7 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
 
     while !NYM_STOP_REQUESTED.load(Ordering::SeqCst) {
         if NYM_STATE.load(Ordering::SeqCst) == NYM_FAILED {
-            let mut slot = TUNNEL.lock().await;
-            if let Some((_, tunnel)) = slot.tunnel.take() {
-                tunnel.shutdown().await;
-            }
-            clear_dns_cache();
+            close_tunnel().await;
             return Err("Nym tunnel rebuild failed".into());
         }
         let accepted = tokio::select! {
@@ -375,12 +384,23 @@ async fn run_socks_proxy(socks_port: u16) -> Result<(), String> {
         }
     }
 
-    let mut slot = TUNNEL.lock().await;
-    if let Some((_, tunnel)) = slot.tunnel.take() {
-        tunnel.shutdown().await;
+    close_tunnel().await;
+    Ok(())
+}
+
+/// Shut the tunnel down, but do not wait long for it. A dial that is building a
+/// new tunnel holds the lock for minutes; it ends with the proxy's runtime.
+async fn close_tunnel() {
+    let close = async {
+        let mut slot = TUNNEL.lock().await;
+        if let Some((_, tunnel)) = slot.tunnel.take() {
+            tunnel.shutdown().await;
+        }
+    };
+    if tokio::time::timeout(CLOSE_TIMEOUT, close).await.is_err() {
+        tracing::info!("Nym tunnel did not close in time; dropping it");
     }
     clear_dns_cache();
-    Ok(())
 }
 
 async fn wait_for_stop() {
@@ -494,14 +514,25 @@ async fn get_tunnel() -> Result<(u64, Tunnel), String> {
     if let Some((gen, tunnel)) = &slot.tunnel {
         return Ok((*gen, tunnel.clone()));
     }
+    let build = first_working(build_tunnel, carries_traffic, |tunnel| {
+        tokio::spawn(async move { tunnel.shutdown().await });
+    });
+    fill_slot(&mut slot, build).await
+}
+
+/// Build a tunnel into the empty `slot`.
+///
+/// The proxy tries the first tunnel of a start again by itself. Only a failed
+/// replacement for a tunnel that worked ends it.
+async fn fill_slot(
+    slot: &mut TunnelSlot,
+    build: impl std::future::Future<Output = Result<Tunnel, String>>,
+) -> Result<(u64, Tunnel), String> {
     tracing::info!("bootstrapping Nym mixnet tunnel");
     let start = Instant::now();
-    let rebuilding = slot.next_gen > 0;
+    let rebuilding = NYM_STATE.load(Ordering::SeqCst) == NYM_CONNECTED;
     NYM_REBUILDING.store(rebuilding, Ordering::SeqCst);
-    let built = first_working(build_tunnel, carries_traffic, |tunnel| {
-        tokio::spawn(async move { tunnel.shutdown().await });
-    })
-    .await;
+    let built = build.await;
     NYM_REBUILDING.store(false, Ordering::SeqCst);
     let tunnel = built.inspect_err(|_| {
         if rebuilding {
@@ -1119,9 +1150,66 @@ mod tests {
         assert_eq!(parse_dns_response(&msg, 42, true).unwrap(), None);
     }
 
+    // Serialize tests that read or set the process-wide proxy state.
+    static NYM_STATE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
     #[test]
     fn status_reports_stopped_before_start() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(nym_status(), "stopped");
+    }
+
+    /// The tunnel counter outlives a stop. The second start in a process then
+    /// reported "failed" on its first error, while it was still trying.
+    #[test]
+    fn a_restart_is_not_failed_by_its_first_attempt() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let after_failed_build = |state: u8| {
+            NYM_STATE.store(state, Ordering::SeqCst);
+            let mut slot = TunnelSlot {
+                tunnel: None,
+                next_gen: 3,
+            };
+            let built = runtime.block_on(fill_slot(&mut slot, async { Err("offline".into()) }));
+            assert!(built.is_err());
+            NYM_STATE.swap(NYM_STOPPED, Ordering::SeqCst)
+        };
+        assert_eq!(after_failed_build(NYM_BOOTSTRAPPING), NYM_BOOTSTRAPPING);
+        assert_eq!(after_failed_build(NYM_CONNECTED), NYM_FAILED);
+    }
+
+    /// A stop waited for a dial that was building a new tunnel. A start in the
+    /// meantime was taken for a duplicate, and no proxy ran after that.
+    #[test]
+    fn a_stop_does_not_wait_for_a_tunnel_being_built() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let _building = TUNNEL.lock().await;
+            let closed = tokio::time::timeout(RESTART_WAIT, close_tunnel()).await;
+            assert!(closed.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_start_waits_until_a_failed_proxy_left_the_port() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let left = std::sync::Arc::new(AtomicBool::new(false));
+        let leaving = std::sync::Arc::clone(&left);
+        *NYM_THREAD.lock().unwrap() = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            leaving.store(true, Ordering::SeqCst);
+        }));
+        NYM_STATE.store(NYM_FAILED, Ordering::SeqCst);
+        wait_for_previous_proxy();
+        NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+        assert!(left.load(Ordering::SeqCst));
+        NYM_THREAD.lock().unwrap().take();
     }
 
     #[test]
