@@ -826,8 +826,12 @@ pub(super) async fn try_lightwallet_sync(
 
         // Rewind wallet DB/Merkle/history FIRST; only clear reorg_detected and
         // update SyncEngine cursor after DB rewind succeeds.
-        let txs_affected =
-            rewind_wallet_after_reorg(&drk_guard, Some(&client), rollback_height).await?;
+        // A chain that was replaced as well does not hold the sends of the old one.
+        let txs_affected = if rescan && !sync_engine.needs_reorg_recovery() {
+            reset_for_rescan(&drk_guard, &client).await?
+        } else {
+            rewind_wallet_after_reorg(&drk_guard, Some(&client), rollback_height).await?
+        };
         sync_engine.rewind_to_height(rollback_height);
         sync_engine.finish_rescan_request();
 
@@ -948,7 +952,8 @@ pub(super) async fn try_lightwallet_sync(
         && sync_type != LightSyncType::Idle
         && !backend_syncing
         && !sync_engine.needs_reorg_recovery()
-        && sync_engine.scanned_height() >= tip
+        // Against a server that is behind the wallet, old blocks would count as the wait.
+        && sync_engine.scanned_height() == tip
     {
         let on_server = async |hash: [u8; 32]| Ok(client.get_transaction(&hash).await?.is_some());
         if let Err(e) = reservations::release_lost_sends(drk, tip, on_server).await {

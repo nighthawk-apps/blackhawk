@@ -1329,9 +1329,9 @@ pub(super) async fn apply_omr_sparse_window(
         KVDB_MERKLE_TREES_MONEY, MONEY_COINS_COL_COIN, MONEY_COINS_COL_COIN_BLIND,
         MONEY_COINS_COL_CREATION_HEIGHT, MONEY_COINS_COL_IS_SPENT, MONEY_COINS_COL_LEAF_POSITION,
         MONEY_COINS_COL_MEMO, MONEY_COINS_COL_SECRET, MONEY_COINS_COL_SPEND_HOOK,
-        MONEY_COINS_COL_SPENT_HEIGHT, MONEY_COINS_COL_TOKEN_BLIND, MONEY_COINS_COL_TOKEN_ID,
-        MONEY_COINS_COL_USER_DATA, MONEY_COINS_COL_VALUE, MONEY_COINS_COL_VALUE_BLIND,
-        MONEY_COINS_TABLE,
+        MONEY_COINS_COL_SPENT_HEIGHT, MONEY_COINS_COL_SPENT_TX_HASH, MONEY_COINS_COL_TOKEN_BLIND,
+        MONEY_COINS_COL_TOKEN_ID, MONEY_COINS_COL_USER_DATA, MONEY_COINS_COL_VALUE,
+        MONEY_COINS_COL_VALUE_BLIND, MONEY_COINS_TABLE,
     };
 
     let scan_start = window.scan_start;
@@ -1437,10 +1437,13 @@ pub(super) async fn apply_omr_sparse_window(
         .map_err(|e| format!("Failed to load Money Merkle tree: {e}"))?;
     let mut money_smt = open_money_smt(drk)?;
 
-    let mut pending_tx_hashes: HashSet<String> = drk
-        .get_txs_history()
-        .await
-        .unwrap_or_default()
+    let history = drk.get_txs_history().await.unwrap_or_default();
+    let held_inputs = if hits.is_empty() {
+        HashMap::new()
+    } else {
+        reservations::inputs_of_pending_sends(drk, &history).await
+    };
+    let mut pending_tx_hashes: HashSet<String> = history
         .into_iter()
         // "Reverted" too: after a reorg, another block can hold the transaction.
         // A lost send can still land as well.
@@ -1484,8 +1487,8 @@ pub(super) async fn apply_omr_sparse_window(
 
     let mut found = 0u32;
     let insert_sql = format!(
-        "INSERT OR IGNORE INTO {} ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+        "INSERT OR IGNORE INTO {} ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);",
         *MONEY_COINS_TABLE,
         MONEY_COINS_COL_COIN,
         MONEY_COINS_COL_VALUE,
@@ -1501,6 +1504,7 @@ pub(super) async fn apply_omr_sparse_window(
         MONEY_COINS_COL_CREATION_HEIGHT,
         MONEY_COINS_COL_IS_SPENT,
         MONEY_COINS_COL_SPENT_HEIGHT,
+        MONEY_COINS_COL_SPENT_TX_HASH,
     );
     let mut pending_inserts: Vec<Vec<drk::walletdb::Value>> = Vec::new();
     let mut heights_since_flush = 0u32;
@@ -1640,6 +1644,15 @@ pub(super) async fn apply_omr_sparse_window(
                 ));
             }
 
+            let owned = darkfi_money_contract::client::OwnCoin {
+                coin,
+                note: note.clone(),
+                secret,
+                leaf_position,
+            };
+            let nf = owned.nullifier();
+            let held_by = held_inputs.get(nf.to_bytes().as_slice());
+            let spent_tx_hash = held_by.map_or("-", String::as_str);
             let spent_height: Option<i64> = None;
             let coin_bytes_arr = coin.to_bytes();
             let params = vec![
@@ -1655,23 +1668,17 @@ pub(super) async fn apply_omr_sparse_window(
                 drk::walletdb::Value::from(serialize(&leaf_position)),
                 drk::walletdb::Value::from(serialize(&memo_bytes)),
                 drk::walletdb::Value::from(i64::from(height)),
-                drk::walletdb::Value::from(0i64),
+                drk::walletdb::Value::from(i64::from(held_by.is_some())),
                 drk::walletdb::Value::from(spent_height),
+                drk::walletdb::Value::from(spent_tx_hash.to_string()),
             ];
-            let owned = darkfi_money_contract::client::OwnCoin {
-                coin,
-                note: note.clone(),
-                secret,
-                leaf_position,
-            };
-            let nf = owned.nullifier();
             unspent_by_nf.insert(
                 nf.to_bytes().to_vec(),
                 (
                     owned.coin.to_bytes(),
                     owned.leaf_position,
                     nf.to_bytes(),
-                    String::from("-"),
+                    spent_tx_hash.to_string(),
                 ),
             );
             pending_inserts.push(params);

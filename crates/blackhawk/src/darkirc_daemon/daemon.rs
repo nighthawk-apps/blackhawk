@@ -14,6 +14,16 @@ pub(super) async fn mesh_gossip_event(event: &darkfi::event_graph::Event, blob: 
     let _ = crate::mesh::mesh_publish_event(mesh_event_id16(event), payload);
 }
 
+/// Largest event content that DarkIRC peers take from each other. They drop a
+/// peer that serves more, so an event from the mesh must not bring it in.
+pub(super) const MAX_EVENT_CONTENT_BYTES: usize = 4 * 1024;
+
+/// Whether an event from a mesh neighbour may go into the DAG.
+pub(super) fn mesh_event_fits(event: &darkfi::event_graph::Event, blob: &[u8]) -> bool {
+    event.content().len() <= MAX_EVENT_CONTENT_BYTES
+        && blob.len() <= darkfi::event_graph::EventGraph::MAX_MESH_EVENT_BLOB
+}
+
 pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
     while let Some((_id, payload)) = crate::mesh::mesh_pop_inbound_event() {
         let Ok((ev_bytes, blob)) = crate::mesh::decode_mesh_event(&payload) else {
@@ -22,10 +32,7 @@ pub(super) async fn drain_mesh_inbound(eg: &darkfi::event_graph::EventGraph) {
         let Ok(event) = deserialize_async::<darkfi::event_graph::Event>(&ev_bytes).await else {
             continue;
         };
-        if blob.len() > darkfi::event_graph::EventGraph::MAX_MESH_EVENT_BLOB {
-            continue;
-        }
-        if !event.validate_new() {
+        if !mesh_event_fits(&event, &blob) || !event.validate_new() {
             continue;
         }
         let id16 = mesh_event_id16(&event);

@@ -968,3 +968,39 @@ fn a_stopped_daemon_leaves_the_next_ones_acknowledgements_alone() {
     queue_ack("alice", "2");
     assert_eq!(new_acks.len(), 1);
 }
+
+/// DarkIRC peers drop a peer that serves an event above 4 KiB. The largest DM
+/// this app sends has to fit, and an event from the mesh must not bring one in.
+#[test]
+fn chat_events_stay_below_the_size_peers_accept() {
+    let _guard = DM_TEST_MUTEX.lock().unwrap();
+    clear_dm_contacts();
+    let keys = |pair: &crate::DmKeypair| {
+        let decode = |text: &str| bs58::decode(text).into_vec().unwrap();
+        (decode(&pair.secret_b58), decode(&pair.public_b58))
+    };
+    let alice = keys(&crate::generate_dm_keypair());
+    let bob = keys(&crate::generate_dm_keypair());
+    register_dm_contact("bob".into(), alice.0, bob.1, Some(pq_of(&bob.0))).unwrap();
+    let text = "x".repeat(MAX_PRIVMSG_FIELD_LEN);
+    let payload = delivery::wrap(&delivery::new_message_id(), &text);
+    let mut msg = new_privmsg("bob".into(), "alice".into(), payload);
+    try_encrypt_privmsg(&mut msg).unwrap();
+    clear_dm_contacts();
+    let content = smol::block_on(serialize_async(&msg));
+
+    let event = |content: Vec<u8>| darkfi::event_graph::Event {
+        header: darkfi::event_graph::Header {
+            timestamp: 0,
+            parents: darkfi::event_graph::NULL_PARENTS,
+            layer: 0,
+            content_hash: blake3::hash(&content),
+        },
+        content,
+    };
+    assert!(mesh_event_fits(&event(content), &[]));
+    let largest = event(vec![1; MAX_EVENT_CONTENT_BYTES]);
+    assert!(mesh_event_fits(&largest, &[]));
+    let too_large = event(vec![1; MAX_EVENT_CONTENT_BYTES + 1]);
+    assert!(!mesh_event_fits(&too_large, &[]));
+}

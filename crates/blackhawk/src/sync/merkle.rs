@@ -236,15 +236,46 @@ pub(super) fn usable_birthday(
 
 /// First height that can hold a payment to this wallet: its birthday, or the
 /// block of the oldest DAO whose treasury it can read when that is earlier.
-pub(super) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> u32 {
+pub(crate) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> u32 {
     drk.get_daos()
         .await
         .unwrap_or_default()
         .iter()
         .filter(|dao| dao.params.notes_secret_key.is_some())
         .filter_map(|dao| dao.mint_height)
+        .chain(dao_scan_floor(drk))
         .min()
         .map_or(birthday, |height| height.min(birthday))
+}
+
+const KEY_DAO_SCAN_FLOOR: &[u8] = b"dao_scan_floor";
+
+/// Mint height of the oldest DAO the wallet knew when it was last reset.
+fn dao_scan_floor(drk: &drk::Drk) -> Option<u32> {
+    let tree = drk
+        .cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .ok()?;
+    let raw = tree.get(KEY_DAO_SCAN_FLOOR).ok()??;
+    Some(u32::from_le_bytes(raw.as_slice().try_into().ok()?))
+}
+
+/// Before a reset forgets where the DAOs were minted. A member who joined late
+/// has a DAO from before the wallet birthday; a scan from the birthday would
+/// never confirm it again.
+async fn save_dao_scan_floor(drk: &drk::Drk) -> Result<(), String> {
+    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
+    let heights = daos.iter().filter_map(|dao| dao.mint_height);
+    let Some(floor) = heights.chain(dao_scan_floor(drk)).min() else {
+        return Ok(());
+    };
+    drk.cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| tree.insert(KEY_DAO_SCAN_FLOOR, &floor.to_le_bytes()))
+        .map_err(|e| format!("save dao_scan_floor: {e}"))?;
+    Ok(())
 }
 
 /// Before UnifOMR moves the cursor of a wallet whose earlier syncs left no
@@ -704,6 +735,59 @@ pub(crate) fn merkle_node_from_coin_bytes(
     darkfi_sdk::crypto::MerkleNode::from_bytes(repr)
 }
 
+/// Forget what the scan found and read the chain again from the start.
+///
+/// The transactions this wallet made stay in the history: the chain cannot tell
+/// them. Without them a send that waits for a block vanishes and frees the coins
+/// it spends, and a token freeze has no token.
+pub(crate) async fn reset_for_rescan(
+    drk: &drk::Drk,
+    client: &crate::lightwallet_client::LightwalletClient,
+) -> Result<u32, String> {
+    let mut own = Vec::new();
+    for (hash, _, _) in drk.get_txs_history().await.map_err(|e| e.to_string())? {
+        let (status, height, tx) = match drk.get_tx_history_record(&hash).await {
+            Ok((_, status, height, tx)) => (status, height, tx),
+            Err(e @ darkfi::Error::DatabaseError(_)) => return Err(e.to_string()),
+            Err(e) => {
+                // Rescan is how a damaged row is repaired.
+                tracing::warn!(target: "wallet-sync", "unreadable history row dropped: {e}");
+                continue;
+            }
+        };
+        // A row that the scan made up from outputs hashes to something else.
+        if tx.hash().to_string() == hash {
+            own.push((tx, status, height));
+        }
+    }
+
+    // The reset deletes these rows, so until all are back the app must not be
+    // able to stop with only a part of the change on disk.
+    ensure_no_dangling_coin_tx(drk).await;
+    let sql = async |query: &str| {
+        let done = drk.wallet.exec_sql(query, vec![]).await;
+        done.map_err(|e| format!("rescan {query}: {e}"))
+    };
+    sql("BEGIN IMMEDIATE").await?;
+    let mut guard = CoinTxRollbackGuard::new(true);
+    let reset = async {
+        let affected = rewind_wallet_after_reorg(drk, Some(client), 0).await?;
+        for (tx, status, height) in own {
+            drk.put_tx_history_record(&tx, &status, height)
+                .await
+                .map_err(|e| format!("keep a sent transaction: {e}"))?;
+        }
+        sql("COMMIT").await?;
+        Ok(affected)
+    };
+    let affected = reset.await;
+    if affected.is_err() {
+        let _ = sql("ROLLBACK").await;
+    }
+    guard.disarm();
+    affected
+}
+
 /// Rewind coins, Money Merkle tree, scan cursor, and tx history after a reorg.
 ///
 /// Prefers `drk.reset_to_height` (inverse diffs). LWD-only wallets rebuild the
@@ -730,6 +814,15 @@ pub(crate) async fn rewind_wallet_after_reorg(
         )
         .await
         .map_err(|e| format!("Failed to un-spend post-reorg coins: {e}"))?;
+    if rollback_height == 0 {
+        save_dao_scan_floor(drk).await?;
+        // This rewind succeeds and leaves an empty Money tree. Marks that stay
+        // would pass it as complete, so they go first.
+        set_merkle_from_genesis(drk, false)?;
+        clear_merkle_tree_height(drk)?;
+        clear_merkle_rebuild_height(drk)?;
+    }
+    crate::dao_compact::rewind_compact_records(drk, rollback_height).await?;
 
     let mut reset_out = Vec::new();
     let reset_ok = drk
@@ -749,16 +842,7 @@ pub(crate) async fn rewind_wallet_after_reorg(
         {
             let _ = tree.clear();
         }
-        for tree_name in [
-            drk::dao::KVDB_MERKLE_TREES_DAO_DAOS,
-            drk::dao::KVDB_MERKLE_TREES_DAO_PROPOSALS,
-        ] {
-            if let Ok(name) = std::str::from_utf8(tree_name) {
-                if let Ok(tree) = drk.cache.kvdb.open_tree_default(name) {
-                    let _ = tree.clear();
-                }
-            }
-        }
+        let _ = drk.reset_dao_trees(&mut reset_out);
         let _ = set_merkle_from_genesis(drk, false);
         let _ = clear_merkle_tree_height(drk);
         let _ = clear_merkle_rebuild_height(drk);
@@ -769,13 +853,18 @@ pub(crate) async fn rewind_wallet_after_reorg(
     // get_last_scanned_block reads the highest key, so drop the stale tail first.
     remove_scanned_blocks_above(&drk.cache.scanned_blocks, scan_height)?;
     persist_scanned_height(drk, scan_height)?;
-    save_block_anchors(drk, &load_block_anchors(drk, scan_height))?;
+    // Block 0 is scanned again too, so an anchor there is no longer known to be
+    // on the chain. Kept from a replaced chain, it would look like a reorg for ever.
+    let anchors = match scan_height {
+        0 => Vec::new(),
+        _ => load_block_anchors(drk, scan_height),
+    };
+    save_block_anchors(drk, &anchors)?;
     if trial_scan_height(drk).is_some_and(|height| height > scan_height) {
         set_trial_scan_height(drk, scan_height)?;
     }
     let txs_affected =
         crate::transactions::invalidate_transactions_above(drk, rollback_height).await?;
-    crate::dao_compact::rewind_compact_records(drk, rollback_height).await?;
     Ok(txs_affected)
 }
 
@@ -1353,8 +1442,6 @@ pub async fn remember_own_outputs_from_tx(
     drk: &drk::Drk,
     tx: &darkfi::tx::Transaction,
 ) -> Result<(), String> {
-    use darkfi_money_contract::client::MoneyNote;
-
     let secrets = all_money_note_secrets(drk).await?;
     if secrets.is_empty() {
         return Ok(());
@@ -1362,14 +1449,8 @@ pub async fn remember_own_outputs_from_tx(
     let (height, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
 
     for output in crate::lightwallet_client::visible_money_outputs(tx).await? {
-        let mut matched = None;
-        for secret in &secrets {
-            if let Ok(note) = output.note.decrypt::<MoneyNote>(secret) {
-                matched = Some((note, *secret));
-                break;
-            }
-        }
-        if let Some((note, secret)) = matched {
+        let own = crate::note_batch::open_own_note(&secrets, &output.note, &output.coin);
+        if let Some((note, secret)) = own {
             if let Err(e) = remember_own_output(drk, height, &output.coin, &note, &secret).await {
                 tracing::warn!(target: "wallet-tx", "remember own output: {e}");
             }

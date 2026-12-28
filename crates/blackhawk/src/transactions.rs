@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::sync::{Mutex, RwLock};
 
 use darkfi::tx::Transaction;
-use darkfi_money_contract::{client::MoneyNote, model::MoneyTransferParamsV1, MoneyFunction};
+use darkfi_money_contract::{model::MoneyTransferParamsV1, MoneyFunction};
 use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
 use darkfi_sdk::crypto::keypair::Address;
 use darkfi_sdk::crypto::ContractId;
@@ -473,16 +473,11 @@ pub(crate) async fn resolve_outgoing_omr_clue(
 /// Compact output that this wallet cannot decrypt. That is the payment.
 /// Several foreign outputs, or none, keep the historical index 0.
 async fn payment_output_index(drk: &Drk, tx: &Transaction) -> Result<u32, String> {
-    use darkfi_money_contract::client::MoneyNote;
-
     let secrets = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
     let visible = crate::lightwallet_client::visible_money_outputs(tx).await?;
     let mut foreign = Vec::new();
     for output in &visible {
-        let ours = secrets
-            .iter()
-            .any(|secret| output.note.decrypt::<MoneyNote>(secret).is_ok());
-        if !ours {
+        if crate::note_batch::open_own_note(&secrets, &output.note, &output.coin).is_none() {
             foreign.push(output.index);
         }
     }
@@ -724,18 +719,12 @@ async fn decrypt_user_memo_from_secrets(
             if output.tx_local {
                 continue;
             }
-            for secret in secrets {
-                if let Ok(note) = output.note.decrypt::<MoneyNote>(secret) {
-                    // MoneyNote::memo is plain user text (OMR metadata is in omr_metadata_enc).
-                    if !note.memo.is_empty() {
-                        if let Ok(s) = String::from_utf8(note.memo) {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                return Ok(Some(t.to_string()));
-                            }
-                        }
-                    }
-                    break;
+            let own = crate::note_batch::open_own_note(secrets, &output.note, &output.coin);
+            // MoneyNote::memo is plain user text (OMR metadata is in omr_metadata_enc).
+            if let Some(memo) = own.and_then(|(note, _)| String::from_utf8(note.memo).ok()) {
+                let t = memo.trim();
+                if !t.is_empty() {
+                    return Ok(Some(t.to_string()));
                 }
             }
         }
@@ -1136,7 +1125,10 @@ mod tests {
     fn transfer_note_memo_encrypts_and_decrypts_from_tx() {
         use darkfi::tx::Transaction;
         use darkfi::zk::halo2::Field;
-        use darkfi_money_contract::model::{Coin, Output, DARK_TOKEN_ID};
+        use darkfi_money_contract::{
+            client::MoneyNote,
+            model::{CoinAttributes, Output, DARK_TOKEN_ID},
+        };
         use darkfi_sdk::{
             crypto::{
                 note::AeadEncryptedNote, BaseBlind, FuncId, PublicKey, ScalarBlind, SecretKey,
@@ -1174,7 +1166,17 @@ mod tests {
         let enc_recipient =
             AeadEncryptedNote::encrypt(&recipient_note, &recipient_pk, &mut OsRng).unwrap();
         let enc_change = AeadEncryptedNote::encrypt(&change_note, &sender_pk, &mut OsRng).unwrap();
-        let dummy_coin = Coin::from(pallas::Base::ZERO);
+        let coin_of = |note: &MoneyNote, public_key: PublicKey| {
+            CoinAttributes {
+                public_key,
+                value: note.value,
+                token_id: note.token_id,
+                spend_hook: note.spend_hook,
+                user_data: note.user_data,
+                blind: note.coin_blind,
+            }
+            .to_coin()
+        };
 
         let params = MoneyTransferParamsV1 {
             inputs: Vec::new(),
@@ -1182,14 +1184,14 @@ mod tests {
                 Output {
                     value_commit: pallas::Point::default(),
                     token_commit: pallas::Base::ZERO,
-                    coin: dummy_coin,
+                    coin: coin_of(&change_note, sender_pk),
                     note: enc_change,
                     tx_local: false,
                 },
                 Output {
                     value_commit: pallas::Point::default(),
                     token_commit: pallas::Base::ZERO,
-                    coin: dummy_coin,
+                    coin: coin_of(&recipient_note, recipient_pk),
                     note: enc_recipient,
                     tx_local: false,
                 },
@@ -1215,6 +1217,17 @@ mod tests {
         let sender_found =
             smol::block_on(decrypt_user_memo_from_secrets(&[sender_sk], &tx)).unwrap();
         assert_eq!(sender_found, None);
+
+        // The text of a note that does not describe its coin is not shown.
+        let mut false_params = params;
+        false_params.outputs[1].coin = false_params.outputs[0].coin;
+        let mut data = vec![MoneyFunction::TransferV1 as u8];
+        smol::block_on(false_params.encode_async(&mut data)).unwrap();
+        let mut false_tx = tx;
+        false_tx.calls[0].data.data = data;
+        let found =
+            smol::block_on(decrypt_user_memo_from_secrets(&[recipient_sk], &false_tx)).unwrap();
+        assert_eq!(found, None);
     }
 
     #[test]

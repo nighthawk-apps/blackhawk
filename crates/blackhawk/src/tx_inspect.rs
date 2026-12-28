@@ -3,7 +3,6 @@
 use darkfi::tx::Transaction;
 use darkfi_dao_contract::DaoFunction;
 use darkfi_money_contract::{
-    client::MoneyNote,
     model::{MoneyAuthTokenFreezeParamsV1, TokenId},
     MoneyFunction,
 };
@@ -102,12 +101,10 @@ async fn sum_own_drk_outputs(drk: &Drk, tx: &Transaction) -> Result<u64, String>
     let secrets = crate::sync::all_money_note_secrets(drk).await?;
     let mut total = 0u64;
     for output in crate::lightwallet_client::visible_money_outputs(tx).await? {
-        for secret in &secrets {
-            if let Ok(note) = output.note.decrypt::<MoneyNote>(secret) {
-                if note.token_id == *DARK_TOKEN_ID {
-                    total = total.saturating_add(note.value);
-                }
-                break;
+        let own = crate::note_batch::open_own_note(&secrets, &output.note, &output.coin);
+        if let Some((note, _)) = own {
+            if note.token_id == *DARK_TOKEN_ID {
+                total = total.saturating_add(note.value);
             }
         }
     }

@@ -212,8 +212,6 @@ async fn own_output_clue_secrets(
     drk: &Drk,
     tx: &darkfi::tx::Transaction,
 ) -> Result<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>, String> {
-    use darkfi_money_contract::client::MoneyNote;
-
     let wallet = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
     let default = drk.default_secret().await.map_err(|e| e.to_string())?;
     let secrets = crate::sync::all_money_note_secrets(drk).await?;
@@ -221,11 +219,10 @@ async fn own_output_clue_secrets(
     Ok(outputs
         .iter()
         .filter_map(|output| {
-            let reads =
-                |s: &&darkfi_sdk::crypto::SecretKey| output.note.decrypt::<MoneyNote>(s).is_ok();
-            let secret = secrets.iter().find(reads)?;
-            let secret = if wallet.contains(secret) {
-                &default
+            let (_, secret) =
+                crate::note_batch::open_own_note(&secrets, &output.note, &output.coin)?;
+            let secret = if wallet.contains(&secret) {
+                default
             } else {
                 secret
             };
@@ -1238,6 +1235,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `tx` with the coin that `other` pays, and still its own note.
+    fn with_coin_of(
+        mut tx: darkfi::tx::Transaction,
+        other: &darkfi::tx::Transaction,
+    ) -> darkfi::tx::Transaction {
+        use darkfi_money_contract::model::MoneyTransferParamsV1;
+
+        let params = |tx: &darkfi::tx::Transaction| -> MoneyTransferParamsV1 {
+            darkfi_serial::deserialize(&tx.calls[0].data.data[1..]).unwrap()
+        };
+        let mut changed = params(&tx);
+        changed.outputs[0].coin = params(other).outputs[0].coin;
+        tx.calls[0].data.data.truncate(1);
+        tx.calls[0]
+            .data
+            .data
+            .extend(darkfi_serial::serialize(&changed));
+        tx
+    }
+
     /// A payment of `value` DRK into the treasury `user_data`.
     fn payment_into_treasury(
         value: u64,
@@ -1503,6 +1520,14 @@ mod tests {
                 assert_eq!(clue_secret(&address).await, [repr(&default)]);
             }
             assert!(clue_secret(&other).await.is_empty());
+
+            // A note for the wallet on the coin of someone else is not its output.
+            let tx = with_coin_of(
+                payment_into_treasury(5, pallas::Base::from(7), &notes.public),
+                &payment_into_treasury(5, pallas::Base::from(7), &other),
+            );
+            let own = own_output_clue_secrets(&drk, &tx).await.unwrap();
+            assert!(own.is_empty());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

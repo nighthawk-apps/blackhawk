@@ -1047,7 +1047,11 @@ impl SyncEngine {
         state.status = LightSyncStatus::Syncing;
         state.refresh_messages();
         drop(state);
-        self.forget_accepted_blocks_above(target_height);
+        if target_height == 0 {
+            self.clear_last_accepted_block();
+        } else {
+            self.forget_accepted_blocks_above(target_height);
+        }
 
         tracing::info!(
             target: "sync-engine",

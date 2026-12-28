@@ -1,0 +1,2 @@
+- A payment whose encrypted note names another amount than its coin is not counted. The sender writes the note and the chain does not compare the two, so a payment of 0.00000001 DRK could show any amount and any message in the history.
+- DarkIRC messages that arrive over the mesh and are larger than 4 KiB are not passed on. DarkIRC nodes disconnect a peer that serves them.

@@ -80,6 +80,13 @@ pub async fn rewind_compact_records(drk: &Drk, rollback_height: u32) -> Result<(
             .await
             .map_err(|e| format!("dao reorg: {e}"))?;
     }
+    let mut output = Vec::new();
+    drk.unconfirm_daos_after(&rollback_height, &mut output)
+        .await
+        .map_err(|e| format!("DAO reorg: {e}"))?;
+    drk.unconfirm_dao_proposals_after(&rollback_height, &mut output)
+        .await
+        .map_err(|e| format!("DAO proposal reorg: {e}"))?;
     drk.unfreeze_mint_authorities_after(&rollback_height, &mut Vec::new())
         .await
         .map_err(|e| format!("token freeze reorg: {e}"))?;
@@ -726,11 +733,13 @@ fn earlier_proposal(
 ) -> Result<Option<ProposalRecord>, String> {
     let (_, note): (pallas::Base, AeadEncryptedNote) =
         deserialize(&call.payload).map_err(|e| format!("propose payload: {e}"))?;
+    // drk stores no proposal of a DAO that is not in the wallet.
+    let known = |proposal: &DaoProposal| daos.iter().any(|dao| dao.bulla() == proposal.dao_bulla);
     let proposal = daos
         .iter()
         .filter_map(|dao| dao.params.proposals_secret_key)
         .filter_map(|secret| note.decrypt::<DaoProposal>(&secret).ok())
-        .find(|proposal| proposal.to_bulla() == *bulla);
+        .find(|proposal| proposal.to_bulla() == *bulla && known(proposal));
     Ok(proposal.map(|proposal| ProposalRecord {
         proposal,
         data: None,
@@ -956,6 +965,7 @@ mod tests {
         let mut out = Vec::new();
         drk.initialize_money(&mut out).await.unwrap();
         drk.initialize_dao().await.unwrap();
+        drk.initialize_deployooor().await.unwrap();
 
         // Seed one nullifier into KVDB_MONEY_SMT_TREE so snapshots are non-empty.
         {
@@ -1469,6 +1479,84 @@ mod tests {
         });
     }
 
+    /// The wallet went on showing a group whose block a reorg had removed.
+    #[test]
+    fn a_reorg_takes_back_the_group_and_its_proposals() {
+        with_dao_wallet("dao-reorg", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (_, calls) = chain_calls(&dao, two_strangers);
+            let minted = async || drk.get_dao_by_name("alpha").await.unwrap().mint_height;
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            crate::sync::persist_scanned_height(&drk, 20).unwrap();
+            crate::sync::rewind_wallet_after_reorg(&drk, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(minted().await, Some(10));
+            assert!(drk.get_proposals().await.unwrap().is_empty());
+            let trees = drk.get_dao_trees().await.unwrap();
+            let sizes = [&trees.0, &trees.1].map(|tree| tree.current_position());
+            assert_eq!(sizes, [None, None], "leaves of undone calls stayed");
+
+            crate::sync::rewind_wallet_after_reorg(&drk, None, 9)
+                .await
+                .unwrap();
+            assert_eq!(minted().await, None);
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            assert_eq!(minted().await, Some(10));
+
+            // A proposal made here keeps its row, to be found in another block.
+            let mut own = drk.get_proposals().await.unwrap().remove(0);
+            assert!(own.mint_height.is_some());
+            own.data = Some(vec![1]);
+            drk.put_dao_proposal(&own).await.unwrap();
+            rewind_compact_records(&drk, 10).await.unwrap();
+            assert_eq!(drk.get_proposals().await.unwrap()[0].mint_height, None);
+        });
+    }
+
+    /// A member who joined late has a group from before the wallet birthday. A
+    /// rescan from the birthday never found it again.
+    #[test]
+    fn a_rescan_goes_back_to_the_block_of_an_old_group() {
+        with_dao_wallet("dao-rescan", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (_, calls) = chain_calls(&dao, two_strangers);
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            for _ in 0..2 {
+                crate::sync::rewind_wallet_after_reorg(&drk, None, 0)
+                    .await
+                    .unwrap();
+                assert_eq!(crate::sync::first_payment_height(&drk, 100).await, 10);
+            }
+        });
+    }
+
+    /// Anyone who proposes in another DAO can encrypt that proposal to this DAO's
+    /// members. Rebuilding the trees then failed, and with it every DAO transaction.
+    #[test]
+    fn a_proposal_of_an_unknown_dao_does_not_stop_the_tree_rebuild() {
+        with_dao_wallet("dao-foreign", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (_, mut calls) = chain_calls(&dao, |_| Vec::new());
+            let proposal = DaoProposal {
+                auth_calls: vec![],
+                creation_blockwindow: 2,
+                duration_blockwindows: 5,
+                user_data: pallas::Base::ZERO,
+                dao_bulla: DaoBulla::from(pallas::Base::from(99u64)),
+                blind: Blind::random(&mut OsRng),
+            };
+            let to = dao.params.dao.proposals_public_key;
+            let note = AeadEncryptedNote::encrypt(&proposal, &to, &mut OsRng).unwrap();
+            calls[1].bulla = proposal.to_bulla().to_bytes().to_vec();
+            calls[1].payload = serialize(&(pallas::Base::ZERO, note));
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            assert!(drk.get_proposals().await.unwrap().is_empty());
+            install_dao_trees(&drk, &calls).await.unwrap();
+            assert!(drk.get_proposals().await.unwrap().is_empty());
+        });
+    }
+
     #[test]
     fn the_wallet_recognises_its_own_vote() {
         use darkfi_sdk::crypto::util::poseidon_hash;
@@ -1548,6 +1636,14 @@ mod tests {
 
             rewind_compact_records(&drk, 19).await.unwrap();
             assert_eq!(frozen().await, [false, false], "the block is gone");
+
+            // A rescan finds the freeze again, but only this copy tells the token.
+            let url = "http://127.0.0.1:1".to_string();
+            let client = crate::lightwallet_sync::SyncEngine::new(url).lightwallet_client();
+            crate::sync::reset_for_rescan(&drk, &client).await.unwrap();
+            assert_eq!(frozen().await, [false, false]);
+            record_func_events(&drk, &events).unwrap();
+            assert_eq!(frozen().await, [false, true]);
         });
     }
 }

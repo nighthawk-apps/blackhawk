@@ -1583,6 +1583,8 @@ pub(super) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &st
         drk.initialize_wallet().await.unwrap();
         drk.initialize_money(&mut Vec::new()).await.unwrap();
         drk.initialize_dao().await.unwrap();
+        // Without these tables, as in no app, a full reset stops half way.
+        drk.initialize_deployooor().await.unwrap();
         check(drk, &dir).await;
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -2102,6 +2104,159 @@ fn a_send_that_never_lands_gives_its_coins_back() {
         let history = drk.read().await.get_txs_history().await.unwrap();
         assert_eq!(history, [(tx_hash, "Failed".to_string(), None)]);
         assert_eq!(check(200, Ok(false)).await, Ok(0));
+    });
+}
+
+/// A rescan deletes the history and puts the own transactions back. One that
+/// stopped half way lost them, and with them the hold on their coins.
+#[test]
+fn a_rescan_that_fails_changes_nothing() {
+    with_test_wallet("rescan-fails", async |drk, _| {
+        persist_scanned_height(&drk, 60).unwrap();
+        let tx_hash = reserve_for_send(&drk).await;
+        let refuse = "CREATE TRIGGER full BEFORE INSERT ON transactions_history \
+                      BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        drk.wallet.exec_sql(refuse, vec![]).await.unwrap();
+
+        let engine = SyncEngine::new("http://127.0.0.1:1".into());
+        let rescan = reset_for_rescan(&drk, &engine.lightwallet_client()).await;
+        assert!(rescan.is_err());
+        let history = drk.get_txs_history().await.unwrap();
+        assert_eq!(history, [(tx_hash, "PendingBroadcast".to_string(), None)]);
+        let coins = drk.get_coins(true).await.unwrap();
+        let held: Vec<_> = coins.iter().map(|row| (row.0.note.value, row.2)).collect();
+        assert_eq!(held, [(9, true), (4, false)]);
+    });
+}
+
+/// The app can be closed between a rewind and the next scanned block. A hash of
+/// the old first block that stayed on disk would then undo every later scan.
+#[test]
+fn a_rewind_to_the_start_forgets_the_saved_block_hashes() {
+    with_test_wallet("rewind-anchors", async |drk, _| {
+        persist_scanned_height(&drk, 5).unwrap();
+        save_block_anchors(&drk, &[(0, [1; 32]), (5, [2; 32])]).unwrap();
+        rewind_wallet_after_reorg(&drk, None, 0).await.unwrap();
+        assert_eq!(load_block_anchors(&drk, u32::MAX), []);
+    });
+}
+
+/// The coins of a send came back spendable when a reorg or a rescan deleted them
+/// and the scan found them again. The send could still be in the mempool, and a
+/// rescan also dropped it from the history.
+#[test]
+fn a_pending_send_keeps_its_coins_when_they_are_found_again() {
+    use darkfi_sdk::crypto::{note::AeadEncryptedNote, PublicKey};
+    use darkfi_sdk::pasta::group::ff::PrimeField;
+
+    for rescan in [false, true] {
+        with_test_wallet("found-again", async |drk, _| {
+            persist_scanned_height(&drk, 60).unwrap();
+            let tx_hash = reserve_for_send(&drk).await;
+            let coins = drk.get_coins(true).await.unwrap();
+            let held = coins.iter().find(|row| row.2).unwrap().0.clone();
+            if rescan {
+                // A row nobody can read does not stop the rescan that repairs it.
+                drk.wallet
+                    .exec_sql(
+                        "INSERT INTO transactions_history VALUES ('damaged', 'Confirmed', 7, X'00');",
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                let engine = SyncEngine::new("http://127.0.0.1:1".into());
+                reset_for_rescan(&drk, &engine.lightwallet_client())
+                    .await
+                    .unwrap();
+            } else {
+                rewind_wallet_after_reorg(&drk, None, 40).await.unwrap();
+            }
+            assert!(drk.get_coins(true).await.unwrap().is_empty());
+            let history = drk.get_txs_history().await.unwrap();
+            assert_eq!(
+                history,
+                [(tx_hash.clone(), "PendingBroadcast".to_string(), None)]
+            );
+
+            let to = PublicKey::from_secret(held.secret);
+            let note = AeadEncryptedNote::encrypt(&held.note, &to, &mut rand::rngs::OsRng).unwrap();
+            let block = make_omr_block(
+                50,
+                [50; 32],
+                [49; 32],
+                [150; 32],
+                held.coin.inner().to_repr(),
+                darkfi_serial::serialize(&note),
+                0,
+            );
+            let window = scan_window(41..=60, true, vec![block]);
+            apply_omr_sparse_window(&drk, &window).await.unwrap();
+            let coins = drk.get_coins(true).await.unwrap();
+            let row = (coins[0].2, coins[0].3, coins[0].4.as_str());
+            assert_eq!(row, (true, None, tx_hash.as_str()), "rescan: {rescan}");
+
+            // It is still given back when the send never lands.
+            let drk: DrkPtr = std::sync::Arc::new(smol::lock::RwLock::new(drk));
+            for tip in [100, 110, 130] {
+                reservations::release_lost_sends(&drk, tip, async |_| Ok(false))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(spendable(&drk).await, [9]);
+        });
+    }
+}
+
+/// Consensus does not compare a note with its coin. A payment of one atomic unit
+/// could carry a note that claims any amount, and history showed that amount.
+#[test]
+fn a_note_that_does_not_match_its_coin_is_not_income() {
+    use darkfi_money_contract::{
+        model::{MoneyTransferParamsV1, Output},
+        MoneyFunction,
+    };
+    use darkfi_sdk::crypto::{contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, Keypair};
+    use darkfi_sdk::{dark_tree::DarkLeaf, pasta::pallas, ContractCall};
+
+    with_test_wallet("false-note", async |drk, _| {
+        let keys = Keypair::random(&mut rand::rngs::OsRng);
+        drk.import_money_secrets(vec![keys.secret], &mut Vec::new())
+            .await
+            .unwrap();
+        let (honest, coin) = payment_to(&keys, 1);
+        let (claim, _) = payment_to(&keys, 1_000_000);
+        let (_, other_coin) = payment_to(&keys, 2);
+        let output = |note, coin| Output {
+            value_commit: pallas::Point::default(),
+            token_commit: pallas::Base::from(0),
+            coin,
+            note: AeadEncryptedNote::encrypt(note, &keys.public, &mut rand::rngs::OsRng).unwrap(),
+            tx_local: false,
+        };
+        let params = MoneyTransferParamsV1 {
+            inputs: Vec::new(),
+            outputs: vec![output(&honest, coin), output(&claim, other_coin)],
+        };
+        let mut data = vec![MoneyFunction::TransferV1 as u8];
+        data.extend(darkfi_serial::serialize(&params));
+        let tx = darkfi::tx::Transaction {
+            calls: vec![DarkLeaf {
+                data: ContractCall {
+                    contract_id: *MONEY_CONTRACT_ID,
+                    data,
+                },
+                parent_index: None,
+                children_indexes: vec![],
+            }],
+            ..Default::default()
+        };
+        let hash = tx.hash().to_string();
+        let net = crate::tx_inspect::net_value_atomic(&drk, &tx, &hash).await;
+        assert_eq!(net, Ok(1));
+        remember_own_outputs_from_tx(&drk, &tx).await.unwrap();
+        let coins = drk.get_coins(true).await.unwrap();
+        let values: Vec<u64> = coins.iter().map(|row| row.0.note.value).collect();
+        assert_eq!(values, [1]);
     });
 }
 

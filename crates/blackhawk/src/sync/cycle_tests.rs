@@ -15,6 +15,11 @@ struct Chain {
 }
 
 impl Chain {
+    /// A chain that was replaced from the start has an empty first block.
+    fn has_output(self, height: u32) -> bool {
+        height > 0 || self.fork > 0
+    }
+
     fn hash(self, height: u32) -> Vec<u8> {
         let mut hash = vec![u8::from(height >= self.fork) + 1; 32];
         hash[..4].copy_from_slice(&height.to_be_bytes());
@@ -165,13 +170,17 @@ impl tower::Service<HttpRequest> for Server {
                 }
                 "GetCompactOutputBodies" => {
                     stream(request, move |r| {
-                        heights(r).map(|h| chain.body(h)).collect()
+                        heights(r)
+                            .filter(|h| chain.has_output(*h))
+                            .map(|h| chain.body(h))
+                            .collect()
                     })
                     .await
                 }
                 "GetNoteCommitments" => {
                     stream(request, move |r| {
                         heights(r)
+                            .filter(|h| chain.has_output(*h))
                             .map(|height| proto::NoteCommitmentUpdate {
                                 height,
                                 coins: vec![chain.coin(height)],
@@ -327,6 +336,32 @@ fn syncing_gives_back_the_coins_of_a_lost_send() {
     });
 }
 
+/// The app is opened while its server is behind. That server does not know a new
+/// send, and the blocks it catches up on are old. They counted as the wait, so a
+/// payment still on its way was marked failed and its coins came back.
+#[test]
+fn a_server_that_is_behind_does_not_end_the_wait_for_a_send() {
+    tests::with_test_wallet("cycle-behind", async |drk, _| {
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let url = serve(&chain);
+        tests::reserve_for_send(&drk).await;
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        run_sync_cycle_fenced(&drk, &SyncEngine::new(url.clone()))
+            .await
+            .unwrap();
+
+        let engine = SyncEngine::new(url);
+        for (tip, spendable) in [(28, 4), (38, 4), (58, 4), (60, 4), (80, 9)] {
+            chain.lock().unwrap().tip = tip;
+            run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+            assert_eq!(tests::spendable(&drk).await, [spendable], "at {tip}");
+        }
+    });
+}
+
 /// A testnet that starts over is much shorter than what the wallet has read,
 /// so no window is fetched that could show the replaced blocks.
 #[test]
@@ -433,5 +468,65 @@ fn a_rescan_starts_at_the_birthday() {
         let first = load_block_anchors(&wallet, u32::MAX)[0].0;
         assert_eq!(first, 30);
         assert_eq!(reorgs.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    });
+}
+
+/// The wallet kept the hash of the old first block. The new chain has no output
+/// there that would have replaced it, so every cycle after the first saw a reorg.
+#[test]
+fn a_replaced_first_block_is_rolled_back_once() {
+    tests::with_test_wallet("cycle-new-genesis", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let url = serve(&chain);
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        run_sync_cycle_fenced(&drk, &SyncEngine::new(url.clone()))
+            .await
+            .unwrap();
+
+        let engine = SyncEngine::new(url);
+        for tip in [25, 30] {
+            *chain.lock().unwrap() = Chain { tip, fork: 0 };
+            for _ in 0..3 {
+                run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+            }
+            assert!(!engine.needs_reorg_recovery(), "at {tip}");
+            assert_eq!(scanned(&drk).await, tip);
+        }
+    });
+}
+
+/// Rescan empties the Money tree. The marks of the old one stayed, so the empty
+/// tree passed as complete and nothing built it again.
+#[test]
+fn a_rescan_builds_the_money_tree_again() {
+    tests::with_test_wallet("cycle-rescan-tree", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        let engine = SyncEngine::new(serve(&chain));
+        let after_two_cycles = async || {
+            for _ in 0..2 {
+                run_sync_cycle_fenced(&drk, &engine).await.unwrap();
+            }
+            let wallet = drk.read().await;
+            let spendable = is_money_tree_spendable(
+                merkle_from_genesis(&wallet),
+                merkle_rebuild_height(&wallet),
+                merkle_tree_height(&wallet),
+                50,
+            );
+            (spendable, wallet.get_money_tree().await.unwrap().root(0))
+        };
+        let before = after_two_cycles().await;
+        assert!(before.0);
+        engine.request_rescan();
+        assert_eq!(after_two_cycles().await, before);
     });
 }

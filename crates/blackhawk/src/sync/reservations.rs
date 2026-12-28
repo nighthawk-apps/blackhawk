@@ -81,6 +81,37 @@ async fn reserved_coins(
     Ok(by_tx)
 }
 
+/// Inputs of the sends that wait for a block, by nullifier: the transaction hash.
+///
+/// A reorg or a rescan deletes coins and the scan finds them again. The send may
+/// still be in the mempool, so a coin it spends has to come back reserved.
+pub(super) async fn inputs_of_pending_sends(
+    drk: &drk::Drk,
+    history: &[(String, String, Option<u32>)],
+) -> std::collections::HashMap<Vec<u8>, String> {
+    use darkfi_money_contract::client::money_call_nullifiers;
+    use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
+
+    let mut inputs = std::collections::HashMap::new();
+    for (tx_hash, status, height) in history {
+        if height.is_some() || !matches!(status.as_str(), "Broadcasted" | "PendingBroadcast") {
+            continue;
+        }
+        let Ok((_, _, _, tx)) = drk.get_tx_history_record(tx_hash).await else {
+            continue;
+        };
+        for call in &tx.calls {
+            if call.data.contract_id != *MONEY_CONTRACT_ID || call.data.data.is_empty() {
+                continue;
+            }
+            for nullifier in money_call_nullifiers(&call.data).await.unwrap_or_default() {
+                inputs.insert(nullifier.to_bytes().to_vec(), tx_hash.clone());
+            }
+        }
+    }
+    inputs
+}
+
 /// Give back the coins of sends that the network does not have.
 ///
 /// Call this only when the wallet has scanned up to `tip`: a payment that was

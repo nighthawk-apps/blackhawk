@@ -12,7 +12,7 @@ use std::io::Cursor;
 
 use blackhawk_scan::Ephemeral;
 use darkfi_money_contract::client::MoneyNote;
-use darkfi_money_contract::model::CoinAttributes;
+use darkfi_money_contract::model::{Coin, CoinAttributes};
 use darkfi_sdk::crypto::note::AeadEncryptedNote;
 use darkfi_sdk::crypto::util::fp_mod_fv;
 use darkfi_sdk::crypto::{PublicKey, SecretKey};
@@ -119,6 +119,23 @@ fn open_chunk(
             Some((*index, note))
         })
         .collect()
+}
+
+/// Open the note of one output with the first secret that reads it and whose
+/// coin it describes.
+///
+/// The sender writes the note and consensus does not compare it with the coin,
+/// so a note that only decrypts can claim any amount.
+pub(crate) fn open_own_note(
+    secrets: &[SecretKey],
+    note: &AeadEncryptedNote,
+    coin: &Coin,
+) -> Option<(MoneyNote, SecretKey)> {
+    let coin = coin.to_bytes();
+    secrets.iter().find_map(|secret| {
+        let opened = note.decrypt::<MoneyNote>(secret).ok()?;
+        note_matches_coin(&opened, secret, &coin).then_some((opened, *secret))
+    })
 }
 
 fn note_matches_coin(note: &MoneyNote, secret: &SecretKey, coin: &[u8]) -> bool {
