@@ -319,7 +319,6 @@ fn derive_omr_memo_key(secret_bytes: &[u8; 32], recipient_pk: &[u8; 32], nonce: 
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 /// An amount to send or issue, in atomic units. drk rounds a ninth decimal up,
 /// so an amount it cannot hold exactly is refused here.
 pub(crate) fn parse_positive_amount(label: &str, raw: &str) -> Result<u64, String> {

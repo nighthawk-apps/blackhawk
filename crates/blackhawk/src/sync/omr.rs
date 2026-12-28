@@ -806,6 +806,18 @@ pub(super) fn check_omr_capabilities_for_sync(
     Ok(scan_start <= tip)
 }
 
+fn limit_omr_addresses(recipient_pubkeys: &mut Vec<[u8; 32]>) {
+    let max = crate::omr::MAX_OMR_DETECT_PUBKEYS;
+    if recipient_pubkeys.len() > max {
+        tracing::warn!(
+            target: "wallet-sync",
+            "Wallet has {} addresses; OMR queries only the first {max} (default-first)",
+            recipient_pubkeys.len(),
+        );
+        recipient_pubkeys.truncate(max);
+    }
+}
+
 /// UnifOMR sparse sync, one window at a time:
 ///
 /// 1. Round 1: `GetUnifOmrDigestFromPool` with each detection secret's pooled
@@ -821,18 +833,6 @@ pub(super) fn check_omr_capabilities_for_sync(
 /// Never calls the full-range `GetBlockRange` on this path. The cursor moves
 /// only after commitments, nullifiers and Round 2 succeed. Returns Err when
 /// the server lacks UnifOMR or an RPC fails.
-fn limit_omr_addresses(recipient_pubkeys: &mut Vec<[u8; 32]>) {
-    let max = crate::omr::MAX_OMR_DETECT_PUBKEYS;
-    if recipient_pubkeys.len() > max {
-        tracing::warn!(
-            target: "wallet-sync",
-            "Wallet has {} addresses; OMR queries only the first {max} (default-first)",
-            recipient_pubkeys.len(),
-        );
-        recipient_pubkeys.truncate(max);
-    }
-}
-
 pub(super) async fn try_omr_sync(
     drk: &DrkPtr,
     sync_engine: &SyncEngine,
