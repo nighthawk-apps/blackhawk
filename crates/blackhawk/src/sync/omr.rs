@@ -586,12 +586,12 @@ pub(crate) async fn all_money_note_secrets(
     drk: &drk::Drk,
 ) -> Result<Vec<darkfi_sdk::crypto::SecretKey>, String> {
     let mut secrets = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
-    if let Ok(daos) = drk.get_daos().await {
-        for dao in daos {
-            if let Some(sk) = dao.params.notes_secret_key {
-                if !secrets.contains(&sk) {
-                    secrets.push(sk);
-                }
+    // Without them the scan would pass deposits to a treasury for good.
+    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
+    for dao in daos {
+        if let Some(sk) = dao.params.notes_secret_key {
+            if !secrets.contains(&sk) {
+                secrets.push(sk);
             }
         }
     }
@@ -865,12 +865,12 @@ pub(super) async fn try_omr_sync(
             }
         }
         let birthday = usable_birthday(&wallet, sync_engine, scanned)?;
-        let birthday = first_payment_height(&wallet, birthday).await;
+        let birthday = first_payment_height(&wallet, birthday).await?;
         let default_secret = wallet
             .default_secret()
             .await
             .map_err(|e| format!("Failed to get wallet secret: {e}"))?;
-        let wallet_secrets = all_money_note_secrets(&wallet).await.unwrap_or_default();
+        let wallet_secrets = all_money_note_secrets(&wallet).await?;
         let hd_secrets = crate::bootstrap::hd_derived_secrets(&wallet).await;
         let mut recipient_pubkeys: Vec<[u8; 32]> = Vec::new();
         let default_pk = wallet
@@ -879,7 +879,10 @@ pub(super) async fn try_omr_sync(
             .map_err(|e| format!("Failed to get wallet address: {e}"))?
             .to_bytes();
         recipient_pubkeys.push(default_pk);
-        let addr_rows = wallet.addresses().await.unwrap_or_default();
+        let addr_rows = wallet
+            .addresses()
+            .await
+            .map_err(|e| format!("Failed to list wallet addresses: {e}"))?;
         for (_, pubkey, _, _) in &addr_rows {
             let pk = pubkey.to_bytes();
             if !recipient_pubkeys.iter().any(|existing| existing == &pk) {

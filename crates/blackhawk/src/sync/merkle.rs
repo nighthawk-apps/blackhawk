@@ -236,16 +236,15 @@ pub(super) fn usable_birthday(
 
 /// First height that can hold a payment to this wallet: its birthday, or the
 /// block of the oldest DAO whose treasury it can read when that is earlier.
-pub(crate) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> u32 {
-    drk.get_daos()
-        .await
-        .unwrap_or_default()
+pub(crate) async fn first_payment_height(drk: &drk::Drk, birthday: u32) -> Result<u32, String> {
+    let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
+    Ok(daos
         .iter()
         .filter(|dao| dao.params.notes_secret_key.is_some())
         .filter_map(|dao| dao.mint_height)
         .chain(dao_scan_floor(drk))
         .min()
-        .map_or(birthday, |height| height.min(birthday))
+        .map_or(birthday, |height| height.min(birthday)))
 }
 
 const KEY_DAO_SCAN_FLOOR: &[u8] = b"dao_scan_floor";

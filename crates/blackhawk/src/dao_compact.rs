@@ -1519,7 +1519,7 @@ mod tests {
                 crate::sync::rewind_wallet_after_reorg(&drk, None, 0)
                     .await
                     .unwrap();
-                assert_eq!(crate::sync::first_payment_height(&drk, 100).await, 10);
+                assert_eq!(crate::sync::first_payment_height(&drk, 100).await, Ok(10));
             }
         });
     }

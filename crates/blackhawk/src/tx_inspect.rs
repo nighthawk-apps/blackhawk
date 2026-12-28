@@ -207,6 +207,7 @@ mod tests {
             .unwrap();
             drk.initialize_wallet().await.unwrap();
             drk.initialize_money(&mut Vec::new()).await.unwrap();
+            drk.initialize_dao().await.unwrap();
             let secret = Keypair::random(&mut OsRng).secret;
             drk.import_money_secrets(vec![secret], &mut Vec::new())
                 .await

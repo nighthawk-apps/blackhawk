@@ -288,7 +288,7 @@ fn hd_lookup_params(key: &str) -> Vec<(String, drk::walletdb::Value)> {
     )]
 }
 
-async fn persist_hd_seed(drk: &Drk, seed: &[u8; 32]) -> Result<(), String> {
+pub(crate) async fn persist_hd_seed(drk: &Drk, seed: &[u8; 32]) -> Result<(), String> {
     ensure_hd_meta_table(drk).await?;
     let query = format!("INSERT OR REPLACE INTO {HD_META_TABLE} (k, v) VALUES (?1, ?2);");
     drk.wallet
@@ -397,6 +397,42 @@ pub(crate) async fn hd_derived_secrets(drk: &Drk) -> Vec<darkfi_sdk::crypto::Sec
         }
     }
     secrets
+}
+
+/// How many addresses past the last known one a scan also looks for.
+const HD_LOOKAHEAD: u32 = 5;
+
+/// Secrets of the next HD addresses, which this wallet has not made yet. A wallet restored from its
+/// phrase does not know how many addresses it had.
+pub(crate) async fn hd_secrets_ahead(
+    drk: &Drk,
+) -> Result<Vec<(u32, darkfi_sdk::crypto::SecretKey)>, String> {
+    let Some(seed) = load_hd_seed(drk).await? else {
+        return Ok(Vec::new());
+    };
+    let next = load_hd_next_index(drk).await?;
+    (next..next.saturating_add(HD_LOOKAHEAD))
+        .map(|index| Ok((index, secret_key_from_seed_index(&seed, index)?)))
+        .collect()
+}
+
+/// Take in every HD address up to `last`, which was found to be in use.
+pub(crate) async fn adopt_hd_keys_through(drk: &Drk, last: u32) -> Result<(), String> {
+    let Some(seed) = load_hd_seed(drk).await? else {
+        return Ok(());
+    };
+    let next = load_hd_next_index(drk).await?;
+    if last < next {
+        return Ok(());
+    }
+    let secrets = (next..=last)
+        .map(|index| secret_key_from_seed_index(&seed, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut output = Vec::new();
+    drk.import_money_secrets(secrets, &mut output)
+        .await
+        .map_err(|e| format!("import hd keys: {e}"))?;
+    persist_hd_next_index(drk, last.saturating_add(1)).await
 }
 
 /// Derive the next HD address (index >= 1). Never creates a random key.

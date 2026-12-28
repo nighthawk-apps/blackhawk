@@ -1747,6 +1747,94 @@ fn a_restored_wallet_shows_its_own_payment_as_sent() {
     });
 }
 
+/// The phrase does not say how many addresses the wallet had. Only the first one
+/// was looked for, so payments to the others stayed invisible.
+#[test]
+fn a_restored_wallet_finds_payments_to_its_other_addresses() {
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{note::AeadEncryptedNote, Blind, FuncId, PublicKey, SecretKey};
+    use darkfi_sdk::pasta::group::ff::{Field, PrimeField};
+    use darkfi_sdk::pasta::pallas;
+
+    let pay = |height: u8, secret: SecretKey| {
+        let public_key = PublicKey::from_secret(secret);
+        let note = MoneyNote {
+            value: u64::from(height),
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::from(pallas::Base::ZERO),
+            user_data: pallas::Base::ZERO,
+            coin_blind: Blind(pallas::Base::from(u64::from(height))),
+            value_blind: Blind(pallas::Scalar::from(2u64)),
+            token_blind: Blind(pallas::Base::from(3u64)),
+            memo: Vec::new(),
+        };
+        let coin = CoinAttributes {
+            public_key,
+            value: note.value,
+            token_id: note.token_id,
+            spend_hook: note.spend_hook,
+            user_data: note.user_data,
+            blind: note.coin_blind,
+        }
+        .to_coin();
+        let sealed = AeadEncryptedNote::encrypt(&note, &public_key, &mut rand::rngs::OsRng);
+        make_omr_block(
+            height.into(),
+            [height; 32],
+            [height - 1; 32],
+            [100 + height; 32],
+            coin.inner().to_repr(),
+            darkfi_serial::serialize(&sealed.unwrap()),
+            3,
+        )
+    };
+
+    with_test_wallet("restored-addresses", async |drk, _| {
+        let phrase = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
+        let seed = phrase.secret.inner().to_repr();
+        crate::bootstrap::persist_hd_seed(&drk, &seed)
+            .await
+            .unwrap();
+        let ahead = crate::bootstrap::hd_secrets_ahead(&drk).await.unwrap();
+        let address =
+            |index: u32| crate::mnemonic::secret_key_from_seed_index(&seed, index).unwrap();
+        assert!(ahead.iter().all(|(index, _)| *index != 6));
+
+        // Block 1 pays address 6, which is only in reach once block 2 has shown address 3.
+        let mut window = scan_window(1..=2, true, vec![pay(1, address(6)), pay(2, address(3))]);
+        let mut secrets = trial::trial_secrets(&drk).await.unwrap();
+        window.precomputed_hits = Some(precompute_window_note_hits(
+            &secrets,
+            &window.blocks,
+            1,
+            2,
+            0,
+            true,
+            &Default::default(),
+        ));
+        trial::adopt_paid_addresses(&drk, &mut window, &mut secrets)
+            .await
+            .unwrap();
+        apply_omr_sparse_window(&drk, &window).await.unwrap();
+
+        let mut found: Vec<u64> = drk
+            .get_coins(true)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.0.note.value)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, [1, 2]);
+        assert_eq!(drk.get_money_secrets().await.unwrap().len(), 6);
+        assert_eq!(
+            crate::bootstrap::hd_secrets_ahead(&drk).await.unwrap()[0].0,
+            7
+        );
+    });
+}
+
 #[test]
 fn switching_unifomr_off_finds_the_payments_it_missed() {
     use darkfi_money_contract::client::MoneyNote;

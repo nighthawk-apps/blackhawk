@@ -299,7 +299,8 @@ where
 }
 
 /// Ends the error of a send that may still go through: the apps show it, and a
-/// second payment is the one thing the user must not do now.
+/// second payment is the one thing the user must not do now. They look for
+/// "may still go through" to hide "Try again", so keep these words.
 pub(crate) const MAY_STILL_LAND: &str =
     " The payment may still go through. Check your history before you send it again.";
 
@@ -439,8 +440,8 @@ fn encrypt_outgoing_omr_metadata(
 /// Look up the recipient's UnifOMR clue key privately (by directory bucket)
 /// and build a paper clue. The entry must carry the recipient's own ownership
 /// proof, signed by their payment key, so lightwalletd cannot substitute a key.
-/// An error means "send without a clue"; the recipient then finds the payment
-/// by trial decryption.
+/// A money transfer stops at an error: a recipient on strict UnifOMR would not
+/// find a payment without a clue.
 pub(crate) async fn resolve_outgoing_omr_clue(
     recipient_pk: &[u8; 32],
     network_byte: u8,
@@ -909,6 +910,12 @@ pub async fn invalidate_transactions_above(drk: &Drk, rewind_height: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Android, iOS and desktop apps search the error for these words.
+    #[test]
+    fn the_apps_can_recognise_a_send_that_may_still_land() {
+        assert!(MAY_STILL_LAND.contains("may still go through"));
+    }
 
     #[test]
     fn an_amount_is_exact_or_refused() {

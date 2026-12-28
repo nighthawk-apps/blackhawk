@@ -1,0 +1,2 @@
+- A wallet restored from its recovery phrase finds payments to the additional addresses it had. It looked only for payments to the first address. The scan now also tries the next 5 addresses, and takes in each one that was paid. With UnifOMR on, only the addresses the wallet knows are looked for.
+- A wallet database that cannot be read stops the scan with an error. Some reads were taken as "no keys" or "no DAO", and the scan went on past the payments to them.

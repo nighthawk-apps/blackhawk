@@ -1094,6 +1094,16 @@ pub async fn generate_token(drk: &Drk, alias: Option<&str>) -> Result<String, St
     Ok(token_id.to_string())
 }
 
+/// The chain counts up to `u64::MAX`, but balances leave this crate as `i64`, and
+/// Moonshine keeps notes as `i64`: a larger note would not be shown.
+fn parse_mint_amount(raw: &str) -> Result<u64, String> {
+    let amount = parse_positive_amount("amount", raw)?;
+    if i64::try_from(amount).is_err() {
+        return Err("amount is more than one mint can make".into());
+    }
+    Ok(amount)
+}
+
 pub async fn mint_token(
     drk: &Drk,
     token_id_str: &str,
@@ -1111,7 +1121,7 @@ pub async fn mint_token(
     if recipient_address.trim().is_empty() {
         return Err("recipient is empty".into());
     }
-    parse_positive_amount("amount", amount)?;
+    parse_mint_amount(amount)?;
     let recipient = parse_recipient(drk, recipient_address)?;
     prepare_dao_spend(drk, lwd).await?;
     let tx = drk
@@ -1167,6 +1177,16 @@ pub async fn list_mint_authorities(drk: &Drk) -> Result<Vec<crate::DrkMintAuthor
 mod tests {
     use super::*;
     use crate::transactions::MAY_STILL_LAND;
+
+    #[test]
+    fn one_mint_makes_no_more_than_the_wallets_can_show() {
+        assert_eq!(
+            parse_mint_amount("92233720368.54775807"),
+            Ok(i64::MAX as u64)
+        );
+        assert!(parse_mint_amount("92233720368.54775808").is_err());
+        assert!(parse_mint_amount("0").is_err());
+    }
 
     async fn empty_wallet(dir: &std::path::Path, ex: &darkfi::system::ExecutorPtr) -> Drk {
         let drk = Drk::new(
@@ -1327,6 +1347,7 @@ mod tests {
         let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
             let drk = empty_wallet(&dir, &ex).await;
+            drk.initialize_dao().await.unwrap();
             drk.money_keygen(&mut Vec::new()).await.unwrap();
             drk.set_default_address(1).await.unwrap();
             let secret = drk.default_secret().await.unwrap();

@@ -25,7 +25,7 @@ use crate::params::{OmrError, BFV_DEGREE, MAX_PIR_STRIPES};
 use fhe::bfv::Ciphertext;
 
 /// Largest `encrypted_note` carried in a PIR entry: a `MoneyNote` with a
-/// 255-byte memo serializes to 525 bytes.
+/// 255-byte memo serializes to 507 bytes.
 pub const MAX_PIR_NOTE_BYTES: usize = 544;
 
 /// Largest `omr_metadata_enc` carried in a PIR entry (and accepted by
@@ -71,9 +71,9 @@ pub struct PirMessage {
 }
 
 impl PirMessage {
-    /// Encode for the PIR database. `None` when a field exceeds its bound:
-    /// the server then stores an empty entry, which a client that selected it
-    /// reports as oversized instead of misreading.
+    /// Encode for the PIR database. `None` when a field exceeds its bound: the
+    /// server then gives the output no slot. A server up to 0.3.26 stored an empty
+    /// entry, which a client that selected it reports as oversized.
     pub fn encode(&self) -> Option<Vec<u8>> {
         if self.encrypted_note.len() > MAX_PIR_NOTE_BYTES
             || self.omr_metadata_enc.len() > MAX_PIR_METADATA_BYTES

@@ -155,9 +155,9 @@ pub(super) async fn trial_decrypt_range(
         start, end, end - start + 1
     );
 
-    let wallet_secrets = {
+    let mut wallet_secrets = {
         let wallet = drk.read().await;
-        all_money_note_secrets(&wallet).await.unwrap_or_default()
+        trial_secrets(&wallet).await?
     };
 
     // One secret load and one tree load per 1024-block bucket so trial-decrypt
@@ -168,7 +168,7 @@ pub(super) async fn trial_decrypt_range(
     let mut cursor = start;
     while batch_start <= end {
         let batch_end = (batch_start + BATCH_SIZE - 1).min(end);
-        let prepared = if let Some(prepared) = pending.take() {
+        let mut prepared = if let Some(prepared) = pending.take() {
             prepared
         } else {
             prepare_trial_batch(client, &wallet_secrets, batch_start, batch_end, tip).await?
@@ -192,6 +192,11 @@ pub(super) async fn trial_decrypt_range(
             sync_engine.flag_reorg();
             sync_engine.request_sync();
             return Ok(cursor.checked_sub(1).filter(|_| cursor > start));
+        }
+        // Before the next batch is prepared, which needs the new keys too.
+        {
+            let wallet = drk.write().await;
+            adopt_paid_addresses(&wallet, &mut prepared.window, &mut wallet_secrets).await?;
         }
         let next_start = batch_end.saturating_add(1);
         let apply_fut = async {
@@ -223,6 +228,53 @@ pub(super) async fn trial_decrypt_range(
     } else {
         Some(cursor - 1)
     })
+}
+
+/// The keys trial decryption tries: those of the wallet, and those of the addresses it may have had
+/// before it was restored.
+pub(super) async fn trial_secrets(
+    drk: &drk::Drk,
+) -> Result<Vec<darkfi_sdk::crypto::SecretKey>, String> {
+    let mut secrets = all_money_note_secrets(drk).await?;
+    let ahead = crate::bootstrap::hd_secrets_ahead(drk).await?;
+    secrets.extend(ahead.into_iter().map(|(_, secret)| secret));
+    Ok(secrets)
+}
+
+/// A payment to an address the wallet does not know yet: take in the addresses up to that one, and
+/// read the window again, because it may pay one further on as well.
+pub(super) async fn adopt_paid_addresses(
+    drk: &drk::Drk,
+    window: &mut PreparedOmrWindow,
+    secrets: &mut Vec<darkfi_sdk::crypto::SecretKey>,
+) -> Result<(), String> {
+    while let Some(hits) = window
+        .precomputed_hits
+        .as_ref()
+        .filter(|hits| !hits.is_empty())
+    {
+        let ahead = crate::bootstrap::hd_secrets_ahead(drk).await?;
+        let paid = ahead
+            .iter()
+            .rev()
+            .find(|(_, secret)| hits.values().any(|(_, hit)| hit == secret));
+        let Some((index, _)) = paid else {
+            break;
+        };
+        tracing::info!(target: "wallet-sync", "found a payment to an address made before the restore");
+        crate::bootstrap::adopt_hd_keys_through(drk, *index).await?;
+        *secrets = trial_secrets(drk).await?;
+        window.precomputed_hits = Some(precompute_window_note_hits(
+            secrets,
+            &window.blocks,
+            window.scan_start,
+            window.scan_end,
+            0,
+            true,
+            &std::collections::HashSet::new(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) type DecryptedHitMap = std::collections::HashMap<
@@ -265,7 +317,7 @@ pub(super) async fn try_trial_decryption_sync(
         let wallet = drk.write().await;
         let resumed = resume_trial_scan(&wallet)?;
         let birthday = usable_birthday(&wallet, sync_engine, resumed.0)?;
-        (resumed, first_payment_height(&wallet, birthday).await)
+        (resumed, first_payment_height(&wallet, birthday).await?)
     };
     if went_back {
         tracing::info!(
