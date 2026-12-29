@@ -4,6 +4,8 @@
 
 **v0.4.13** · Light-wallet proto `3.0.0` · DarkFi pin `5d4ee050f` (`nighthawk24/darkfi` `nighthawk-testnet` = upstream `master` + Nighthawk patches) · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
 
+**Current status (2026-12-29):** tag [`v0.4.13`](https://github.com/nighthawk-apps/blackhawk/releases/tag/v0.4.13) (`8f89ec8`) is the FFI used by Android `3.4.01`, iOS `3.4.01`, desktop `3.4.1`, Moonshine `3.4.1`, and lightwalletd `0.3.27`. DarkFi is still testnet.
+
 ## Crates
 
 | Crate | Path | Description |
