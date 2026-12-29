@@ -1,0 +1,2 @@
+- `hmac` 0.13, `pbkdf2` 0.13, `sha2` 0.11 and `bech32` 0.12. Seeds are unchanged: a new test compares them with Python's `hashlib`.
+- All dependency versions are in the workspace `Cargo.toml`; the crates inherit them.

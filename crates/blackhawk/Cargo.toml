@@ -37,84 +37,84 @@ required-features = ["localnet"]
 
 [dependencies]
 # X25519MLKEM768 TLS and ML-KEM-768 DM keys, pure Rust (keeps F-Droid builds reproducible).
-blackhawk-pq = { path = "../blackhawk-pq" }
-blackhawk-unifomr = { path = "../blackhawk-unifomr", version = "0.4.13" }
-blackhawk-scan = { path = "../blackhawk-scan", version = "0.4.13" }
+blackhawk-pq.workspace = true
+blackhawk-unifomr.workspace = true
+blackhawk-scan.workspace = true
 
-drk = { path = "../../third_party/darkfi/bin/drk" }
-darkfi = { path = "../../third_party/darkfi", features = ["bs58", "event-graph", "p2p-tor"] }
-darkfi-sdk = { path = "../../third_party/darkfi/src/sdk", features = ["async"] }
-darkfi-serial = { path = "../../third_party/darkfi/src/serial" }
-darkfi_money_contract = { path = "../../third_party/darkfi/src/contract/money", features = ["no-entrypoint", "client"] }
-darkfi_dao_contract = { path = "../../third_party/darkfi/src/contract/dao", features = ["no-entrypoint", "client"] }
+drk.workspace = true
+darkfi = { workspace = true, features = ["bs58", "event-graph", "p2p-tor"] }
+darkfi-sdk = { workspace = true, features = ["async"] }
+darkfi-serial.workspace = true
+darkfi_money_contract = { workspace = true, features = ["no-entrypoint", "client"] }
+darkfi_dao_contract = { workspace = true, features = ["no-entrypoint", "client"] }
 # Cargo package `darkirc`, Rust lib name `irc2`
-darkirc = { path = "../../third_party/darkfi/bin/darkirc", optional = true }
+darkirc = { workspace = true, optional = true }
 
-easy-parallel = "3.3.1"
-semver = "1.0.28"
-kvdb-overlay = { git = "https://gitlab.com/nighthawk24/kvdb-overlay", rev = "accd2689f42e17d8db05294fbe9c3dac1ef307f4", version = "0.1.0" }
-tracing = "0.1.44"
+easy-parallel.workspace = true
+semver.workspace = true
+kvdb-overlay.workspace = true
+tracing.workspace = true
 # Same Arti revision as DarkFi, so the build holds one copy of it.
-arti-client = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/core/arti", rev = "e81072df59d675305d0f763afc39cb52da6668d1", default-features = false, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
-tor-rtcompat = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/core/arti", rev = "e81072df59d675305d0f763afc39cb52da6668d1", features = ["async-std", "rustls"] }
-bip39 = "3.0.0"
-blake3 = "1.8.3"
-bech32 = "0.11"
-base64 = "0.23"
-bs58 = "0.5.1"
-crypto_box = { version = "0.9.1", features = ["chacha20"] }
-ed25519-dalek = "3.0.0"
-futures = "0.3.34"
-hmac = "0.12.1"
-num-bigint = { version = "0.4.6", features = ["rand"] }
-num-traits = "0.2"
-pbkdf2 = "0.12.2"
-rand = "0.8.5"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10.9"
-smol = "2.0.2"
-unicode-normalization = "0.1.24"
-url = "2.5.8"
-zeroize = "1.9"
-x509-parser = "0.18"
-uniffi = { version = "0.33.0", features = ["scaffolding-ffi-buffer-fns", "cli"] }
-thiserror = "2"
-log = "0.4"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
-tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
-tonic-prost = "0.14"
-prost = "0.14"
-async-compat = "0.2"
-async-stream = "0.3"
-regex-lite = "0.1"
-tokio-rustls = "0.26"
-rusqlite = { version = "0.42", features = ["bundled"] }
-chacha20poly1305 = "0.10"
-rayon = "1.12.0"
-tokio = { version = "1", features = ["full"] }
-tower = { version = "0.5", features = ["util"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-tokio-socks = "0.5"
-nym-smolmix = { version = "2.0.0", optional = true }
-hickory-proto = { version = "0.26", optional = true }
+arti-client = { workspace = true, features = ["async-std", "compression", "error_detail", "rustls", "onion-service-client"] }
+tor-rtcompat = { workspace = true, features = ["async-std", "rustls"] }
+bip39.workspace = true
+blake3.workspace = true
+bech32.workspace = true
+base64.workspace = true
+bs58.workspace = true
+crypto_box = { workspace = true, features = ["chacha20"] }
+ed25519-dalek.workspace = true
+futures.workspace = true
+hmac.workspace = true
+num-bigint = { workspace = true, features = ["rand"] }
+num-traits.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+smol.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true
+zeroize.workspace = true
+x509-parser.workspace = true
+uniffi = { workspace = true, features = ["scaffolding-ffi-buffer-fns", "cli"] }
+thiserror.workspace = true
+log.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
+rustls = { workspace = true, features = ["ring", "tls12"] }
+tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
+tonic-prost.workspace = true
+prost.workspace = true
+async-compat.workspace = true
+async-stream.workspace = true
+regex-lite.workspace = true
+tokio-rustls.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+chacha20poly1305.workspace = true
+rayon.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tower = { workspace = true, features = ["util"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-socks.workspace = true
+nym-smolmix = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = "0.15"
-android_log-sys = "0.3"
-jni = { version = "0.22", default-features = false, optional = true }
-rustls-platform-verifier = { version = "0.7", optional = true }
+android_logger.workspace = true
+android_log-sys.workspace = true
+jni = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 
 [build-dependencies]
-uniffi = { version = "0.33.0", features = ["build", "scaffolding-ffi-buffer-fns"] }
-tonic-prost-build = "0.14"
+uniffi = { workspace = true, features = ["build", "scaffolding-ffi-buffer-fns"] }
+tonic-prost-build.workspace = true
 
 [dev-dependencies]
 # Only to check the DM delivery code's call-frame prefix against the real one.
-blackhawk-rtc = { path = "../blackhawk-rtc" }
+blackhawk-rtc.workspace = true
 # Paused clock, so the tests of long waits take no time.
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.cargo-machete]
 ignored = ["darkirc"]

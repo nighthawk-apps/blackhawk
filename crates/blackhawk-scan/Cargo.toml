@@ -17,18 +17,18 @@ default = ["aarch64-asm"]
 aarch64-asm = ["zpasta/aarch64-asm"]
 
 [dependencies]
-blake2b_simd = "1.0.4"
-chacha20poly1305 = "0.10.1"
-pasta_curves = { version = "0.5.2", features = ["glv"] }
+blake2b_simd.workspace = true
+chacha20poly1305.workspace = true
+pasta_curves = { workspace = true, features = ["glv"] }
 # The Eisenstein batch-affine ladder from Zakura's pasta_curves fork. It is a
 # separate package, used only for key agreement and bridged through canonical
 # encodings; consensus code keeps upstream pasta_curves.
-zpasta = { package = "zakura-pasta-curves", version = "=7.0.0", default-features = false, features = ["glv"] }
+zpasta = { workspace = true, features = ["glv"] }
 
 [dev-dependencies]
-darkfi-sdk = { path = "../../third_party/darkfi/src/sdk" }
-darkfi-serial = { path = "../../third_party/darkfi/src/serial" }
-rand = "0.8.5"
+darkfi-sdk.workspace = true
+darkfi-serial.workspace = true
+rand.workspace = true
 
 [lints.rust]
 warnings = "deny"

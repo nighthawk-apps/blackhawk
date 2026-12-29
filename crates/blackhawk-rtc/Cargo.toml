@@ -10,17 +10,17 @@ homepage = "https://nighthawkapps.com"
 publish = false
 
 [dependencies]
-blackhawk-pq = { path = "../blackhawk-pq" }
-opus-pure = "0.2.6"
+blackhawk-pq.workspace = true
+opus-pure.workspace = true
 rand = "0.10.5"
 # TLS for TURN over a Tor/Nym stream (`turns:`); same versions as blackhawk.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
-sha2 = "0.11.3"
-str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
-thiserror = "2"
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-roots.workspace = true
+sha2.workspace = true
+str0m = { workspace = true, features = ["rust-crypto"] }
+thiserror.workspace = true
 # Wipe TURN/SOCKS credentials from memory on drop.
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { workspace = true, features = ["derive"] }
 
 [features]
 # `fuzzing::*` drivers for the libFuzzer targets in `fuzz/`. Not for app builds.
@@ -28,7 +28,7 @@ fuzzing = []
 
 [dev-dependencies]
 # Self-signed certificate for the `turns:` loopback handshake test.
-rcgen = "0.14"
+rcgen.workspace = true
 
 [lints.rust]
 warnings = "deny"

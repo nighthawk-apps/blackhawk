@@ -19,14 +19,14 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
-blackhawk-rtc = { path = "../blackhawk-rtc", version = "0.4.13" }
-log = "0.4"
-thiserror = "2"
-uniffi = { version = "0.33.0", features = ["scaffolding-ffi-buffer-fns", "cli"] }
-zeroize = { version = "1", features = ["derive"] }
+blackhawk-rtc.workspace = true
+log.workspace = true
+thiserror.workspace = true
+uniffi = { workspace = true, features = ["scaffolding-ffi-buffer-fns", "cli"] }
+zeroize = { workspace = true, features = ["derive"] }
 
 [build-dependencies]
-uniffi = { version = "0.33.0", features = ["build", "scaffolding-ffi-buffer-fns"] }
+uniffi = { workspace = true, features = ["build", "scaffolding-ffi-buffer-fns"] }
 
 [lints.rust]
 warnings = "deny"

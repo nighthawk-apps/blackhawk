@@ -11,6 +11,96 @@ members = [
 exclude = ["vendor/fjall", "vendor/nym-sdk", "third_party/darkfi"]
 resolver = "2"
 
+# Every version is defined here. The crates only name what they use and add features.
+# `rand` 0.9 (fhe) and 0.10 (str0m) are the only versions a crate sets by itself.
+[workspace.dependencies]
+# This workspace
+blackhawk = { path = "crates/blackhawk" }
+blackhawk-pq = { path = "crates/blackhawk-pq" }
+blackhawk-rtc = { path = "crates/blackhawk-rtc" }
+blackhawk-scan = { path = "crates/blackhawk-scan" }
+blackhawk-unifomr = { path = "crates/blackhawk-unifomr" }
+
+# DarkFi, from the submodule
+darkfi = { path = "third_party/darkfi" }
+darkfi-sdk = { path = "third_party/darkfi/src/sdk" }
+darkfi-serial = { path = "third_party/darkfi/src/serial" }
+darkfi_dao_contract = { path = "third_party/darkfi/src/contract/dao" }
+darkfi_money_contract = { path = "third_party/darkfi/src/contract/money" }
+darkirc = { path = "third_party/darkfi/bin/darkirc" }
+drk = { path = "third_party/darkfi/bin/drk" }
+
+# Pinned to the revisions DarkFi uses, so the build holds one copy of each
+arti-client = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/core/arti", rev = "e81072df59d675305d0f763afc39cb52da6668d1", default-features = false }
+kvdb-overlay = { version = "0.1.0", git = "https://gitlab.com/nighthawk24/kvdb-overlay", rev = "accd2689f42e17d8db05294fbe9c3dac1ef307f4" }
+tor-rtcompat = { version = "0.49.0", git = "https://gitlab.torproject.org/tpo/core/arti", rev = "e81072df59d675305d0f763afc39cb52da6668d1" }
+
+# crates.io
+android_log-sys = "0.3"
+android_logger = "0.15"
+async-compat = "0.2"
+async-stream = "0.3"
+base64 = "0.23"
+bech32 = "0.12"
+bip39 = "3.0.0"
+blake2b_simd = "1.0.4"
+blake3 = "1.8.3"
+bs58 = "0.5.1"
+chacha20poly1305 = "0.10.1"
+crypto_box = "0.9.1"
+easy-parallel = "3.3.1"
+ed25519-dalek = "3.0.0"
+fhe = "0.1.1"
+fhe-math = "0.1.1"
+fhe-traits = "0.1.1"
+futures = "0.3.34"
+hex = "0.4.3"
+hickory-proto = "0.26"
+hmac = "0.13.0"
+hyper-util = "0.1"
+jni = { version = "0.22", default-features = false }
+log = "0.4"
+ml-kem = "0.3.2"
+num-bigint = "0.4.6"
+num-traits = "0.2"
+nym-smolmix = "2.0.0"
+opus-pure = "0.2.6"
+pasta_curves = "0.5.2"
+pbkdf2 = "0.13.0"
+prost = "0.14"
+rand = "0.8.5"
+rayon = "1.12.0"
+rcgen = "0.14"
+regex-lite = "0.1"
+rusqlite = "0.42"
+rustls = { version = "0.23", default-features = false }
+rustls-platform-verifier = "0.7"
+semver = "1.0.28"
+serde = "1"
+serde_json = "1"
+sha2 = "0.11.3"
+smol = "2.0.2"
+str0m = { version = "0.26.0", default-features = false }
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tokio-rustls = "0.26"
+tokio-socks = "0.5"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tower = "0.5"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", default-features = false }
+unicode-normalization = "0.1.24"
+uniffi = "0.33.0"
+url = "2.5.8"
+webpki-roots = "1"
+x25519-dalek = "3.0.0"
+x509-parser = "0.18"
+zeroize = "1.9"
+zpasta = { package = "zakura-pasta-curves", version = "=7.0.0", default-features = false }
+
 [patch.crates-io]
 # Rust 1.91 Android std::fs::File::try_lock returns Unsupported. F-Droid pins 1.91.
 fjall = { path = "vendor/fjall" }

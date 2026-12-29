@@ -4,7 +4,7 @@ use darkfi_sdk::crypto::SecretKey;
 
 use std::{collections::HashMap, str::FromStr};
 
-use hmac::Hmac;
+use hmac::{Hmac, KeyInit, Mac};
 use num_bigint::BigUint;
 use num_bigint::RandBigInt;
 use num_traits::identities::Zero;
@@ -307,7 +307,6 @@ pub fn is_valid_darkfi_seed(seed: &str) -> bool {
 }
 
 fn hmac_oneshot(key: &[u8], msg: &[u8]) -> Zeroizing<[u8; 64]> {
-    use hmac::Mac;
     let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(msg);
     let mut bytes = mac.finalize().into_bytes();
@@ -455,5 +454,36 @@ mod hd_tests {
             secret_key_from_seed_index(&seed, 1).expect("index 1 again")
         );
         assert_ne!(seed, derivation_seed_from_mnemonic(&["other".to_string()]));
+    }
+
+    /// The same phrase must give the same wallet forever, whatever version of
+    /// the crypto crates is built in. Reference values: Python `hashlib`/`hmac`.
+    #[test]
+    fn seed_matches_an_independent_implementation() {
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(&DarkfiMnemonic::mnemonic_to_seed("abandon ability", None)),
+            concat!(
+                "86be95559dc1dfaf78e8a41da435efb2846ebe4968e4a3fb46b0c1ae8b3b24aa",
+                "c09ce080e9185327332ad32aa1b02e64af87650459f36e42ec5ac77c14d92d72"
+            )
+        );
+        assert_eq!(
+            hex(&DarkfiMnemonic::mnemonic_to_seed(
+                "abandon ability",
+                Some("passphrase")
+            )),
+            concat!(
+                "ae0233ecb75618a86853b4daea0abf094cffb3f099e36088d18e6262d8d40339",
+                "00c6a2506fab3dec5c614ea6b2875aa6f48a563f6d3bf2b0b98b383380e87fe6"
+            )
+        );
+        assert_eq!(
+            hex(super::hmac_oneshot(b"Seed version", b"abandon ability").as_slice()),
+            concat!(
+                "48084dfc0802505835d11d9de4db7da36b3394bf771d7f6d6abca34ea22719cf",
+                "98f938eac907685f4bc28a4afb9a2aecb0e421123f69d74e0e51b3ea6b167edc"
+            )
+        );
     }
 }

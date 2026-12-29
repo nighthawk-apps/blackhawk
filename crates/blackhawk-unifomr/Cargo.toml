@@ -12,14 +12,14 @@ keywords = ["omr", "unifomr", "fhe", "privacy", "darkfi"]
 categories = ["cryptography"]
 
 [dependencies]
-blake3 = "1.8"
-thiserror = "2"
-fhe = "0.1.1"
-fhe-math = "0.1.1"
-fhe-traits = "0.1.1"
+blake3.workspace = true
+thiserror.workspace = true
+fhe.workspace = true
+fhe-math.workspace = true
+fhe-traits.workspace = true
 rand = "0.9"
-rayon = "1.12"
-zeroize = { version = "1.9", features = ["derive"] }
+rayon.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
 
 [lints.rust]
 warnings = "deny"
