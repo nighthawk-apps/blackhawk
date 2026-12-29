@@ -1,3 +1,6 @@
+# Rust updates are left out: Dependabot cannot fetch Arti, because
+# gitlab.torproject.org answers its git requests with 403. Advisories and
+# sources are checked by cargo-deny, on every push and weekly (advisories.yml).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -5,21 +8,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 10
-    # These must match the versions the DarkFi submodule uses.
-    ignore:
-      - dependency-name: "hmac"
-        versions: [">=0.13"]
-      - dependency-name: "pasta_curves"
-        versions: [">=0.6"]
-      - dependency-name: "pbkdf2"
-        versions: [">=0.13"]
-      - dependency-name: "rand"
-      # Arti accepts SQLite bindings below 0.43.
-      - dependency-name: "rusqlite"
-        versions: [">=0.43"]
+    # Leaves time for a bad release to be found and pulled. Security updates do not wait.
+    cooldown:
+      default-days: 7
