@@ -615,6 +615,59 @@ async fn fetch_dao_calls_through(
     .await
 }
 
+/// One-time upgrade migration: purge DAO votes stored before 0.4.13 (which were
+/// inserted without commitment verification) and rewind sync so they are
+/// refetched and verified.
+///
+/// Returns `Ok(true)` when pre-0.4.13 votes were purged and sync was rewound.
+/// Subsequent calls see the persisted marker and return `Ok(false)` without
+/// touching verified 0.4.13+ votes.
+pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, String> {
+    if crate::sync::dao_votes_verified_migrated(drk)? {
+        return Ok(false);
+    }
+    let rows = match drk
+        .wallet
+        .query_multiple(
+            &drk::dao::DAO_VOTES_TABLE,
+            &[drk::dao::DAO_VOTES_COL_BLOCK_HEIGHT],
+            vec![],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) if e.to_string().contains("no such table") => return Ok(false),
+        Err(e) => return Err(format!("query stored DAO votes for migration: {e}")),
+    };
+    if rows.is_empty() {
+        crate::sync::mark_dao_votes_verified_migrated(drk)?;
+        return Ok(false);
+    }
+    let min_height = rows
+        .iter()
+        .map(|row| match row.first() {
+            Some(drk::walletdb::Value::Integer(h)) => u32::try_from(*h).unwrap_or(0),
+            _ => 0,
+        })
+        .min()
+        .unwrap_or(0);
+    let query = format!("DELETE FROM {};", *drk::dao::DAO_VOTES_TABLE);
+    drk.wallet
+        .exec_sql(&query, vec![])
+        .await
+        .map_err(|e| format!("purge pre-0.4.13 DAO votes: {e}"))?;
+    crate::sync::rescan_from(drk, min_height)?;
+    crate::sync::lower_dao_scan_floor(drk, min_height)?;
+    crate::sync::mark_dao_votes_verified_migrated(drk)?;
+    tracing::info!(
+        target: "wallet-sync",
+        "purged {} pre-0.4.13 unverified DAO vote(s); rewinding sync to recheck from height {}",
+        rows.len(),
+        min_height
+    );
+    Ok(true)
+}
+
 /// Replace both DAO trees with ones built from `calls` (every DAO call from
 /// genesis, in chain order) and mark the leaves this wallet owns.
 ///
@@ -622,6 +675,7 @@ async fn fetch_dao_calls_through(
 /// member who joins a DAO late passed those blocks before holding its keys, and
 /// a payout proves the sum of all votes, so one that is missing makes it fail.
 pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), String> {
+    migrate_unverified_dao_votes(drk).await?;
     let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
     let mut proposals = drk.get_proposals().await.map_err(|e| e.to_string())?;
     let mut ordered: Vec<&CompactDaoCall> = calls.iter().collect();
@@ -1730,6 +1784,89 @@ mod tests {
             assert!(stored
                 .witness(darkfi_sdk::bridgetree::Position::from(0), 0)
                 .is_err());
+        });
+    }
+
+    /// Pre-0.4.13 wallets may hold unverified DAO votes whose nullifiers would
+    /// otherwise cause deduplication to skip the new verified copy. The one-time
+    /// migration must purge them, rewind sync (including below the wallet
+    /// birthday), allow the verified copy to be stored, and never wipe votes again.
+    #[test]
+    fn upgrade_migration_purges_pre_0_4_13_unverified_votes_once_and_rewinds_sync() {
+        with_dao_wallet("dao-vote-migrate", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let n1 = Nullifier::from(pallas::Base::from(1u64));
+            let (bulla, calls) = chain_calls(&dao, |_| vec![n1]);
+
+            // Apply mint and propose only, leaving sync at height 90.
+            apply_dao_calls(&drk, &calls[..2]).await.unwrap();
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(10));
+
+            // Simulate a pre-0.4.13 stored unverified/tampered vote at height 5
+            // (below the DAO mint at 10 and birthday at 50).
+            let tampered = VoteRecord {
+                id: 0,
+                proposal: bulla,
+                vote_option: false,
+                yes_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                all_vote_value: 999_999,
+                all_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                block_height: 5,
+                tx_hash: TransactionHash([5; 32]),
+                call_index: 0,
+                nullifiers: vec![n1],
+            };
+            drk.put_dao_vote(&tampered).await.unwrap();
+            assert_eq!(
+                drk.get_dao_proposal_votes(&bulla).await.unwrap()[0].all_vote_value,
+                999_999
+            );
+
+            // Migration purges the unverified vote and rewinds both sync cursors.
+            assert!(migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+            assert_eq!(crate::sync::resume_unifomr_scan(&drk), Ok((4, true)));
+
+            // Refetching the genuine vote stores the verified copy.
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
+            let stored = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].vote_option);
+            assert_eq!(stored[0].all_vote_value, 40);
+
+            // Subsequent runs do not wipe verified votes or rewind sync again.
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            let after = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(after.len(), 1);
+            assert!(after[0].vote_option);
+            assert_eq!(after[0].all_vote_value, 40);
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+        });
+    }
+
+    /// A fresh 0.4.13+ wallet with no stored votes records the migration marker
+    /// without rewinding sync, and preserves votes added afterward.
+    #[test]
+    fn upgrade_migration_marks_empty_wallet_without_rewinding() {
+        with_dao_wallet("dao-vote-migrate-empty", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (bulla, calls) = chain_calls(&dao, two_strangers);
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
         });
     }
 }
