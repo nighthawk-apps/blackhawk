@@ -653,6 +653,7 @@ pub(super) async fn try_lightwallet_sync(
         ));
     }
     sync_engine.set_proto_version_mismatch(false);
+    crate::dao_compact::ensure_dao_vote_commitments_supported(&server_info)?;
 
     // The hashes the wallet saved, so a reorg from before this start is seen.
     {

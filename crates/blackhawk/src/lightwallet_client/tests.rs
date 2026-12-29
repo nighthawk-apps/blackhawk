@@ -621,11 +621,13 @@ fn light_server_info_default_fields() {
         proto_version: CLIENT_PROTO_VERSION.into(),
         proto_version_mismatch: false,
         tip_fetched_unix: 0,
+        dao_vote_commitments: true,
     };
     assert_eq!(info.best_block_hash.len(), 32);
     assert_eq!(info.backend_version, "darkfid 0.5.0");
     assert_eq!(info.proto_version, CLIENT_PROTO_VERSION);
     assert!(!info.proto_version_mismatch);
+    assert!(info.dao_vote_commitments);
 }
 
 #[test]
@@ -641,10 +643,12 @@ fn light_server_info_empty_optional_fields() {
         proto_version: String::new(),
         proto_version_mismatch: false,
         tip_fetched_unix: 0,
+        dao_vote_commitments: false,
     };
     assert!(info.best_block_hash.is_empty());
     assert!(info.backend_version.is_empty());
     assert!(info.proto_version.is_empty());
+    assert!(!info.dao_vote_commitments);
 }
 
 // =========================================================================
