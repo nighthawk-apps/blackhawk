@@ -2639,3 +2639,31 @@ fn a_window_with_a_broken_nullifier_does_not_move_the_cursor() {
         }
     });
 }
+
+#[test]
+fn size_omr_window_halves_when_padded_range_crosses_max_range() {
+    // At window = 4096, pad_block_range(100, 4195, 20_000) returns (0, 8191),
+    // which exceeds max_range = 4096; halving to 2048 yields (0, 4095).
+    let (scan_end, padded_start, padded_end) = size_omr_window(100, 20_000, 4096);
+    assert_eq!((scan_end, padded_start, padded_end), (2147, 0, 4095));
+    assert!(padded_end - padded_start < 4096);
+}
+
+#[test]
+fn size_omr_window_halves_repeatedly_to_fit_max_range() {
+    assert_eq!(size_omr_window(0, 20_000, 10_000), (4095, 0, 4095));
+    assert_eq!(size_omr_window(0, 20_000, 2048), (2047, 0, 2047));
+    assert_eq!(size_omr_window(0, 20_000, 1024), (1023, 0, 1023));
+}
+
+#[test]
+fn size_omr_window_stops_halving_at_single_block_when_max_range_below_min_bucket() {
+    // Even a single block pads to MIN_BUCKET_SIZE (1024 > 512), so the loop
+    // must halve all the way down to window = 1 and return scan_end = scan_start.
+    assert_eq!(size_omr_window(0, 20_000, 512), (0, 0, 1023));
+}
+
+#[test]
+fn size_omr_window_clamps_to_tip() {
+    assert_eq!(size_omr_window(100, 500, 1024), (500, 0, 500));
+}
