@@ -646,6 +646,7 @@ impl LightwalletClient {
                 proto_version,
                 proto_version_mismatch,
                 tip_fetched_unix: info.tip_fetched_unix,
+                dao_vote_commitments: info.dao_vote_commitments,
             })
         })
         .await;
@@ -1957,6 +1958,7 @@ impl LightwalletClient {
                     backend_version: info.backend_version,
                     proto_version: info.proto_version,
                     tip_fetched_unix: info.tip_fetched_unix,
+                    dao_vote_commitments: info.dao_vote_commitments,
                 }
                 .encode_to_vec())
             }

@@ -364,6 +364,11 @@ pub struct LightInfo {
     /// A large gap means the served tip may be frozen while gRPC is still up.
     #[prost(uint64, tag = "11")]
     pub tip_fetched_unix: u64,
+    /// True when CompactDaoCall vote payloads include the yes and weight
+    /// Pedersen commitments (4-part VotePayload, darkfi-lightwalletd >= 0.3.27).
+    /// False from older servers that send 2-part vote payloads without commitments.
+    #[prost(bool, tag = "12")]
+    pub dao_vote_commitments: bool,
 }
 /// Server-chosen handle for a pooled detection key.
 #[allow(clippy::all)]

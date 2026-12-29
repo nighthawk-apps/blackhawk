@@ -79,7 +79,10 @@ where
 }
 
 #[derive(Clone)]
-struct Server(Arc<Mutex<Chain>>);
+struct Server {
+    chain: Arc<Mutex<Chain>>,
+    dao_vote_commitments: bool,
+}
 
 impl tonic::server::NamedService for Server {
     const NAME: &'static str = "darkfi.lightwallet.DarkFiLightWallet";
@@ -126,7 +129,8 @@ impl tower::Service<HttpRequest> for Server {
     }
 
     fn call(&mut self, request: HttpRequest) -> Self::Future {
-        let chain = *self.0.lock().unwrap();
+        let chain = *self.chain.lock().unwrap();
+        let dao_vote_commitments = self.dao_vote_commitments;
         let heights = move |r: proto::BlockRange| r.start_height..=r.end_height.min(chain.tip);
         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
         Box::pin(async move {
@@ -138,6 +142,7 @@ impl tower::Service<HttpRequest> for Server {
                             block_height: chain.tip,
                             best_block_hash: chain.hash(chain.tip),
                             proto_version: crate::lightwallet_client::CLIENT_PROTO_VERSION.into(),
+                            dao_vote_commitments,
                             ..Default::default()
                         })
                     })
@@ -225,7 +230,15 @@ impl tower::Service<HttpRequest> for Server {
 
 /// Serve `chain` until the test ends.
 fn serve(chain: &Arc<Mutex<Chain>>) -> String {
-    let server = Server(Arc::clone(chain));
+    serve_with_dao_vote_commitments(chain, true)
+}
+
+/// Serve `chain` with explicit control over the `dao_vote_commitments` capability flag.
+fn serve_with_dao_vote_commitments(chain: &Arc<Mutex<Chain>>, dao_vote_commitments: bool) -> String {
+    let server = Server {
+        chain: Arc::clone(chain),
+        dao_vote_commitments,
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -528,5 +541,27 @@ fn a_rescan_builds_the_money_tree_again() {
         assert!(before.0);
         engine.request_rescan();
         assert_eq!(after_two_cycles().await, before);
+    });
+}
+
+/// A pre-0.3.27 lightwalletd reports proto 3.0.0 without advertising
+/// `dao_vote_commitments`; sync must fail explicitly without advancing the cursor.
+#[test]
+fn pre_0_3_27_server_without_dao_vote_commitments_fails_without_advancing_cursor() {
+    tests::with_test_wallet("cycle-no-dao-vote-commits", async |drk, _| {
+        drk.money_keygen(&mut Vec::new()).await.unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: 50,
+            fork: u32::MAX,
+        }));
+        let url = serve_with_dao_vote_commitments(&chain, false);
+        let drk: DrkPtr = Arc::new(smol::lock::RwLock::new(drk));
+        let engine = SyncEngine::new(url);
+        let err = try_lightwallet_sync(&drk, &engine).await.unwrap_err();
+        assert!(
+            err.contains("DAO vote commitment support"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(scanned(&drk).await, 0);
     });
 }
