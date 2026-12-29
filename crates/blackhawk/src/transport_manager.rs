@@ -241,11 +241,11 @@ pub fn socks_password_ok(username: &str, password: &str) -> bool {
 /// The Nym proxy listens on another one when a different program holds that
 /// port. Resolve it at the time of the dial: a saved endpoint or setting names
 /// the configured port, and the other program must not get our traffic.
-pub fn loopback_proxy_port(configured: u16) -> u16 {
+pub fn loopback_proxy_port(configured: u16) -> Option<u16> {
     #[cfg(feature = "nym")]
     return crate::nym::bound_port(configured);
     #[cfg(not(feature = "nym"))]
-    configured
+    Some(configured)
 }
 
 /// The route in use. `socksPort` is the port to dial, which can differ from the
@@ -261,7 +261,7 @@ pub fn snapshot_json() -> String {
     };
     let phase = phase_for(kind);
     let port = match kind {
-        TransportKind::Nym => Some(loopback_proxy_port(guard.nym_port)),
+        TransportKind::Nym => loopback_proxy_port(guard.nym_port),
         TransportKind::Tor => Some(guard.tor_port),
         TransportKind::Direct => None,
     };

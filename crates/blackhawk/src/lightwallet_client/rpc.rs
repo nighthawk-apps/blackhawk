@@ -236,7 +236,12 @@ impl LightwalletClient {
             let local =
                 proxy_host == "127.0.0.1" || proxy_host == "localhost" || proxy_host == "::1";
             let proxy_port = if local {
-                crate::transport_manager::loopback_proxy_port(*proxy_port)
+                crate::transport_manager::loopback_proxy_port(*proxy_port).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "local Nym SOCKS proxy is stopped",
+                    )
+                })?
             } else {
                 *proxy_port
             };
