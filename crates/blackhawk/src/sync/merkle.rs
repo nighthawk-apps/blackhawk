@@ -148,7 +148,7 @@ const KEY_UNIFOMR_SCAN_AGAIN: &[u8] = b"unifomr_scan_again_after";
 
 /// Where a UnifOMR scan goes on, and whether [`rescan_from`] moved it back.
 /// Trial decryption keeps its own height, which UnifOMR leaves behind for good.
-pub(super) fn resume_unifomr_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
+pub(crate) fn resume_unifomr_scan(drk: &drk::Drk) -> Result<(u32, bool), String> {
     let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
     let tree = drk
         .cache
@@ -263,6 +263,43 @@ fn dao_scan_floor(drk: &drk::Drk) -> Option<u32> {
         .ok()?;
     let raw = tree.get(KEY_DAO_SCAN_FLOOR).ok()??;
     Some(u32::from_le_bytes(raw.as_slice().try_into().ok()?))
+}
+
+/// Ensure the DAO scan floor is at or below `height` so migrations that rewind
+/// past the wallet birthday are not clamped back up by `first_payment_height`.
+pub(crate) fn lower_dao_scan_floor(drk: &drk::Drk, height: u32) -> Result<(), String> {
+    let floor = dao_scan_floor(drk).map_or(height, |prev| prev.min(height));
+    let kvdb = &drk.cache.kvdb;
+    kvdb.open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| {
+            tree.insert(KEY_DAO_SCAN_FLOOR, &floor.to_le_bytes())?;
+            kvdb.flush_default_mode()
+        })
+        .map(|_| ())
+        .map_err(|e| format!("save dao_scan_floor: {e}"))
+}
+
+const KEY_DAO_VOTES_VERIFIED_V1: &[u8] = b"dao_votes_verified_v1";
+
+/// True once the one-time purge of pre-0.4.13 unverified DAO votes has run.
+pub(crate) fn dao_votes_verified_migrated(drk: &drk::Drk) -> Result<bool, String> {
+    drk.cache
+        .kvdb
+        .open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| tree.contains_key(KEY_DAO_VOTES_VERIFIED_V1))
+        .map_err(|e| format!("read dao_votes_verified_v1: {e}"))
+}
+
+/// Record that stored DAO votes have been migrated to verified 0.4.13+ state.
+pub(crate) fn mark_dao_votes_verified_migrated(drk: &drk::Drk) -> Result<(), String> {
+    let kvdb = &drk.cache.kvdb;
+    kvdb.open_tree_default(WALLET_MERKLE_META_TREE)
+        .and_then(|tree| {
+            tree.insert(KEY_DAO_VOTES_VERIFIED_V1, b"1")?;
+            kvdb.flush_default_mode()
+        })
+        .map(|_| ())
+        .map_err(|e| format!("save dao_votes_verified_v1: {e}"))
 }
 
 /// Before a reset forgets where the DAOs were minted. A member who joined late

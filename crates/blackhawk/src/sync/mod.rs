@@ -805,6 +805,13 @@ pub(super) async fn try_lightwallet_sync(
         });
     }
 
+    // One-time upgrade migration: purge pre-0.4.13 unverified DAO votes before
+    // sync so nullifier dedup cannot mask tampered or unverified rows.
+    {
+        let wallet = drk.write().await;
+        crate::dao_compact::migrate_unverified_dao_votes(&wallet).await?;
+    }
+
     // Step 2: Determine best sync type
     let sync_type = sync_engine.choose_sync_type();
     tracing::info!(
