@@ -237,7 +237,10 @@ fn serve(chain: &Arc<Mutex<Chain>>) -> String {
 }
 
 /// Serve `chain` with explicit control over the `dao_vote_commitments` capability flag.
-fn serve_with_dao_vote_commitments(chain: &Arc<Mutex<Chain>>, dao_vote_commitments: bool) -> String {
+fn serve_with_dao_vote_commitments(
+    chain: &Arc<Mutex<Chain>>,
+    dao_vote_commitments: bool,
+) -> String {
     serve_on_loopback(Server {
         chain: Arc::clone(chain),
         dao_vote_commitments,
