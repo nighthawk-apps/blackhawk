@@ -38,10 +38,10 @@ Send exactly one Round-2 request per window, also when nothing or too much match
 
 ```toml
 [dependencies]
-blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.13" }
+blackhawk-unifomr = { git = "https://github.com/nighthawk-apps/blackhawk", tag = "v0.4.14" }
 ```
 
-That tag still holds v3; v4 comes with the next release. Until this crate is on crates.io, use a git tag. After publication the crates.io line is `blackhawk-unifomr = "0.4.13"`.
+Until this crate is on crates.io, use the git tag above. After publication the crates.io line is `blackhawk-unifomr = "0.4.14"`. This crate is the UnifOMR v4 library for light-wallet proto `4.0.0` and lightwalletd `0.3.28`.
 
 ```bash
 cargo test --release -p blackhawk-unifomr
@@ -66,7 +66,7 @@ This section records every generation of Nighthawk's oblivious message retrieval
 | v1 | July to November | `unifomr` | up to `2.1.0` | lightwalletd 0.1.0 to 0.3.15, blackhawk 0.3.x | Paper Param2, retrieval of whole blocks |
 | v2 | 28 November to December | `unifomr-v2` | `2.2.0` | blackhawk 0.4.0 to 0.4.4, lightwalletd 0.3.16 to 0.3.20 | One shared crate, smaller keys and digests |
 | v3 | from 10 December | `unifomr-v2` | `3.0.0` | blackhawk 0.4.5 on, lightwalletd 0.3.21 on | Fixed-shape retrieval, recipient-signed key buckets |
-| v4 | not released | `unifomr-v4` | `4.0.0` | none yet | Compact retrieval, window choice from public counts, full directory snapshot |
+| v4 | from 30 December | `unifomr-v4` | `4.0.0` | blackhawk 0.4.14, lightwalletd 0.3.28 | Compact retrieval, window choice from public counts, full directory snapshot |
 
 "v1" is the name used here for the generation before v2. Public history starts on 1 August 2026. What is known about earlier work comes from documents and comments kept in those first commits.
 

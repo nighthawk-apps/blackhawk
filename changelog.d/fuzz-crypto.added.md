@@ -1,1 +1,0 @@
-- `fuzz-crypto/`: fuzz targets for UnifOMR v4 and `blackhawk-scan` that also run under AddressSanitizer on nightly, with committed seeds and a CI job.

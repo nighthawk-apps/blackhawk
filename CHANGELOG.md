@@ -2,13 +2,51 @@
 
 ## Unreleased
 
+## 0.4.14 (2026-12-30)
+
+### Added
+
+- `blackhawk-chat-frames`: pure-Rust wire format for `NHCLUE1:` signed UnifOMR v4 clue-key bundles (nine frames of at most 430 bytes) and `NHPAY1:` payment notices (197-byte single frame), with no DarkFi dependency so Moonshine can share the same bytes.
+- Double Ratchet wallet-frame handling in `blackhawk` (`share_clue_key`, `send_payment_notice`, `payment_notice` in `blackhawk.udl`), default `omr4` capability on signed contact cards, persistent encrypted outbox retries, zero-targeted-RPC verification against normal sync commitments, and local `nhTxEnv1` transaction envelopes.
+- Evicting a contact's oldest clue key keeps the entry while another contact's list still holds that address, and preserves any directory-pinned anti-rollback version.
+- Fuzz targets `chat_frames` (in `fuzz-crypto/`, ASan-capable) and `chat_clue_and_notice` (in `fuzz/`), invariant checks in `contact_card`, committed seed corpora, `scripts/fuzz.sh main`, PR smoke-fuzzing of `fuzz/` in `ci.yml`, and nightly fuzzing in `.github/workflows/fuzz.yml`.
+- `fuzz-crypto/`: fuzz targets for UnifOMR v4 and `blackhawk-scan` that also run under AddressSanitizer on nightly, with committed seeds and a CI job.
+- `clue_key_status` in the sync state says whether senders can find the wallet's clue keys, with a value of its own for a full directory.
+- The wallet remembers the clue keys of recipients. A server cannot replace one with an older key, or with another one at the same version.
+- `omr_overflow_height` in `darkfi_wallet_sync_status` of `blackhawk-mcp`.
+
+### Changed
+
+- The wallet syncs with UnifOMR v4 when the user turns it on (`unifomr_v4_enabled`, `set_unifomr_v4_enabled`, `--unifomr-v4`, `DARKFI_UNIFOMR_V4`; formerly `strict_omr_only`). It needs a lightwalletd with proto 4.0.0 and `unifomr-v4`. Trial decryption stays the default.
+- A UnifOMR session outlives a restart of the app, so the 31 MiB of keys are uploaded at most once a day per server unless the server loses them.
+- When more than 20 payments arrive in one UnifOMR window, the wallet takes in the blocks before the first one that does not fit and stops with `OmrWindowOverflow` and `omr_overflow_height`. Turning UnifOMR off reads the rest.
+- UnifOMR never falls back to trial decryption by itself, and `fallback_reason` says why it stopped.
+- With UnifOMR on, every output of a transaction carries a clue, and with it off none does. Clues of DAO transactions used to show the server which outputs belong to the wallet.
+- A clue that the server refuses no longer makes a sent payment look failed.
+- `blackhawk-unifomr` implements UnifOMR v4 (`unifomr-v4`, scheme byte `0x06`) and nothing older. Clues, clue keys, detection keys and digests of v3 are rejected.
+- Retrieving matches takes one request and an 885,504-byte answer per window, about a twentieth of v3, for at most 20 matches. Wallets upload 31.1 MiB of session keys per day, so v4 is meant for busy chains.
+- Wallets choose UnifOMR windows from published message counts and trial-decrypt quiet ranges.
+- The clue-key directory is a full snapshot of at most 512 entries, a temporary limit.
+- `fhe` is pinned to exactly 0.1.1, because its key and ciphertext encoding is part of the wire format.
+
+### Removed
+
+- `SyncFallbackReason` values `MissingOmrClues`, `KeyPoolExpired`, `KeyPoolNotRegistered` and `Unknown`, and the sync status `Degraded`.
+- `false_positive_rate` and `max_range_per_request` in `darkfi_omr_capabilities` of `blackhawk-mcp`.
+- `blackhawk-unifomr`: the 568-limb batch PIR (`batch_pir`), directory buckets, and the padded, height-based and whole-height-cap detector helpers.
+
+### Dependencies
+
+- `hmac` 0.13, `pbkdf2` 0.13, `sha2` 0.11 and `bech32` 0.12. Seeds are unchanged: a new test compares them with Python's `hashlib`.
+- All dependency versions are in the workspace `Cargo.toml`; the crates inherit them.
+
 ## 0.4.13 (2026-12-28)
 
 ### Security
 
 - A payment whose encrypted note names another amount than its coin is not counted. The sender writes the note and the chain does not compare the two, so a payment of 0.00000001 DRK could show any amount and any message in the history.
 - DarkIRC messages that arrive over the mesh and are larger than 4 KiB are not passed on. DarkIRC nodes disconnect a peer that serves them.
-- A DAO vote is counted only when it matches the commitments in the vote transaction and uses none of the nullifiers of another vote. A server could change the numbers of a vote on its way to the wallet, or send one vote twice. This needs a lightwalletd that sends the commitments (0.3.27).
+- A DAO vote is counted only when it matches the commitments in the vote transaction and uses none of the nullifiers of another vote. A server could change the numbers of a vote on its way to the wallet, or send one vote twice. This needs a lightwalletd that sends the commitments (0.3.28).
 - Two outputs with the same coin, two different blocks of the same height, or a coin that is not 32 bytes long stop the scan. The list of coins that the spend proofs are built from is checked the same way.
 - A spend that the wallet cannot read stops the scan. It was skipped, and the spent coin stayed in the balance.
 - With Tor, every address registers its UnifOMR key over a connection of its own. The registrations shared one, so the server could tell that the addresses belong together.
