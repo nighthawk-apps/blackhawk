@@ -10,13 +10,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-blackhawk = { path = "../crates/blackhawk" }
+blackhawk = { path = "../crates/blackhawk", features = ["fuzzing"] }
+blackhawk-chat-frames = { path = "../crates/blackhawk-chat-frames" }
 blackhawk-pq = { path = "../crates/blackhawk-pq" }
 blackhawk-rtc = { path = "../crates/blackhawk-rtc", features = ["fuzzing"] }
-blackhawk-unifomr = { path = "../crates/blackhawk-unifomr" }
 bs58 = "0.5.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
-fhe = "0.1.1"
 
 # Not part of the main workspace: fuzz builds need nightly and sanitizer flags.
 [workspace]
@@ -52,6 +51,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "chat_clue_and_notice"
+path = "fuzz_targets/chat_clue_and_notice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "contact_card"
 path = "fuzz_targets/contact_card.rs"
 test = false
@@ -66,29 +72,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "pir_message_decode"
-path = "fuzz_targets/pir_message_decode.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "turn_handle_packet"
 path = "fuzz_targets/turn_handle_packet.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "unifomr_clue"
-path = "fuzz_targets/unifomr_clue.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "unifomr_detection_key"
-path = "fuzz_targets/unifomr_detection_key.rs"
 test = false
 doc = false
 bench = false

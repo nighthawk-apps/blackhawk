@@ -91,19 +91,19 @@ fn lwd_allowlist_accepts_small_rpcs() {
 
 #[test]
 fn lwd_allowlist_rejects_unifomr_digest() {
-    let payload = b"GetUnifOmrDigest\n".to_vec();
+    let payload = b"GetOmrDigest\n".to_vec();
     assert!(matches!(
         validate_lwd_ctrl(&payload),
-        Err(LwdCtrlError::Forbidden("GetUnifOmrDigest"))
+        Err(LwdCtrlError::Forbidden("GetOmrDigest"))
     ));
 }
 
 #[test]
 fn lwd_allowlist_refuses_unifomr_clue_directory() {
     for m in [
-        "GetClueKeyBucket",
+        "GetClueDirectorySnapshot",
         "RegisterCluePublicKey",
-        "getcluekeybucket",
+        "getcluedirectorysnapshot",
     ] {
         assert!(
             !BLE_ALLOWED_LWD
@@ -230,11 +230,7 @@ fn engine_drops_duplicate() {
 fn engine_rejects_plaintext_lwd_ctrl() {
     let mut e = MeshEngine::new();
     e.set_mesh_on(true);
-    let pkt = MeshPacket::new(
-        PacketType::LwdCtrl,
-        [4u8; 8],
-        b"GetUnifOmrDigest\n".to_vec(),
-    );
+    let pkt = MeshPacket::new(PacketType::LwdCtrl, [4u8; 8], b"GetOmrDigest\n".to_vec());
     let bytes = encode(&pkt).unwrap();
     assert!(matches!(
         e.ingest_bytes(&bytes),
@@ -324,11 +320,11 @@ fn submit_lwd_is_disabled() {
     let mut client = MeshEngine::new();
     client.set_mesh_on(true);
     let err = client
-        .submit_lwd_ctrl([9u8; 8], "GetUnifOmrDigest", &[])
+        .submit_lwd_ctrl([9u8; 8], "GetOmrDigest", &[])
         .unwrap_err();
     assert!(matches!(
         err,
-        IngestError::Lwd(LwdCtrlError::Forbidden("GetUnifOmrDigest"))
+        IngestError::Lwd(LwdCtrlError::Forbidden("GetOmrDigest"))
     ));
     let err = client
         .submit_lwd_ctrl([9u8; 8], "GetLightInfo", &[])
@@ -668,7 +664,7 @@ fn offline_ctrl_disabled() {
     crate::mesh::mesh_wipe().unwrap();
     assert!(crate::mesh::mesh_try_offline_ctrl("GetLightInfo", &[]).is_err());
     start_mesh().unwrap();
-    assert!(crate::mesh::mesh_try_offline_ctrl("GetUnifOmrDigest", &[]).is_err());
+    assert!(crate::mesh::mesh_try_offline_ctrl("GetOmrDigest", &[]).is_err());
     crate::mesh::mesh_wipe().unwrap();
 }
 

@@ -30,7 +30,8 @@ for zk in src/event_graph/proof/*.zk; do ./target/release/zkas "$zk" -o "$zk.bin
 
 ## Fuzzing
 
-Parsers of untrusted input have libFuzzer targets in [`fuzz/`](fuzz/README.md).
+Parsers of untrusted input have libFuzzer targets in [`fuzz/`](fuzz/README.md)
+and [`fuzz-crypto/`](fuzz-crypto/README.md).
 When you change one of them, run its target for a few minutes:
 `scripts/fuzz.sh <target> 300`.
 

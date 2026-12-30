@@ -61,15 +61,10 @@ impl SlidingWindowLimiter {
     }
 }
 
-/// Default per-message gRPC decode/encode cap (16 MiB). Covers every non-PIR
-/// unary response and streamed frame (`CompactBlock`, `TreeState`,
-/// `OmrDigestResponse`, `ZkasResponse`, `RawTransaction`) while bounding
-/// pre-validation allocation from a hostile peer.
+/// Default per-message gRPC cap (16 MiB) in both directions. It covers every
+/// unary response and streamed frame while bounding what a hostile peer can
+/// make the wallet allocate. UnifOMR calls set tighter caps.
 pub(super) const MAX_GRPC_DECODING_BYTES: usize = 16 * 1024 * 1024;
-
-/// Outbound gRPC encoding cap (160 MiB) reserved for `RegisterDetectionKey`
-/// UnifOMR v2 detection-key uploads (~30 MiB per key).
-pub(super) const MAX_GRPC_ENCODING_BYTES: usize = 160 * 1024 * 1024;
 
 pub(super) type LwdGrpcClient =
     lightwallet_proto::dark_fi_light_wallet_client::DarkFiLightWalletClient<
@@ -238,7 +233,6 @@ pub fn invalidate_lightwallet_client_pool() {
         Ok(mut guard) => guard.clear(),
         Err(poisoned) => poisoned.into_inner().clear(),
     }
-    clear_detection_key_pool();
 }
 
 pub(super) fn pool_key(
@@ -258,156 +252,11 @@ pub(super) fn pool_key(
     }
 }
 
-/// One pooled UnifOMR detection key. The handle and key are never logged.
-pub(super) struct PooledDetectionKey {
-    handle: Vec<u8>,
-    expires_unix: u64,
-}
-
-impl Drop for PooledDetectionKey {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.handle.zeroize();
-    }
-}
-
-type DetectionKeyPoolKey = (String, u8, [u8; 32]);
-type DetectionKeyPoolMap = HashMap<DetectionKeyPoolKey, PooledDetectionKey>;
-
-pub(super) fn detection_key_pool() -> &'static Mutex<DetectionKeyPoolMap> {
-    static DETECTION_KEY_POOL: std::sync::OnceLock<Mutex<DetectionKeyPoolMap>> =
-        std::sync::OnceLock::new();
-    DETECTION_KEY_POOL.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Domain-separated pool identifier for one OMR detection secret on a network.
-/// Never logs or exposes raw key bytes.
-pub(crate) fn omr_secret_pool_tag(secret_bytes: &[u8], network: u8) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("darkfi-blackhawk omr-pool-tag v1");
-    h.update(&[network]);
-    h.update(secret_bytes);
-    *h.finalize().as_bytes()
-}
-
-fn detection_pool_key(endpoint: &str, network: u8, secret_tag: [u8; 32]) -> (String, u8, [u8; 32]) {
-    (normalize_lightwallet_url(endpoint), network, secret_tag)
-}
-
-/// Drop all pooled detection-key handles. Called on server switch, wallet close,
-/// pool invalidation, and leaving strict OMR mode.
-pub fn clear_detection_key_pool() {
-    let mut guard = detection_key_pool()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.clear();
-}
-
-/// Drop the pooled detection-key handle for one `(endpoint, network, secret_tag)` tuple.
-pub(crate) fn clear_detection_key_pool_entry(endpoint: &str, network: u8, secret_tag: [u8; 32]) {
-    let key = detection_pool_key(endpoint, network, secret_tag);
-    let mut guard = detection_key_pool()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.remove(&key);
-}
-
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Handle for a detection key that has not expired. `None` when this process
-/// has not registered one for `(endpoint, network, secret_tag)`, `expires_unix == 0`,
-/// or the server-advertised expiry has passed.
-pub(crate) fn fresh_detection_handle(
-    endpoint: &str,
-    network: u8,
-    secret_tag: [u8; 32],
-    now_unix: u64,
-) -> Option<Vec<u8>> {
-    let key = detection_pool_key(endpoint, network, secret_tag);
-    let guard = detection_key_pool().lock().ok()?;
-    let pooled = guard.get(&key)?;
-    if pooled.handle.is_empty() {
-        return None;
-    }
-    if pooled.expires_unix == 0 || pooled.expires_unix <= now_unix {
-        return None;
-    }
-    Some(pooled.handle.clone())
-}
-
-pub(crate) fn store_detection_handle(
-    endpoint: &str,
-    network: u8,
-    secret_tag: [u8; 32],
-    handle: Vec<u8>,
-    expires_unix: u64,
-) {
-    let key = detection_pool_key(endpoint, network, secret_tag);
-    let mut guard = detection_key_pool()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if handle.is_empty() || expires_unix == 0 {
-        guard.remove(&key);
-        return;
-    }
-    // Overwriting drops the previous `PooledDetectionKey`, zeroizing its handle.
-    guard.insert(
-        key,
-        PooledDetectionKey {
-            handle,
-            expires_unix,
-        },
-    );
-}
-
-/// `GetUnifOmrDigestFromPool` missed the handle or the server expired it.
-pub(crate) fn pool_digest_needs_reregister(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("not_found")
-        || lower.contains("not found")
-        || lower.contains("notfound")
-        || lower.contains("expired")
-}
-
-/// Output indexes that must carry the sender's clue, never the recipient clue.
-pub fn non_payment_output_indexes(output_count: u32, payment_index: u32) -> Vec<u32> {
-    (0..output_count)
-        .filter(|idx| *idx != payment_index)
-        .collect()
-}
-
-pub fn clues_for_indexes(
-    indexes: &[u32],
-    wallet_clue: &[u8],
-) -> Vec<lightwallet_proto::OutputOmrClue> {
-    indexes
-        .iter()
-        .copied()
-        .map(|output_index| lightwallet_proto::OutputOmrClue {
-            output_index,
-            omr_clue: wallet_clue.to_vec(),
-        })
-        .collect()
-}
-
-/// One fresh clue ciphertext per output. Identical bytes are dropped by older
-/// lightwalletd builds, which then omit the fee output from the digest.
-pub fn fresh_clues_for_indexes(
-    indexes: &[u32],
-    pk: &crate::unifomr::RlwePublicKey,
-) -> Vec<lightwallet_proto::OutputOmrClue> {
-    indexes
-        .iter()
-        .copied()
-        .map(|output_index| lightwallet_proto::OutputOmrClue {
-            output_index,
-            omr_clue: crate::unifomr::build_omr_clue_from_pk(pk),
-        })
-        .collect()
 }
 
 /// Chain tip notice from `GetChainTip` or `SubscribeBlocks`.

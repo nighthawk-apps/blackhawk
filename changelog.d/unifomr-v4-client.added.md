@@ -1,0 +1,3 @@
+- `clue_key_status` in the sync state says whether senders can find the wallet's clue keys, with a value of its own for a full directory.
+- The wallet remembers the clue keys of recipients. A server cannot replace one with an older key, or with another one at the same version.
+- `omr_overflow_height` in `darkfi_wallet_sync_status` of `blackhawk-mcp`.

@@ -49,7 +49,7 @@ impl Chain {
 }
 
 /// Answers any request with what `answer` makes of it.
-struct Respond<F>(F);
+pub(super) struct Respond<F>(F);
 
 impl<Q, A, F> tonic::server::UnaryService<Q> for Respond<F>
 where
@@ -85,10 +85,10 @@ impl tonic::server::NamedService for Server {
     const NAME: &'static str = "darkfi.lightwallet.DarkFiLightWallet";
 }
 
-type HttpRequest = tonic::codegen::http::Request<tonic::body::Body>;
-type HttpResponse = tonic::codegen::http::Response<tonic::body::Body>;
+pub(super) type HttpRequest = tonic::codegen::http::Request<tonic::body::Body>;
+pub(super) type HttpResponse = tonic::codegen::http::Response<tonic::body::Body>;
 
-async fn unary<Q, A>(
+pub(super) async fn unary<Q, A>(
     request: HttpRequest,
     answer: impl FnMut(Q) -> Result<A, tonic::Status>,
 ) -> HttpResponse
@@ -101,7 +101,10 @@ where
         .await
 }
 
-async fn stream<Q, A>(request: HttpRequest, rows: impl FnMut(Q) -> Vec<A>) -> HttpResponse
+pub(super) async fn stream<Q, A>(
+    request: HttpRequest,
+    rows: impl FnMut(Q) -> Vec<A>,
+) -> HttpResponse
 where
     Q: prost::Message + Default + Send + 'static,
     A: prost::Message + Send + 'static,
@@ -225,7 +228,20 @@ impl tower::Service<HttpRequest> for Server {
 
 /// Serve `chain` until the test ends.
 fn serve(chain: &Arc<Mutex<Chain>>) -> String {
-    let server = Server(Arc::clone(chain));
+    serve_on_loopback(Server(Arc::clone(chain)))
+}
+
+/// Run `server` on a free loopback port until the test ends. Returns its URL.
+pub(super) fn serve_on_loopback<S>(server: S) -> String
+where
+    S: tower::Service<HttpRequest, Response = HttpResponse, Error = std::convert::Infallible>
+        + tonic::server::NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -246,7 +262,7 @@ fn serve(chain: &Arc<Mutex<Chain>>) -> String {
     format!("http://{}", receiver.recv().unwrap())
 }
 
-async fn scanned(drk: &DrkPtr) -> u32 {
+pub(super) async fn scanned(drk: &DrkPtr) -> u32 {
     drk.read().await.get_last_scanned_block().unwrap().0
 }
 

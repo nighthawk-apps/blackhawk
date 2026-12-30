@@ -9,20 +9,24 @@
 //! 1. **Trial decryption** — production default. Padded compact-output ranges
 //!    are decrypted locally. The server does not learn which notes matched.
 //!
-//! 2. **Experimental UnifOMR** — opt-in. Both sender and receiver must be
-//!    registered on the same lightwalletd, or funds stay invisible.
+//! 2. **UnifOMR v4** — experimental opt-in. The server finds the payments
+//!    whose clue matches, without learning which ones. It needs a lightwalletd
+//!    with `unifomr-v4`. When that fails, sync stops with a reason
+//!    ([`OmrHalt`]); it never continues with trial decryption on its own.
 //!
-//! The sync engine uses trial decryption unless `strict_omr_only` is set.
+//! The sync engine uses trial decryption unless `unifomr_v4_enabled` is set.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-static EXPERIMENTAL_UNIFOMR: AtomicBool = AtomicBool::new(false);
+use crate::clue_keys::ClueKeyStatus;
 
-/// True only while the open wallet has experimental UnifOMR enabled.
-pub fn experimental_unifomr() -> bool {
-    EXPERIMENTAL_UNIFOMR.load(Ordering::Relaxed)
+static UNIFOMR_V4: AtomicBool = AtomicBool::new(false);
+
+/// True only while the open wallet has UnifOMR v4 turned on.
+pub fn unifomr_v4_enabled() -> bool {
+    UNIFOMR_V4.load(Ordering::Relaxed)
 }
 
 /// The current sync status, exposed to the mobile UI.
@@ -42,9 +46,7 @@ pub enum LightSyncStatus {
     Synced,
     /// Retrying after a transient failure
     Retrying,
-    /// Connected but degraded (e.g. OMR unavailable, using fallback)
-    Degraded,
-    /// Unrecoverable error
+    /// Sync stopped and waits for the user, see [`LightSyncState::omr_halt`]
     Error,
 }
 
@@ -57,7 +59,6 @@ impl fmt::Display for LightSyncStatus {
             Self::Scanning => write!(f, "Scanning"),
             Self::Synced => write!(f, "Synced"),
             Self::Retrying => write!(f, "Retrying"),
-            Self::Degraded => write!(f, "Degraded"),
             Self::Error => write!(f, "Error"),
         }
     }
@@ -70,13 +71,6 @@ pub enum LightSyncType {
     Omr,
     /// Standard trial decryption of all compact blocks
     TrialDecryption,
-    /// Recovering from OMR failure using trial decryption
-    TrialDecryptionFallback,
-    /// Mixed: catching up missed blocks with trial decryption
-    /// while OMR handles new blocks
-    MixedRecovery,
-    /// Initial catch-up sync from birthday height
-    CatchUpSync,
     /// Not actively syncing
     Idle,
 }
@@ -86,10 +80,38 @@ impl fmt::Display for LightSyncType {
         match self {
             Self::Omr => write!(f, "OMR"),
             Self::TrialDecryption => write!(f, "Trial decryption"),
-            Self::TrialDecryptionFallback => write!(f, "Trial decryption (fallback)"),
-            Self::MixedRecovery => write!(f, "Mixed recovery"),
-            Self::CatchUpSync => write!(f, "Catch-up sync"),
             Self::Idle => write!(f, "Idle"),
+        }
+    }
+}
+
+/// Why UnifOMR sync stopped. The user decides what happens next: switch to
+/// trial decryption, or choose another server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OmrHalt {
+    /// The server does not offer UnifOMR v4.
+    ServerUnsupported,
+    /// Too many failures in a row, with the last one.
+    Failures(String),
+    /// One window holds more payments than a request returns. The wallet has
+    /// everything below this block.
+    Overflow(u32),
+}
+
+impl OmrHalt {
+    pub fn message(&self) -> String {
+        match self {
+            Self::ServerUnsupported => "This server does not offer UnifOMR v4. Choose another \
+                 server, or turn UnifOMR off to sync with trial decryption."
+                .to_string(),
+            Self::Failures(last) => format!(
+                "UnifOMR sync stopped after repeated failures ({last}). Choose another server, \
+                 or turn UnifOMR off to sync with trial decryption."
+            ),
+            Self::Overflow(height) => format!(
+                "UnifOMR sync stopped before block {height}: more payments arrived there than one \
+                 request can return. Turn UnifOMR off to read them with trial decryption."
+            ),
         }
     }
 }
@@ -109,10 +131,6 @@ pub struct LightSyncState {
     pub omr_available: bool,
     /// Number of consecutive OMR failures (resets on success)
     pub omr_failure_count: u32,
-    /// Number of sync cycles remaining before retrying OMR after a failure.
-    /// When >0, the engine uses trial decryption temporarily.
-    /// Decremented each time `choose_sync_type()` is called during backoff.
-    pub omr_backoff_remaining: u32,
     /// Best-known chain tip hash from the last GetLightInfo response (finding 5.3).
     /// Used to detect silent reorgs where the tip height stays the same
     /// but the hash changes.
@@ -126,8 +144,10 @@ pub struct LightSyncState {
     /// True when a chain reorg was detected and the wallet needs a re-scan
     /// (security audit R1). The UI should prompt the user or auto-trigger rescan.
     pub reorg_detected: bool,
-    /// Last hard error message (e.g. strict OMR downgrade refusal).
-    pub last_error: Option<String>,
+    /// Set while UnifOMR sync has stopped.
+    pub omr_halt: Option<OmrHalt>,
+    /// Whether senders can find this wallet's clue keys on the server.
+    pub clue_key_status: ClueKeyStatus,
     /// Whether server proto version is incompatible with client.
     pub proto_version_mismatch: bool,
     /// Height that pipeline has prefetched ahead to.
@@ -136,8 +156,8 @@ pub struct LightSyncState {
     pub pipeline_applying: u32,
     /// Served tip was last refreshed from darkfid more than two minutes ago.
     pub server_tip_stale: bool,
-    /// Whether the wallet opted into strict UnifOMR-only sync.
-    pub strict_omr_only: bool,
+    /// Whether the user turned UnifOMR v4 on.
+    pub unifomr_v4_enabled: bool,
 }
 
 impl Default for LightSyncState {
@@ -153,17 +173,17 @@ impl Default for LightSyncState {
             sync_type_message: "Idle".to_string(),
             omr_available: false,
             omr_failure_count: 0,
-            omr_backoff_remaining: 0,
             chain_tip_hash: Vec::new(),
             omr_downgrade_warning: false,
             omr_downgrade_count: 0,
             reorg_detected: false,
-            last_error: None,
+            omr_halt: None,
+            clue_key_status: ClueKeyStatus::Unknown,
             proto_version_mismatch: false,
             pipeline_ahead: 0,
             pipeline_applying: 0,
             server_tip_stale: false,
-            strict_omr_only: false,
+            unifomr_v4_enabled: false,
         }
     }
 }
@@ -212,21 +232,15 @@ impl LightSyncState {
                 }
             }
             LightSyncStatus::Retrying => "Connection lost, retrying…".to_string(),
-            LightSyncStatus::Degraded => match self.sync_type {
-                LightSyncType::Omr | LightSyncType::Idle => {
-                    "Synced (UnifOMR unavailable — retrying OMR)".to_string()
-                }
-                _ => "Synced (UnifOMR unavailable — using trial decryption. Prefer Nighthawk or Moonshine for fastest private sync)".to_string(),
+            LightSyncStatus::Error => match &self.omr_halt {
+                Some(halt) => halt.message(),
+                None => "Sync error".to_string(),
             },
-            LightSyncStatus::Error => "Sync error".to_string(),
         };
 
         self.sync_type_message = match &self.sync_type {
             LightSyncType::Omr => "OMR".to_string(),
             LightSyncType::TrialDecryption => "Trial decryption".to_string(),
-            LightSyncType::TrialDecryptionFallback => "Trial decryption fallback".to_string(),
-            LightSyncType::MixedRecovery => "Mixed recovery".to_string(),
-            LightSyncType::CatchUpSync => "Catch-up sync".to_string(),
             LightSyncType::Idle => "Idle".to_string(),
         };
     }
@@ -239,14 +253,8 @@ pub struct SyncEngine {
     server_endpoint: String,
     /// Accepted lightwalletd leaf-cert SHA-256 pins (current + rotation).
     tls_pins: Vec<[u8; 32]>,
-    /// Maximum consecutive OMR failures before halting (strict mode) or
-    /// continuing with backoff-based retry (default mode).
-    max_omr_failures: u32,
-    /// If true, halt sync entirely instead of falling back to trial decryption
-    /// when max failures is exceeded. This prevents a downgrade attack from
-    /// forcing the client into a less private sync mode.
-    /// Production default: disabled (`false`) to match the mobile apps.
-    strict_omr_only: std::sync::atomic::AtomicBool,
+    /// The user turned UnifOMR v4 on. Off by default, like in the mobile apps.
+    unifomr_v4: AtomicBool,
     /// Previous chain tip seen by the sync loop (finding 5.6).
     /// Used together with `last_tip_update` to detect rapid tip advancement.
     prev_chain_tip: std::sync::atomic::AtomicU32,
@@ -282,16 +290,9 @@ const BACKEND_CATCHUP_THRESHOLD: u32 = 100;
 /// Blocks a server may be behind the wallet before it is worth telling.
 const SERVER_LAG_TOLERANCE: u32 = 20;
 
-/// Threshold: after this many consecutive OMR failures, apply exponential
-/// backoff before retrying. Slightly raised (S14) so transient OMR blips
-/// do not immediately force trial-decrypt downgrade.
-///
-/// UI should surface when sync enters `TrialDecryptionFallback` / `Degraded`
-/// so the user knows privacy mode was downgraded.
-const DEFAULT_MAX_OMR_FAILURES: u32 = 5;
-
-/// Maximum backoff cycles (2^MAX_BACKOFF_EXPONENT = 64 cycles).
-const MAX_BACKOFF_EXPONENT: u32 = 6;
+/// UnifOMR sync stops after this many failures. Each failed answer could tell
+/// a dishonest server a little about the wallet, so it does not go on forever.
+const MAX_OMR_FAILURES: u32 = 5;
 
 /// Accepted blocks kept without gaps, so a short reorg is rolled back exactly.
 const RECENT_BLOCK_ANCHORS: usize = 32;
@@ -333,10 +334,7 @@ impl SyncEngine {
             state: Arc::new(Mutex::new(LightSyncState::default())),
             server_endpoint,
             tls_pins,
-            max_omr_failures: DEFAULT_MAX_OMR_FAILURES,
-            // Production default is padded-range trial decryption.
-            // set_strict_omr_only(true) opts into experimental UnifOMR.
-            strict_omr_only: std::sync::atomic::AtomicBool::new(false),
+            unifomr_v4: AtomicBool::new(false),
             prev_chain_tip: std::sync::atomic::AtomicU32::new(0),
             last_tip_update: std::sync::atomic::AtomicU64::new(0),
             reorg_callback: std::sync::Mutex::new(None),
@@ -395,32 +393,6 @@ impl SyncEngine {
     pub(crate) fn take_sync_request(&self) -> bool {
         self.sync_requested
             .swap(false, std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Create a new sync engine in strict OMR-only mode.
-    ///
-    /// In this mode, if OMR fails `max_omr_failures` consecutive times,
-    /// the engine halts with `LightSyncStatus::Error` instead of falling
-    /// back to trial decryption. This is useful for privacy-sensitive
-    /// deployments that prefer no sync over a less private sync.
-    pub fn new_strict(server_endpoint: String) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(LightSyncState::default())),
-            server_endpoint,
-            tls_pins: Vec::new(),
-            max_omr_failures: DEFAULT_MAX_OMR_FAILURES,
-            strict_omr_only: std::sync::atomic::AtomicBool::new(true),
-            prev_chain_tip: std::sync::atomic::AtomicU32::new(0),
-            last_tip_update: std::sync::atomic::AtomicU64::new(0),
-            reorg_callback: std::sync::Mutex::new(None),
-            birthday_height: std::sync::atomic::AtomicU32::new(0),
-            accepted_blocks: std::sync::Mutex::new(Vec::new()),
-            verified_chain_name: std::sync::Mutex::new(None),
-            data_dir: std::sync::Mutex::new(None),
-            stop: std::sync::atomic::AtomicBool::new(false),
-            sync_requested: std::sync::atomic::AtomicBool::new(false),
-            rescan_requested: std::sync::atomic::AtomicBool::new(false),
-        }
     }
 
     /// Get the wallet birthday height.
@@ -599,41 +571,64 @@ impl SyncEngine {
         }
     }
 
-    /// When true, never fall back to full-window / gap trial decrypt (privacy mode).
-    pub fn strict_omr_only(&self) -> bool {
-        self.strict_omr_only
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// Whether the user turned UnifOMR v4 on. Sync then never falls back to
+    /// trial decryption.
+    pub fn unifomr_v4_enabled(&self) -> bool {
+        self.unifomr_v4.load(Ordering::Relaxed)
     }
 
-    /// Strict mode refuses to sync: OMR is unavailable or failed past the limit.
-    pub fn strict_halted(&self) -> bool {
-        if !self.strict_omr_only() {
-            return false;
-        }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !state.omr_available || state.omr_failure_count >= self.max_omr_failures
+    /// UnifOMR sync has stopped until the user, or a change on the server,
+    /// gives it a new start.
+    pub fn unifomr_halted(&self) -> bool {
+        self.unifomr_v4_enabled() && self.lock_state().omr_halt.is_some()
     }
 
-    /// Enable or disable strict OMR-only mode.
-    ///
-    /// Nighthawk apps default this to `false` (cross-wallet receive). Moonshine
-    /// keeps UnifOMR-only behavior in its own sync engine.
-    pub fn set_strict_omr_only(&self, strict: bool) {
-        self.strict_omr_only
-            .store(strict, std::sync::atomic::Ordering::Relaxed);
-        EXPERIMENTAL_UNIFOMR.store(strict, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut state) = self.state.lock() {
-            state.strict_omr_only = strict;
+    /// Choose UnifOMR v4 or trial decryption. A change starts with a clean
+    /// failure count, right away.
+    pub fn set_unifomr_v4_enabled(&self, enabled: bool) {
+        UNIFOMR_V4.store(enabled, Ordering::Relaxed);
+        if self.unifomr_v4.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
         }
-        if !strict {
-            crate::lightwallet_client::clear_detection_key_pool();
+        let mut state = self.lock_state();
+        state.omr_failure_count = 0;
+        state.omr_halt = None;
+        state.clue_key_status = ClueKeyStatus::Unknown;
+        state.sync_type = LightSyncType::Idle;
+        if state.status == LightSyncStatus::Error {
+            state.status = LightSyncStatus::Connecting;
         }
+        state.refresh_messages();
+        drop(state);
+        self.request_sync();
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LightSyncState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop before the block that overflowed, or go on after it was read.
+    pub(crate) fn set_omr_overflow(&self, height: Option<u32>) {
+        let mut state = self.lock_state();
+        match height {
+            Some(height) => {
+                state.omr_halt = Some(OmrHalt::Overflow(height));
+                state.status = LightSyncStatus::Error;
+            }
+            None if matches!(state.omr_halt, Some(OmrHalt::Overflow(_))) => state.omr_halt = None,
+            None => return,
+        }
+        state.refresh_messages();
+    }
+
+    pub(crate) fn set_clue_key_status(&self, status: ClueKeyStatus) {
+        self.lock_state().clue_key_status = status;
     }
 
     /// Local override used by `E2E_FORCE_TRIAL`. This is not a server
     /// advertisement, so it must not increment the downgrade counter.
     pub fn force_local_trial(&self) {
-        self.set_strict_omr_only(false);
+        self.set_unifomr_v4_enabled(false);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.omr_available = false;
         if state.sync_type == LightSyncType::Omr || state.sync_type == LightSyncType::Idle {
@@ -645,7 +640,7 @@ impl SyncEngine {
     /// Get a snapshot of the current sync state.
     pub fn snapshot(&self) -> LightSyncState {
         let mut snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        snap.strict_omr_only = self.strict_omr_only();
+        snap.unifomr_v4_enabled = self.unifomr_v4_enabled();
         snap
     }
 
@@ -663,10 +658,7 @@ impl SyncEngine {
         state.refresh_messages();
     }
 
-    /// Override the status message with a custom string.
-    ///
-    /// Used when entering degraded mode to provide context-specific messages
-    /// (e.g. "Some transactions were sent from a non-OMR wallet...").
+    /// Say in more detail what the sync is doing, until the next status change.
     pub fn set_status_message(&self, msg: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.status_message = msg.to_string();
@@ -810,7 +802,7 @@ impl SyncEngine {
     /// Detect if the backend (darkfid) is still catching up (finding 5.6).
     ///
     /// When the backend is syncing after a restart, the tip advances rapidly.
-    /// This should NOT trigger OMR failure counting or degradation — it's
+    /// This should NOT trigger OMR failure counting — it's
     /// normal catch-up behavior, not an error.
     ///
     /// Returns `true` if the tip advanced by more than `BACKEND_CATCHUP_THRESHOLD`
@@ -836,47 +828,17 @@ impl SyncEngine {
         delta > BACKEND_CATCHUP_THRESHOLD && elapsed < 300
     }
 
-    /// Record an OMR failure. Returns `true` only when the failure count
-    /// reaches `max_omr_failures` (same-cycle trial-decrypt fallback) or
-    /// when strict mode halts with `Error`.
-    ///
-    /// Failures below the threshold still apply exponential backoff and
-    /// `Degraded` status, but return `false` so the sync loop retries OMR
-    /// on the next cycle instead of falling through immediately.
-    ///
-    /// ## Exponential backoff
-    ///
-    /// After failure N, wait `2^min(N, 6)` sync cycles before retrying OMR.
-    /// Below `max_omr_failures`, backoff still retries OMR (never trial-decrypt).
-    /// At/above the threshold, non-strict mode switches to
-    /// `TrialDecryptionFallback`; strict mode halts.
-    pub fn record_omr_failure(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    /// Count a UnifOMR failure, and stop after [`MAX_OMR_FAILURES`] of them.
+    /// `error` is shown to the user, so it must be redacted.
+    pub fn record_omr_failure(&self, error: &str) {
+        let mut state = self.lock_state();
         state.omr_failure_count += 1;
-
-        // Strict mode: halt instead of degrade. Return false so the caller
-        // does not run trial decrypt (that would break the privacy contract).
-        if self.strict_omr_only() && state.omr_failure_count >= self.max_omr_failures {
+        if state.omr_failure_count >= MAX_OMR_FAILURES {
+            state.omr_halt = Some(OmrHalt::Failures(error.to_string()));
             state.status = LightSyncStatus::Error;
             state.sync_type = LightSyncType::Idle;
-            state.refresh_messages();
-            return false;
         }
-
-        // Exponential backoff: wait 2^n cycles (capped at 2^6 = 64)
-        let exponent = state.omr_failure_count.min(MAX_BACKOFF_EXPONENT);
-        state.omr_backoff_remaining = 1u32 << exponent;
-        let at_threshold = state.omr_failure_count >= self.max_omr_failures;
-        if self.strict_omr_only() || !at_threshold {
-            state.sync_type = LightSyncType::Omr;
-            state.status = LightSyncStatus::Degraded;
-            state.refresh_messages();
-            return false;
-        }
-        state.sync_type = LightSyncType::TrialDecryptionFallback;
-        state.status = LightSyncStatus::Degraded;
         state.refresh_messages();
-        true
     }
 
     /// Record an OMR success.
@@ -891,7 +853,6 @@ impl SyncEngine {
         // A consistently healthy server will still converge to 0 quickly
         // (e.g., 4 → 2 → 1 → 0 over 3 successes).
         state.omr_failure_count /= 2;
-        state.omr_backoff_remaining = 0;
         state.omr_available = true;
         state.refresh_messages();
     }
@@ -911,18 +872,6 @@ impl SyncEngine {
                  Potential downgrade attack detected (session count: {})",
                 state.omr_downgrade_count,
             );
-            if self.strict_omr_only() {
-                state.omr_available = false;
-                state.status = LightSyncStatus::Error;
-                state.sync_type = LightSyncType::Idle;
-                state.last_error = Some(
-                    "OMR capability downgrade refused (strict_omr_only); \
-                     refusing trial-decrypt fallback"
-                        .into(),
-                );
-                state.refresh_messages();
-                return;
-            }
             if state.omr_downgrade_count > 3 {
                 tracing::error!(
                     target: "sync-engine",
@@ -933,71 +882,34 @@ impl SyncEngine {
             }
         }
         state.omr_available = available;
-        if !self.strict_omr_only() {
-            if state.sync_type == LightSyncType::Idle || state.sync_type == LightSyncType::Omr {
-                state.sync_type = LightSyncType::TrialDecryption;
+        if self.unifomr_v4_enabled() {
+            let failed = matches!(state.omr_halt, Some(OmrHalt::Failures(_)));
+            if !available && !failed {
+                state.omr_halt = Some(OmrHalt::ServerUnsupported);
+                state.status = LightSyncStatus::Error;
+                state.sync_type = LightSyncType::Idle;
+            } else if state.omr_halt == Some(OmrHalt::ServerUnsupported) {
+                state.omr_halt = None;
             }
-        } else if available && state.sync_type == LightSyncType::Idle {
-            state.sync_type = LightSyncType::Omr;
-        } else if !available {
-            // Startup state is Idle; without this branch the UI only shows
-            // generic "Sync error" while strict mode refuses trial decrypt.
-            state.status = LightSyncStatus::Error;
-            state.sync_type = LightSyncType::Idle;
-            state.last_error = Some(
-                "Server reports OMR unsupported; strict_omr_only refuses trial decrypt".into(),
-            );
         }
         state.refresh_messages();
     }
 
-    /// Determine the best sync type for a sync operation.
-    ///
-    /// Logic:
-    /// 1. If server doesn't support OMR → TrialDecryption
-    /// 2. If in backoff (omr_backoff_remaining > 0) → TrialDecryptionFallback,
-    ///    and decrement the counter. When it reaches 0, OMR is retried.
-    /// 3. If OMR is available and no active backoff → Omr
+    /// The way to sync in this cycle: the one the user chose, or none at all
+    /// while UnifOMR has stopped. An overflow does not end it here, because the
+    /// driver finds out itself whether the wallet has moved past that block.
     pub fn choose_sync_type(&self) -> LightSyncType {
-        if !self.strict_omr_only() {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.sync_type = LightSyncType::TrialDecryption;
-            state.refresh_messages();
-            return LightSyncType::TrialDecryption;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Strict mode halt
-        if self.strict_omr_only() && state.status == LightSyncStatus::Error {
-            return LightSyncType::Idle;
-        }
-
-        if !state.omr_available {
-            if self.strict_omr_only() {
-                return LightSyncType::Idle;
+        let mut state = self.lock_state();
+        state.sync_type = if !self.unifomr_v4_enabled() {
+            LightSyncType::TrialDecryption
+        } else {
+            match state.omr_halt {
+                None | Some(OmrHalt::Overflow(_)) if state.omr_available => LightSyncType::Omr,
+                _ => LightSyncType::Idle,
             }
-            return LightSyncType::TrialDecryption;
-        }
-
-        // Backoff in progress: count down. Trial-decrypt only after the
-        // failure threshold; below it keep retrying OMR.
-        if state.omr_backoff_remaining > 0 {
-            state.omr_backoff_remaining -= 1;
-            if state.omr_backoff_remaining == 0 {
-                state.sync_type = LightSyncType::Omr;
-                state.status = LightSyncStatus::Syncing;
-                state.refresh_messages();
-            }
-            if self.strict_omr_only() && state.omr_failure_count >= self.max_omr_failures {
-                return LightSyncType::Idle;
-            }
-            if !self.strict_omr_only() && state.omr_failure_count >= self.max_omr_failures {
-                return LightSyncType::TrialDecryptionFallback;
-            }
-            return LightSyncType::Omr;
-        }
-
-        LightSyncType::Omr
+        };
+        state.refresh_messages();
+        state.sync_type.clone()
     }
 
     /// Get the server endpoint as a string reference.
@@ -1093,7 +1005,8 @@ impl SyncEngine {
         state.chain_tip = 0;
         state.omr_available = false;
         state.omr_failure_count = 0;
-        state.omr_backoff_remaining = 0;
+        state.omr_halt = None;
+        state.clue_key_status = ClueKeyStatus::Unknown;
         state.omr_downgrade_warning = false;
         // Don't reset omr_downgrade_count — it tracks across the session
         state.reorg_detected = false;
@@ -1110,7 +1023,6 @@ impl SyncEngine {
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.clear_last_accepted_block();
         self.clear_chain_identity_file();
-        crate::lightwallet_client::clear_detection_key_pool();
 
         tracing::info!(
             target: "sync-engine",
@@ -1151,7 +1063,7 @@ mod tests {
         assert_eq!(snap.omr_failure_count, 0);
         assert_eq!(snap.status_message, "Server unreachable");
         assert_eq!(snap.sync_type_message, "Idle");
-        assert!(!engine.strict_omr_only());
+        assert!(!engine.unifomr_v4_enabled());
         assert!(!snap.server_tip_stale);
     }
 
@@ -1226,26 +1138,6 @@ mod tests {
     }
 
     #[test]
-    fn test_status_degraded_message() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_status(LightSyncStatus::Degraded);
-        assert!(engine.snapshot().status_message.contains("OMR unavailable"));
-    }
-
-    #[test]
-    fn test_status_degraded_message_strict_omr() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(true);
-        engine.set_omr_available(true);
-        assert!(!engine.strict_halted());
-        engine.record_omr_failure();
-        let msg = engine.snapshot().status_message;
-        assert!(!msg.contains("trial decryption"), "{msg}");
-        engine.set_omr_available(false);
-        assert!(engine.strict_halted());
-    }
-
-    #[test]
     fn test_status_error_message() {
         let engine = SyncEngine::new("x".to_string());
         engine.set_status(LightSyncStatus::Error);
@@ -1260,191 +1152,119 @@ mod tests {
         assert_eq!(LightSyncStatus::Scanning.to_string(), "Scanning");
         assert_eq!(LightSyncStatus::Synced.to_string(), "Synced");
         assert_eq!(LightSyncStatus::Retrying.to_string(), "Retrying");
-        assert_eq!(LightSyncStatus::Degraded.to_string(), "Degraded");
         assert_eq!(LightSyncStatus::Error.to_string(), "Error");
         assert_eq!(LightSyncType::Omr.to_string(), "OMR");
         assert_eq!(
             LightSyncType::TrialDecryption.to_string(),
             "Trial decryption"
         );
-        assert_eq!(
-            LightSyncType::TrialDecryptionFallback.to_string(),
-            "Trial decryption (fallback)"
-        );
         assert_eq!(LightSyncType::Idle.to_string(), "Idle");
     }
 
-    #[test]
-    fn test_set_omr_available_switches_idle_to_omr() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-        assert_eq!(engine.snapshot().sync_type, LightSyncType::Omr);
-        assert!(engine.snapshot().omr_available);
+    fn unifomr_engine() -> SyncEngine {
+        let engine = SyncEngine::new("x".to_string());
+        engine.unifomr_v4.store(true, Ordering::Relaxed);
+        engine
     }
 
     #[test]
-    fn test_set_omr_unavailable_strict_refuses_trial() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(true);
+    fn a_server_without_unifomr_stops_sync_until_it_offers_it() {
+        let engine = unifomr_engine();
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
         engine.set_omr_available(true);
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
+
         engine.set_omr_available(false);
-        assert_eq!(engine.snapshot().status, LightSyncStatus::Error);
-        assert_ne!(engine.snapshot().sync_type, LightSyncType::TrialDecryption);
-    }
-
-    #[test]
-    fn test_set_omr_unavailable_switches_omr_to_trial_when_not_strict() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(false);
-        engine.set_omr_available(true);
-        engine.set_omr_available(false);
-        assert_eq!(engine.snapshot().sync_type, LightSyncType::TrialDecryption);
-    }
-
-    #[test]
-    fn test_set_omr_preserves_non_idle_type() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_sync_type(LightSyncType::CatchUpSync);
-        engine.set_omr_available(true);
-        assert_eq!(engine.snapshot().sync_type, LightSyncType::CatchUpSync);
-    }
-
-    #[test]
-    fn test_omr_backoff_after_failure() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-
-        // First failure (below threshold): backoff applied, still OMR (no leak)
-        assert!(!engine.record_omr_failure());
         let snap = engine.snapshot();
-        assert_eq!(snap.sync_type, LightSyncType::Omr);
-        assert_eq!(snap.status, LightSyncStatus::Degraded);
-        assert_eq!(snap.omr_failure_count, 1);
-        assert_eq!(snap.omr_backoff_remaining, 2); // 2^1 = 2
+        assert_eq!(snap.status, LightSyncStatus::Error);
+        assert_eq!(snap.omr_halt, Some(OmrHalt::ServerUnsupported));
+        assert!(snap.omr_downgrade_warning);
+        assert!(snap.status_message.contains("trial decryption"));
+        assert!(engine.unifomr_halted());
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
 
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 1);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 0);
-
-        // Backoff expired: still Omr
+        engine.set_omr_available(true);
+        assert!(!engine.unifomr_halted());
         assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
     }
 
     #[test]
-    fn test_omr_failure_returns_true_only_at_max() {
+    fn without_the_opt_in_the_server_offer_does_not_matter() {
         let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(false);
-        engine.set_omr_available(true);
-
-        // Failures 1..max-1: false (retry OMR next cycle)
-        assert!(!engine.record_omr_failure());
-        assert!(!engine.record_omr_failure());
-        assert!(!engine.record_omr_failure());
-        assert!(!engine.record_omr_failure());
-        // Failure at max (5): true (same-cycle trial-decrypt fallback)
-        assert!(engine.record_omr_failure());
-        assert_eq!(engine.snapshot().omr_failure_count, 5);
-        assert_eq!(engine.snapshot().status, LightSyncStatus::Degraded);
+        for available in [true, false] {
+            engine.set_omr_available(available);
+            assert_eq!(engine.choose_sync_type(), LightSyncType::TrialDecryption);
+            assert!(!engine.unifomr_halted());
+        }
     }
 
     #[test]
-    fn test_omr_exponential_backoff_growth() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(false);
+    fn repeated_failures_stop_sync_and_never_choose_trial_decryption() {
+        let engine = unifomr_engine();
         engine.set_omr_available(true);
-
-        // Failure 1: backoff = 2^1 = 2
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 2);
-
-        // Failure 2: backoff = 2^2 = 4
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 4);
-
-        // Failure 3: backoff = 2^3 = 8
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 8);
-
-        // Failure 6: backoff = 2^6 = 64 (cap)
-        engine.record_omr_failure();
-        engine.record_omr_failure();
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 64);
-
-        // Failure 7: still capped at 64
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 64);
+        for _ in 1..MAX_OMR_FAILURES {
+            engine.record_omr_failure("bad digest");
+            assert!(!engine.unifomr_halted());
+            assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
+        }
+        engine.record_omr_failure("bad digest");
+        assert!(engine.unifomr_halted());
+        assert!(engine.snapshot().status_message.contains("bad digest"));
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
+        // A server cannot restart it by withdrawing its offer for a moment.
+        engine.set_omr_available(false);
+        engine.set_omr_available(true);
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
     }
 
     #[test]
-    fn test_omr_success_resets_backoff() {
-        let engine = SyncEngine::new_strict("x".to_string());
+    fn a_success_halves_the_failure_count() {
+        let engine = unifomr_engine();
         engine.set_omr_available(true);
-        engine.record_omr_failure();
-        engine.record_omr_failure();
-        assert!(engine.snapshot().omr_backoff_remaining > 0);
-
+        for _ in 0..3 {
+            engine.record_omr_failure("x");
+        }
         engine.record_omr_success();
         assert_eq!(engine.snapshot().omr_failure_count, 1);
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 0);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
     }
 
     #[test]
-    fn test_choose_sync_type_without_omr() {
-        let engine = SyncEngine::new("x".to_string());
-        engine.set_strict_omr_only(false);
+    fn an_overflow_is_shown_until_the_wallet_passed_it() {
+        let engine = unifomr_engine();
+        engine.set_omr_available(true);
+        engine.set_omr_overflow(Some(77));
+        assert!(engine.unifomr_halted());
+        assert_eq!(engine.snapshot().status, LightSyncStatus::Error);
+        assert!(engine.snapshot().status_message.contains("block 77"));
+        // The driver has to look whether the wallet moved on.
+        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
+        engine.set_omr_overflow(None);
+        assert!(!engine.unifomr_halted());
+    }
+
+    #[test]
+    fn switching_the_sync_mode_clears_the_halt_and_starts_a_cycle() {
+        let engine = unifomr_engine();
+        engine.set_omr_available(true);
+        for _ in 0..MAX_OMR_FAILURES {
+            engine.record_omr_failure("x");
+        }
+        engine.set_unifomr_v4_enabled(false);
+        assert!(engine.take_sync_request());
+        let snap = engine.snapshot();
+        assert_eq!(snap.omr_halt, None);
+        assert_eq!(snap.omr_failure_count, 0);
+        assert_eq!(snap.status, LightSyncStatus::Connecting);
         assert_eq!(engine.choose_sync_type(), LightSyncType::TrialDecryption);
+        engine.set_unifomr_v4_enabled(false);
+        assert!(!engine.take_sync_request(), "nothing changed");
     }
 
     #[test]
     fn test_default_is_trial_decrypt() {
         let engine = SyncEngine::new("x".to_string());
-        assert!(!engine.strict_omr_only());
+        assert!(!engine.unifomr_v4_enabled());
         assert_eq!(engine.choose_sync_type(), LightSyncType::TrialDecryption);
-    }
-
-    #[test]
-    fn test_choose_sync_type_strict_without_omr_is_idle() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
-    }
-
-    #[test]
-    fn test_strict_backoff_does_not_trial_decrypt() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-        assert!(!engine.record_omr_failure());
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        assert_ne!(
-            engine.snapshot().sync_type,
-            LightSyncType::TrialDecryptionFallback
-        );
-    }
-
-    #[test]
-    fn test_choose_sync_type_with_omr() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-    }
-
-    #[test]
-    fn test_strict_mode_halts_on_max_failures() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-
-        // Failures below threshold use backoff
-        for _ in 0..4 {
-            engine.record_omr_failure();
-            assert_eq!(engine.snapshot().status, LightSyncStatus::Degraded);
-        }
-
-        // Fifth failure halts in strict mode (DEFAULT_MAX_OMR_FAILURES = 5)
-        engine.record_omr_failure();
-        assert_eq!(engine.snapshot().status, LightSyncStatus::Error);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Idle);
     }
 
     #[test]
@@ -1482,43 +1302,6 @@ mod tests {
         let snap = engine.snapshot();
         assert!(snap.status_message.contains("Synced"));
         assert!(snap.status_message.contains("50000"));
-    }
-
-    #[test]
-    fn test_backoff_recovery_cycle() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-        engine.set_status(LightSyncStatus::Syncing);
-        engine.set_chain_tip(100);
-
-        // First failure: backoff = 2 cycles, still OMR
-        engine.record_omr_failure();
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-
-        // State should still preserve chain tip
-        assert_eq!(engine.snapshot().chain_tip, 100);
-    }
-
-    #[test]
-    fn test_omr_degraded_state_recovery_after_backoff() {
-        let engine = SyncEngine::new_strict("x".to_string());
-        engine.set_omr_available(true);
-
-        // Fail 3 times to build up backoff
-        engine.record_omr_failure();
-        engine.record_omr_failure();
-        engine.record_omr_failure();
-
-        // Below threshold: backoff = 2^3 = 8, still OMR (no trial-decrypt leak)
-        assert_eq!(engine.snapshot().omr_backoff_remaining, 8);
-        for _ in 0..8 {
-            assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
-        }
-
-        // After backoff expires, OMR is retried (NOT permanent fallback)
-        assert_eq!(engine.choose_sync_type(), LightSyncType::Omr);
     }
 
     // =========================================================================

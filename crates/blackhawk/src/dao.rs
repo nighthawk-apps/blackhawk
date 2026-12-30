@@ -8,11 +8,12 @@ use drk::dao::{DaoRecord, ProposalRecord};
 use drk::money::BALANCE_BASE10_DECIMALS;
 use drk::Drk;
 
+use crate::clue_keys::{clue_for, clues_for_other_outputs, resolve_clue_key};
 use crate::dao_tally::Tallies;
-use crate::lightwallet_client::LightwalletClient;
+use crate::lightwallet_client::{lightwallet_proto::RawTransaction, LightwalletClient};
 use crate::transactions::{
-    network_byte, parse_positive_amount, parse_recipient, resolve_outgoing_omr_clue, resolve_token,
-    send_may_have_landed, send_reserved_and_confirm, HASH_MISMATCH, MEMPOOL_UNCONFIRMED,
+    network_byte, parse_positive_amount, parse_recipient, resolve_token, send_may_have_landed,
+    send_reserved_and_confirm, HASH_MISMATCH, MEMPOOL_UNCONFIRMED,
 };
 use crate::{DrkDaoProposalDetail, DrkDaoProposalSummary, DrkDaoSummary, DrkDaoTally};
 
@@ -201,76 +202,74 @@ pub async fn list_proposals(
     Ok(rows)
 }
 
-/// The outputs of `tx` that this wallet can read, each with the secret its
-/// UnifOMR clue is made for.
+/// Build the `RawTransaction` for a wallet transaction.
 ///
-/// A treasury coin gets a clue for the DAO's notes key. Every member with that
-/// key then finds it, not only the wallet that paid. The key is not registered
-/// in the server's clue directory: the server would see which wallets share it.
-/// A payment from a member without the notes key therefore carries no clue.
-async fn own_output_clue_secrets(
+/// With UnifOMR on, every visible output carries a clue in `extra_omr_clues` in
+/// ascending `output_index` order and `omr_clue` stays empty (`omr_metadata_enc`
+/// is never attached here). When `recipient` is given, the directory lookup
+/// runs before checking whether that address belongs to this wallet, so the RPC
+/// sequence and wire shape do not reveal whether a payout is self-directed or
+/// which output is the payout. Without UnifOMR there are no clues.
+pub(crate) async fn build_raw_wallet_tx(
     drk: &Drk,
     tx: &darkfi::tx::Transaction,
-) -> Result<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>, String> {
-    let wallet = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
-    let default = drk.default_secret().await.map_err(|e| e.to_string())?;
-    let secrets = crate::sync::all_money_note_secrets(drk).await?;
-    let outputs = crate::lightwallet_client::visible_money_outputs(tx).await?;
-    Ok(outputs
-        .iter()
-        .filter_map(|output| {
-            let (_, secret) =
-                crate::note_batch::open_own_note(&secrets, &output.note, &output.coin)?;
-            let secret = if wallet.contains(&secret) {
-                default
-            } else {
-                secret
-            };
-            Some((
-                output.index,
-                zeroize::Zeroizing::new(secret.inner().to_repr()),
-            ))
-        })
-        .collect())
+    recipient: Option<(darkfi_sdk::crypto::PublicKey, u32)>,
+    lwd: &LightwalletClient,
+    unifomr_v4: bool,
+) -> Result<RawTransaction, String> {
+    let bytes = darkfi_serial::serialize_async(tx).await;
+    let mut raw = RawTransaction {
+        data: bytes,
+        ..Default::default()
+    };
+    if unifomr_v4 {
+        let mut recipient_clue = None;
+        if let Some((public_key, index)) = recipient {
+            let key = resolve_clue_key(drk, network_byte(drk), &public_key.to_bytes(), lwd).await?;
+            let secrets = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
+            let own = secrets
+                .iter()
+                .any(|secret| darkfi_sdk::crypto::PublicKey::from_secret(*secret) == public_key);
+            if !own {
+                recipient_clue = Some((index, clue_for(key.as_ref())?));
+            }
+        }
+        let payment = recipient_clue.as_ref().map(|(index, _)| *index);
+        let mut clues = clues_for_other_outputs(drk, tx, payment).await?;
+        if let Some((output_index, omr_clue)) = recipient_clue {
+            clues.push(
+                crate::lightwallet_client::lightwallet_proto::OutputOmrClue {
+                    output_index,
+                    omr_clue,
+                },
+            );
+            clues.sort_by_key(|clue| clue.output_index);
+        }
+        raw.extra_omr_clues = clues;
+    }
+    Ok(raw)
 }
 
 /// Broadcast a built transaction through lightwalletd.
 ///
-/// Every output this wallet can decrypt gets a UnifOMR clue, so strict-OMR sync
-/// sees change, fee notes, self-mints and treasury coins. `recipient` names the
-/// output paid to someone else; it gets that wallet's clue when one is
-/// registered. Without a clue a strict-OMR recipient only finds it by trial
-/// decryption.
+/// With UnifOMR on, every visible output carries a clue in `extra_omr_clues`
+/// (see [`build_raw_wallet_tx`]). Without UnifOMR there are no clues, as in a
+/// money transfer.
 async fn broadcast_wallet_tx(
     drk: &Drk,
     tx: &darkfi::tx::Transaction,
     recipient: Option<(darkfi_sdk::crypto::PublicKey, u32)>,
     lwd: &LightwalletClient,
 ) -> Result<(), String> {
-    let bytes = darkfi_serial::serialize_async(tx).await;
-    let own_outputs = own_output_clue_secrets(drk, tx).await?;
-    let network = network_byte(drk);
-    let mut recipient_clue = None;
-    if let Some((public_key, index)) =
-        recipient.filter(|_| crate::lightwallet_sync::experimental_unifomr())
-    {
-        if !own_outputs.iter().any(|(own, _)| *own == index) {
-            match resolve_outgoing_omr_clue(&public_key.to_bytes(), network, lwd).await {
-                Ok((_scheme, clue)) => recipient_clue = Some((index, clue)),
-                Err(e) => tracing::warn!(
-                    target: "wallet-tx",
-                    "recipient has no UnifOMR clue key; strict-OMR wallets will not see output {index}: {e}"
-                ),
-            }
-        }
-    }
-    send_reserved_and_confirm(
+    let raw = build_raw_wallet_tx(
         drk,
-        lwd,
         tx,
-        lwd.send_transaction_with_output_clues(bytes, &own_outputs, recipient_clue, network),
+        recipient,
+        lwd,
+        crate::lightwallet_sync::unifomr_v4_enabled(),
     )
     .await?;
+    send_reserved_and_confirm(drk, lwd, tx, lwd.send_transaction(raw)).await?;
     // The network has the transaction now. A failed local write must not be
     // reported as a failed send: the caller would retry it, or delete the
     // proposal it just put on chain.
@@ -867,6 +866,7 @@ pub async fn fund_dao(
         token,
         spend_hook: Some(dao_exec_spend_hook()),
         user_data: Some(dao.bulla().inner()),
+        blind: darkfi_sdk::crypto::Blind::random(&mut rand::rngs::OsRng),
         memo: Vec::new(),
     };
     let tx = crate::transfer::build(drk, payment)
@@ -1488,10 +1488,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// In strict UnifOMR mode a wallet finds only outputs with a clue for one
-    /// of its keys. Treasury coins had a clue for the paying wallet alone.
+    /// The server may not learn from the clues which outputs are the wallet's
+    /// own, so every output has one. Those of the wallet and of its DAOs are
+    /// for its detection key.
     #[test]
-    fn a_treasury_coin_gets_a_clue_that_every_member_can_find() {
+    fn every_output_gets_a_clue_but_only_own_ones_are_detected() {
         use darkfi_sdk::crypto::{BaseBlind, Keypair};
         use drk::dao::DaoParams;
 
@@ -1532,26 +1533,35 @@ mod tests {
             );
             add_dao_keys(&drk, "club", params).await.unwrap();
 
-            let clue_secret = async |to: &darkfi_sdk::crypto::PublicKey| {
-                let tx = payment_into_treasury(5, pallas::Base::from(7), to);
-                let own = own_output_clue_secrets(&drk, &tx).await.unwrap();
-                own.iter().map(|(_, s)| **s).collect::<Vec<_>>()
+            let detection = crate::clue_keys::detection_secret(&drk).await.unwrap();
+            let network = network_byte(&drk);
+            let (secret, _) =
+                blackhawk_unifomr::clue_keypair_from_wallet(&detection[..], network).unwrap();
+            let detected = async |tx: &darkfi::tx::Transaction| {
+                let clues = clues_for_other_outputs(&drk, tx, None).await.unwrap();
+                assert_eq!(clues.len(), 1);
+                assert_eq!(clues[0].output_index, 0);
+                assert!(clues_for_other_outputs(&drk, tx, Some(0))
+                    .await
+                    .unwrap()
+                    .is_empty());
+                let clue = blackhawk_unifomr::deserialize_clue(&clues[0].omr_clue).unwrap();
+                let bound = blackhawk_unifomr::CLUE_ERROR_BOUND;
+                let errors = secret.decrypt_error(&clue);
+                errors.iter().all(|error| error.abs() <= bound)
             };
-            let repr = |s: &darkfi_sdk::crypto::SecretKey| s.inner().to_repr();
-            assert_eq!(clue_secret(&notes.public).await, [repr(&notes.secret)]);
-            let default = drk.default_secret().await.unwrap();
+            let pay = |to: &darkfi_sdk::crypto::PublicKey| {
+                payment_into_treasury(5, pallas::Base::from(7), to)
+            };
+            assert!(detected(&pay(&notes.public)).await);
             for (_, address, _, _) in drk.addresses().await.unwrap() {
-                assert_eq!(clue_secret(&address).await, [repr(&default)]);
+                assert!(detected(&pay(&address)).await);
             }
-            assert!(clue_secret(&other).await.is_empty());
+            assert!(!detected(&pay(&other)).await);
 
             // A note for the wallet on the coin of someone else is not its output.
-            let tx = with_coin_of(
-                payment_into_treasury(5, pallas::Base::from(7), &notes.public),
-                &payment_into_treasury(5, pallas::Base::from(7), &other),
-            );
-            let own = own_output_clue_secrets(&drk, &tx).await.unwrap();
-            assert!(own.is_empty());
+            let tx = with_coin_of(pay(&notes.public), &pay(&other));
+            assert!(!detected(&tx).await);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -31,7 +31,7 @@ const BATCH_CHUNK: usize = 48;
 /// `MoneyFunction::FeeV1`. Its one output is the change of the fee, so it
 /// always belongs to the wallet that sent the transaction.
 pub const MONEY_FUNC_FEE: u32 = 0x00;
-/// `MoneyFunction::TokenMintV1`. Strict UnifOMR still trial-decrypts these.
+/// `MoneyFunction::TokenMintV1`. They carry no clue, so UnifOMR asks for them by function.
 pub const MONEY_FUNC_TOKEN_MINT: u32 = 0x06;
 /// `MoneyFunction::AuthTokenMintV1`. History only; no coin.
 pub const MONEY_FUNC_AUTH_TOKEN_MINT: u32 = 0x04;

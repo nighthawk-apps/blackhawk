@@ -37,7 +37,7 @@ The rest of this guide gives a Rust-capable AI agent everything needed to open a
 
 | Network | Endpoint | Status |
 |---|---|---|
-| Testnet (live) | `https://testnet.lightwalletd.com:443` | Active. On 2026-12-21 `GetLightInfo` returned proto `3.0.0`, `chain_name` `darkfi-testnet`, server `0.3.22` |
+| Testnet (live) | `https://testnet.lightwalletd.com:443` | Active, `chain_name` `darkfi-testnet`. On 2026-12-21 it ran server `0.3.22`, which has protocol major version 3. This version of `blackhawk` needs a server with major version 4 |
 | Mainnet (later) | `https://mainnet.lightwalletd.com:443` | Hostname does not resolve yet. Do **not** send real funds there |
 | Local dev | `http://127.0.0.1:9067` (or `localhost` / `[::1]`) | Cleartext and unpinned allowed for loopback only. For `blackhawk-mcp --network localnet`, set `chain_name = "darkfi-localnet"` in `lightwalletd.toml` (not `"darkfi-testnet"`). |
 
@@ -54,7 +54,7 @@ The rest of this guide gives a Rust-capable AI agent everything needed to open a
   ```
 - Across a certificate rotation, pass **current pin first, then previous pin** (up to 4 pins / 128 bytes). `DrkBootstrapConfig.lightwallet_tls_pin_sha256` accepts concatenated 32-byte digests (split internally by `parse_tls_pins`); `LightwalletClient::new_with_tls_pins` takes `Vec<[u8; 32]>`.
 
-**Protocol and chain check:** `blackhawk::lightwallet_client::CLIENT_PROTO_VERSION` is `"3.0.0"`. On connect, `GetLightInfo` (`LightwalletClient::get_light_info`) compares `LightServerInfo.proto_version` via `proto_major_mismatch`. A different major version (or empty/unparseable version) sets `proto_version_mismatch = true` and is a **hard stop**. The wallet `network` field stays `"testnet"`. The server `chain_name` is a different string: live testnet is `darkfi-testnet`. Sync accepts a testnet wallet when `chain_name` contains `testnet` or `localnet`, and a mainnet wallet only when it contains `mainnet` and not `testnet`. Do not put `darkfi-testnet` in `DrkBootstrapConfig.network`.
+**Protocol and chain check:** `blackhawk::lightwallet_client::CLIENT_PROTO_VERSION` is `"4.0.0"`. On connect, `GetLightInfo` (`LightwalletClient::get_light_info`) compares `LightServerInfo.proto_version` via `proto_major_mismatch`. A different major version (or empty/unparseable version) sets `proto_version_mismatch = true` and is a **hard stop**. The wallet `network` field stays `"testnet"`. The server `chain_name` is a different string: live testnet is `darkfi-testnet`. Sync accepts a testnet wallet when `chain_name` contains `testnet` or `localnet`, and a mainnet wallet only when it contains `mainnet` and not `testnet`. Do not put `darkfi-testnet` in `DrkBootstrapConfig.network`.
 
 ```rust
 use blackhawk::lightwallet_client::{
@@ -129,14 +129,14 @@ fn preflight(
 - `network`: `"testnet"` (accepted values: `"testnet"`, `"mainnet"`, `"localnet"`).
 - `mnemonic`: **exactly 22 words** (DarkFi's 22-word seed; 12-word BIP-39 is chat-only and rejected). Generate a fresh seed with `blackhawk::generate_darkfi_mnemonic()` and validate stored seeds with `blackhawk::validate_darkfi_mnemonic(...)`. Never commit or log a real seed.
 - `wallet_db_path`: non-empty file path for the wallet database.
-- `cache_path`: non-empty path to an existing directory (Fjall block/Merkle cache, block times, zkas circuit cache, and Arti storage if Tor is later enabled).
+- `cache_path`: non-empty path to an existing directory (`drk` blockchain cache on Fjall through `kvdb-overlay`, encrypted SQLite compact-block cache, block times, zkas circuit cache, and Arti storage if Tor is later enabled).
 - `wallet_pass`: non-empty password string (read from a secret store or environment variable). `DarkfiWalletHandle::new` zeroizes `mnemonic` and `wallet_pass` after copying them.
 - `lightwallet_server_url`: non-empty URL with no userinfo (`@` is rejected).
 - `birthday_height`: `0` for a fresh wallet (seeds scan cursor at lightwalletd tip), `> 0` to restore from a known block height, or `-1` for a full history scan from genesis.
 - `lightwallet_tls_pin_sha256`: `Some(Vec<u8>)` of 32–128 bytes (1–4 concatenated 32-byte pins) for any non-loopback `https://` host.
 - `use_tor` / `use_nym`: optional; leave `false` for the first direct-TLS testnet transaction (ports `9050` / `1080` are ignored when disabled).
 - `darkfid_rpc_url`: `None` (lightwalletd-only).
-- `strict_omr_only`: `false` (default padded compact-block sync).
+- `unifomr_v4_enabled`: `false` (default: padded compact-block sync).
 
 ```rust
 use blackhawk::{
@@ -179,7 +179,7 @@ fn open_testnet_wallet(
         use_nym: false,
         nym_socks_port: 1080,
         darkfid_rpc_url: None,
-        strict_omr_only: false,
+        unifomr_v4_enabled: false,
     };
 
     Ok(DarkfiWalletHandle::new(config)?)
@@ -190,8 +190,8 @@ fn open_testnet_wallet(
 
 `DarkfiWalletHandle::new` starts the background sync loop automatically.
 
-- **Trial decryption (`strict_omr_only: false`) is the standard method.** It downloads padded compact output ranges (`pad_block_range`, minimum 1024-block power-of-2 buckets) with `omit_omr_clues: true` and trial-decrypts locally.
-- **Experimental UnifOMR v3 with message PIR (`strict_omr_only: true`)** is opt-in and refuses trial-decrypt fallback. Only enable it when `GetLightInfo` reports `omr_supported == true` and `GetOmrCapabilities` (`get_omr_capabilities`) reports `enabled == true` with `scheme == "unifomr-v2"`. Keep `strict_omr_only: false` for standard transactions.
+- **Trial decryption (`unifomr_v4_enabled: false`) is the standard method.** It downloads padded compact output ranges (`pad_block_range`, minimum 1024-block power-of-2 buckets) with `omit_omr_clues: true` and trial-decrypts locally.
+- **UnifOMR v4 (`unifomr_v4_enabled: true`)** is an experimental opt-in for busy chains and never falls back to trial decryption. It needs a server whose `GetOmrCapabilities` reports `scheme == "unifomr-v4"`. When it stops, `status` is `Error` and `fallback_reason` says why; `set_unifomr_v4_enabled(false)` continues with trial decryption. Keep it off for standard transactions. See [UnifOMR v4](readme-extended.md#unifomr-v4).
 
 Poll `sync_snapshot()` and `light_sync_snapshot()` until the wallet reaches `Synced` and `scanned_blocks >= chain_tip`:
 
@@ -334,9 +334,9 @@ When finished, call `handle.close()?` and drop `handle`.
 
 ## 7. Switching from Testnet to Mainnet Later
 
-Mainnet uses the same client path once `https://mainnet.lightwalletd.com:443` exists and serves proto `3.x`. As of 2026-12-21 that hostname does not resolve.
+Mainnet uses the same client path once `https://mainnet.lightwalletd.com:443` exists and serves proto `4.x`. As of 2026-12-21 that hostname does not resolve.
 
-1. **Verify readiness first:** `preflight` against `https://mainnet.lightwalletd.com:443` with the mainnet leaf pin (same `openssl` command, host `mainnet.lightwalletd.com`). Require proto major `3` and `chain_name` containing `mainnet` (expected `darkfi-mainnet`). **Do not send real funds until that check passes.**
+1. **Verify readiness first:** `preflight` against `https://mainnet.lightwalletd.com:443` with the mainnet leaf pin (same `openssl` command, host `mainnet.lightwalletd.com`). Require proto major `4` and `chain_name` containing `mainnet` (expected `darkfi-mainnet`). **Do not send real funds until that check passes.**
 2. **Switch config:** set `network: "mainnet".into()`, `lightwallet_server_url: "https://mainnet.lightwalletd.com:443".into()`, and `lightwallet_tls_pin_sha256` to the mainnet pin. Keep `network` as `"mainnet"`, not the server's `chain_name`.
 3. **Isolate storage and keys:** use a separate `wallet_db_path`, `cache_path`, and freshly generated 22-word seed — never reuse a testnet DB, cache directory, or testnet seed on mainnet.
 
@@ -361,7 +361,7 @@ TLS pinning still applies over Tor and Nym.
 
 | Failure | What you see | Fix |
 |---|---|---|
-| **Proto mismatch** | `LightServerInfo.proto_version_mismatch == true`, `DrkLightSyncState.proto_version_mismatch == true`, or sync error `"lightwalletd proto ... does not match this wallet (3.0.0)"` | Hard stop. Server and `blackhawk` (`CLIENT_PROTO_VERSION = "3.0.0"`) are on different major versions. Upgrade the mismatched side; do not force-sync. |
+| **Proto mismatch** | `LightServerInfo.proto_version_mismatch == true`, `DrkLightSyncState.proto_version_mismatch == true`, or sync error `"lightwalletd proto ... does not match this wallet (4.0.0)"` | Hard stop. Server and `blackhawk` (`CLIENT_PROTO_VERSION = "4.0.0"`) are on different major versions. Upgrade the mismatched side; do not force-sync. |
 | **TLS pin mismatch / missing pin** | `DarkfiWalletNativeError::InvalidBootstrapConfig` (missing or wrong-length pin) or TLS handshake `UnknownIssuer` / `Expired` / `NotValidForName` | Re-print the leaf pin with the `openssl` command above. Use 32 raw bytes, or 64 bytes (current then previous) during rotation. Never remove the pin for a public host. |
 | **Cloudflare gRPC trailer** | `missing grpc-status trailer`, or the stream ends after a tip wait | Cloudflare drops trailers when the request content type is `application/grpc; charset=utf-8`. This client sends `application/grpc`. If you build your own tonic client, do the same, then retry `get_light_info` on `https://testnet.lightwalletd.com:443`. |
 | **Not synced yet** | `build_transfer` fails with `"Wallet has not synced yet; wait for sync before spending"` or `status` stays `"Connecting"`/`"Syncing"`/`"Scanning"` | Keep polling `sync_snapshot()` and `light_sync_snapshot()` until `status == "Synced"` and `scanned_blocks >= chain_tip`. On a fresh wallet (`birthday_height: 0`), wait for initial tip/checkpoint seeding to complete. |

@@ -1,0 +1,21 @@
+[package]
+name = "blackhawk-chat-frames"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Wire format of the wallet frames Nighthawk sends in encrypted chats: clue keys (NHCLUE1) and payment notices (NHPAY1)."
+publish = false
+
+[dependencies]
+blackhawk-unifomr.workspace = true
+base64.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"

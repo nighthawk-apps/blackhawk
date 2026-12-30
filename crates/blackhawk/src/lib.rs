@@ -7,9 +7,12 @@
 mod android_tls;
 mod birthday;
 pub use birthday::checkpoint_birthday;
+pub use clue_keys::ClueKeyStatus;
+pub use payment_notice::{PaymentNotice, PaymentNoticeStatus};
 pub mod block_cache;
 mod block_times;
 pub mod bootstrap;
+mod clue_keys;
 mod dao;
 mod dao_compact;
 mod dao_tally;
@@ -21,8 +24,8 @@ pub mod nhid;
 mod note_batch;
 #[cfg(feature = "nym")]
 mod nym;
-mod omr_envelope;
 mod panic_fence;
+mod payment_notice;
 pub mod ratchet;
 pub mod sync;
 pub use sync::{apply_full_block, redact_sync_error};
@@ -31,17 +34,58 @@ mod tor;
 pub mod transactions;
 mod transfer;
 pub mod transport_manager;
+mod tx_envelope;
 mod tx_inspect;
 
-pub mod batch_pir;
 pub mod checkpoint;
 pub mod lightwallet_client;
 pub mod lightwallet_sync;
 pub mod mesh;
-pub mod omr;
 pub mod sync_pipeline;
 pub mod unifomr;
 pub mod zkas_cache;
+
+/// Internal parser and verification entrypoints exposed only to `fuzz/`.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    use darkfi_sdk::crypto::FuncId;
+    use darkfi_sdk::pasta::group::ff::Field;
+    use darkfi_sdk::pasta::pallas;
+
+    /// Derive the coin commitment for a parsed payment notice and assert the
+    /// plain-output invariants required before any credit can occur.
+    pub fn payment_notice_coin(notice: &blackhawk_chat_frames::PaymentNotice) -> Option<[u8; 32]> {
+        let attrs = crate::payment_notice::coin_of(notice).ok()?;
+        assert_eq!(attrs.spend_hook, FuncId::none());
+        assert_eq!(attrs.user_data, pallas::Base::ZERO);
+        assert!(attrs.value > 0);
+        Some(attrs.to_coin().to_bytes())
+    }
+
+    /// Parse a local `nhTxEnv1` transaction envelope and assert round-trip
+    /// fidelity for any sealed envelope.
+    pub fn tx_envelope_open(bytes: &[u8]) {
+        if let Ok(env) = crate::tx_envelope::open(bytes) {
+            if let Some(payment) = env.payment.as_ref() {
+                let resealed = crate::tx_envelope::seal(payment, env.omr, env.tx)
+                    .expect("an opened envelope reseals");
+                assert_eq!(resealed, bytes);
+            }
+        }
+    }
+
+    /// Verify a clue-key bundle's Schnorr ownership proof and RLWE key bytes.
+    pub fn verify_clue_bundle(bundle: &blackhawk_chat_frames::ClueKeyBundle) {
+        let _ = crate::unifomr::verify_clue_pk_ownership(
+            bundle.network,
+            bundle.entry.key_version,
+            &bundle.entry.payment_pubkey,
+            &bundle.entry.clue_public_key,
+            &bundle.entry.ownership_proof,
+        );
+        let _ = crate::unifomr::deserialize_public_key(&bundle.entry.clue_public_key);
+    }
+}
 
 fn install_panic_hook_once() {
     use std::sync::Once;
@@ -281,9 +325,9 @@ pub struct DrkBootstrapConfig {
     pub nym_socks_port: u16,
     /// Optional darkfid JSON-RPC for broadcast fallback only. Empty/`None` = LWD-only.
     pub darkfid_rpc_url: Option<String>,
-    /// When `true`, opt into experimental UnifOMR v2 + Batch PIR (refuses trial-decrypt fallback).
-    /// Default is `false` (padded compact-block quick scanning via trial decryption).
-    pub strict_omr_only: bool,
+    /// Sync with UnifOMR v4 (experimental). It never falls back to trial decryption.
+    /// Default is `false`: padded compact-block ranges and trial decryption.
+    pub unifomr_v4_enabled: bool,
 }
 
 impl std::fmt::Debug for DrkBootstrapConfig {
@@ -308,7 +352,7 @@ impl std::fmt::Debug for DrkBootstrapConfig {
                 "darkfid_rpc_url",
                 &self.darkfid_rpc_url.as_ref().map(|_| "[redacted-url]"),
             )
-            .field("strict_omr_only", &self.strict_omr_only)
+            .field("unifomr_v4_enabled", &self.unifomr_v4_enabled)
             .finish()
     }
 }
@@ -333,8 +377,8 @@ impl DrkBootstrapConfig {
 /// duplicating ad-hoc, stringly-typed values.
 ///
 /// - `TrialDecrypt`: padded trial decryption. This is the default sync path.
-/// - `UnifOmr`: optional opt-in UnifOMR v2 + Batch PIR. Used only when `strict_omr_only` is set.
-///   The client derives detection keys and the server runs BFV partial decryption.
+/// - `UnifOmr`: UnifOMR v4, only when `unifomr_v4_enabled` is set. The server
+///   finds the payments with the wallet's detection key and does not learn which.
 /// - `Unknown`: idle or not-yet-determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMethod {
@@ -349,9 +393,7 @@ impl SyncMethod {
         use crate::lightwallet_sync::LightSyncType::*;
         match t {
             Omr => SyncMethod::UnifOmr,
-            TrialDecryption | TrialDecryptionFallback | MixedRecovery | CatchUpSync => {
-                SyncMethod::TrialDecrypt
-            }
+            TrialDecryption => SyncMethod::TrialDecrypt,
             Idle => SyncMethod::Unknown,
         }
     }
@@ -371,82 +413,21 @@ impl SyncMethod {
     }
 }
 
-/// Reason why the sync engine fell back from UnifOMR to trial decryption.
+/// Why UnifOMR sync has stopped.
 ///
-/// Exposed to the mobile UI so the user understands why their wallet is in a
-/// slower, less private sync mode and what they can do about it.
-///
-/// ## Cross-wallet scenario
-///
-/// When the same mnemonic is imported into both Moonshine/Nighthawk (UnifOMR)
-/// and the official `drk` CLI wallet (no OMR), transactions sent from `drk`
-/// will NOT have UnifOMR clues. The lightwalletd cannot detect those txs via
-/// OMR, so the sync engine falls back to trial decrypt for those blocks.
-///
-/// The UI should surface `MissingOmrClues` and recommend using Nighthawk/Moonshine
-/// for future transactions.
+/// The wallet never switches to trial decryption by itself. The app shows the
+/// reason and lets the user turn UnifOMR off or choose another server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncFallbackReason {
-    /// No fallback — UnifOMR is working normally.
+    /// UnifOMR works, or is turned off.
     None,
-    /// The lightwalletd server does not support OMR detection.
-    /// Likely an older server or one without FHE capabilities.
+    /// The lightwalletd server does not offer `unifomr-v4`.
     ServerOmrUnsupported,
-    /// OMR detection returned errors repeatedly (e.g. key rejected,
-    /// digest decryption failed, server timeout).
+    /// Repeated failures, such as answers the wallet could not verify.
     OmrDetectionFailed,
-    /// The digest is empty or partial — some blocks have no OMR clues.
-    /// This typically means the sender used a wallet that doesn't embed
-    /// UnifOMR clues (e.g. `drk` CLI, third-party wallet).
-    MissingOmrClues,
-    /// The detection key pool has expired and no fresh keys are registered.
-    /// Pool refresh will be attempted automatically on next sync cycle.
-    KeyPoolExpired,
-    /// The user's wallet key pool is not registered on this server.
-    /// Registration may have failed or this is a new server.
-    KeyPoolNotRegistered,
-    /// Generic/unknown fallback (e.g. network transient, unusual error).
-    Unknown,
-}
-
-impl SyncFallbackReason {
-    /// User-facing explanation for this fallback reason.
-    ///
-    /// These messages are designed to be displayed directly in the mobile UI
-    /// status bar or a notification banner.
-    pub fn user_message(&self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::ServerOmrUnsupported => {
-                "This server does not support UnifOMR detection. \
-                 Syncing via trial decryption (slower). \
-                 Connect to a UnifOMR-enabled lightwalletd for faster, more private sync."
-            }
-            Self::OmrDetectionFailed => {
-                "UnifOMR detection failed. Syncing via trial decryption. \
-                 This may be temporary — UnifOMR will be retried automatically."
-            }
-            Self::MissingOmrClues => {
-                "Some transactions were sent from a wallet that doesn't support UnifOMR. \
-                 Using trial decryption to find those transactions. \
-                 For the most private and fastest sync, prefer Nighthawk or Moonshine \
-                 for all DarkFi transactions."
-            }
-            Self::KeyPoolExpired => {
-                "Your detection key pool has expired. Refreshing automatically. \
-                 Using trial decryption in the meantime."
-            }
-            Self::KeyPoolNotRegistered => {
-                "Detection keys not registered on this server. \
-                 Registration will be attempted on next sync. \
-                 Using trial decryption in the meantime."
-            }
-            Self::Unknown => {
-                "UnifOMR sync temporarily unavailable. \
-                 Using trial decryption as fallback."
-            }
-        }
-    }
+    /// One window holds more payments than a request returns (20). Everything
+    /// below `omr_overflow_height` is in the wallet; trial decryption reads the rest.
+    OmrWindowOverflow,
 }
 
 /// Detailed sync state returned from [`DarkfiWalletHandle::light_sync_snapshot`].
@@ -461,37 +442,37 @@ pub struct DrkLightSyncState {
     pub omr_available: bool,
     /// Canonical retrieval/encryption path currently in use.
     pub sync_method: SyncMethod,
-    /// Reason for fallback if sync_method is TrialDecrypt when UnifOMR was expected.
+    /// Why UnifOMR sync has stopped.
     pub fallback_reason: SyncFallbackReason,
-    /// User-facing message explaining the fallback. Empty when no fallback.
+    /// User-facing message for `fallback_reason`. Empty when there is none.
     pub fallback_user_message: String,
+    /// First block that UnifOMR could not read, with `OmrWindowOverflow`.
+    pub omr_overflow_height: Option<u32>,
+    /// Whether senders can find this wallet's clue keys on the server.
+    pub clue_key_status: ClueKeyStatus,
     /// Whether server proto version is incompatible with client.
     pub proto_version_mismatch: bool,
 }
 
 impl From<crate::lightwallet_sync::LightSyncState> for DrkLightSyncState {
     fn from(s: crate::lightwallet_sync::LightSyncState) -> Self {
+        use crate::lightwallet_sync::OmrHalt;
+
         let sync_method = SyncMethod::from_light_sync_type(&s.sync_type);
 
-        // Determine fallback reason from sync engine state.
-        let trial_by_choice = !s.strict_omr_only
-            && s.sync_type == crate::lightwallet_sync::LightSyncType::TrialDecryption
-            && s.omr_failure_count == 0;
-        let fallback_reason = if trial_by_choice {
-            SyncFallbackReason::None
-        } else if sync_method == SyncMethod::TrialDecrypt && s.omr_available {
-            // Server supports OMR but we're in trial decrypt — something went wrong.
-            if s.omr_failure_count > 0 {
-                SyncFallbackReason::OmrDetectionFailed
-            } else {
-                SyncFallbackReason::MissingOmrClues
+        let (fallback_reason, omr_overflow_height) = match &s.omr_halt {
+            None => (SyncFallbackReason::None, None),
+            Some(OmrHalt::ServerUnsupported) => (SyncFallbackReason::ServerOmrUnsupported, None),
+            Some(OmrHalt::Failures(_)) => (SyncFallbackReason::OmrDetectionFailed, None),
+            Some(OmrHalt::Overflow(height)) => {
+                (SyncFallbackReason::OmrWindowOverflow, Some(*height))
             }
-        } else if sync_method == SyncMethod::TrialDecrypt && !s.omr_available {
-            SyncFallbackReason::ServerOmrUnsupported
-        } else {
-            SyncFallbackReason::None
         };
-        let fallback_user_message = fallback_reason.user_message().to_string();
+        let fallback_user_message = s
+            .omr_halt
+            .as_ref()
+            .map(OmrHalt::message)
+            .unwrap_or_default();
 
         Self {
             status: s.status.to_string(),
@@ -504,6 +485,8 @@ impl From<crate::lightwallet_sync::LightSyncState> for DrkLightSyncState {
             sync_method,
             fallback_reason,
             fallback_user_message,
+            omr_overflow_height,
+            clue_key_status: s.clue_key_status,
             proto_version_mismatch: s.proto_version_mismatch,
         }
     }
@@ -1131,7 +1114,6 @@ impl DarkfiWalletHandle {
         let config = &guard.0;
         install_panic_hook_once();
         crate::transactions::clear_sent_session_cache();
-        crate::sync::clear_detection_key_cache();
         validate_bootstrap(config)?;
 
         // Arti refuses to start until this directory exists. Set it before the proxy.
@@ -1152,6 +1134,9 @@ impl DarkfiWalletHandle {
             config.tor_socks_port,
         )?;
 
+        // The chat must not write to an earlier wallet with the key of this one.
+        #[cfg(feature = "darkirc")]
+        darkirc_daemon::wallet_frames::link_wallet(None);
         let ex = try_shared_executor().map_err(DarkfiWalletNativeError::native)?;
         // Seeding dials lightwalletd. Before the tunnel is up it would only time
         // out and leave a fresh wallet scanning from genesis, so the sync thread
@@ -1170,13 +1155,9 @@ impl DarkfiWalletHandle {
             config.lightwallet_server_url.clone(),
             tls_pins,
         ));
-        sync_engine.set_strict_omr_only(config.strict_omr_only);
+        sync_engine.set_unifomr_v4_enabled(config.unifomr_v4_enabled);
         sync_engine.set_data_dir(std::path::PathBuf::from(&config.cache_path));
-        let cache_key = blake3::derive_key(
-            "nighthawk compact-block-cache v1",
-            config.wallet_pass.as_bytes(),
-        );
-        crate::sync::set_payment_meta_key(cache_key);
+        let cache_key = bootstrap::cache_key(&config.wallet_pass);
         if config.birthday_height > 0 {
             if let Ok(height) = u32::try_from(config.birthday_height) {
                 sync_engine.set_birthday_height(height);
@@ -1195,6 +1176,8 @@ impl DarkfiWalletHandle {
         })));
         let cache_path = config.cache_path.clone();
         drop(guard);
+        #[cfg(feature = "darkirc")]
+        darkirc_daemon::wallet_frames::link_wallet(Some(drk.clone()));
         Ok(Self {
             drk,
             sync_thread: std::sync::Mutex::new(Some(sync_thread)),
@@ -1214,6 +1197,45 @@ impl DarkfiWalletHandle {
         self.sync_engine.request_sync();
     }
 
+    /// Send the clue key of a wallet address to a chat contact, so that payments
+    /// from them can be found with UnifOMR. `false` when they have it already.
+    ///
+    /// This tells the contact which payment address belongs to this chat
+    /// identity. Call it only when the user asks for a payment in that chat, or
+    /// asks to share the key.
+    pub fn share_clue_key(&self, contact: String, payment_address: String) -> ResultWallet<bool> {
+        #[cfg(feature = "darkirc")]
+        return block_on(async {
+            let drk = self.drk.read().await;
+            darkirc_daemon::wallet_frames::share_clue_key(&drk, &contact, &payment_address).await
+        });
+        #[cfg(not(feature = "darkirc"))]
+        {
+            let _ = (contact, payment_address);
+            Err(DarkfiWalletNativeError::FeatureDisabled("darkirc".into()))
+        }
+    }
+
+    /// Tell a chat contact about a payment to them that `broadcast_transfer` sent.
+    pub fn send_payment_notice(&self, contact: String, tx_hash: String) -> ResultWallet<()> {
+        #[cfg(feature = "darkirc")]
+        return block_on(async {
+            let drk = self.drk.read().await;
+            darkirc_daemon::wallet_frames::send_payment_notice(&drk, &contact, &tx_hash).await
+        });
+        #[cfg(not(feature = "darkirc"))]
+        {
+            let _ = (contact, tx_hash);
+            Err(DarkfiWalletNativeError::FeatureDisabled("darkirc".into()))
+        }
+    }
+
+    /// The payment that a chat message starting with `NHPAY1:` tells of, and
+    /// whether this wallet found it in a block. Makes no request.
+    pub fn payment_notice(&self, message: String) -> ResultWallet<PaymentNotice> {
+        self.with_drk(async |drk| payment_notice::describe_frame(drk, &message).await)
+    }
+
     /// Read the chain again from the wallet birthday and rebuild balances and
     /// history from it. The sync thread starts on it right after the window it
     /// is scanning now.
@@ -1221,14 +1243,15 @@ impl DarkfiWalletHandle {
         self.sync_engine.request_rescan();
     }
 
-    /// Enable or disable strict UnifOMR-only sync (no trial-decrypt fallback).
-    pub fn set_strict_omr_only(&self, strict: bool) {
-        self.sync_engine.set_strict_omr_only(strict);
+    /// Choose how to sync: UnifOMR v4, or trial decryption. Turning UnifOMR off
+    /// is also how the user reads on after it stopped.
+    pub fn set_unifomr_v4_enabled(&self, enabled: bool) {
+        self.sync_engine.set_unifomr_v4_enabled(enabled);
     }
 
-    /// Whether strict UnifOMR-only sync is currently enabled.
-    pub fn strict_omr_only(&self) -> bool {
-        self.sync_engine.strict_omr_only()
+    /// Whether UnifOMR v4 is turned on.
+    pub fn unifomr_v4_enabled(&self) -> bool {
+        self.sync_engine.unifomr_v4_enabled()
     }
 
     /// Run `f` under the wallet's shared read lock.
@@ -1288,7 +1311,7 @@ impl DarkfiWalletHandle {
         payment_memo: Option<String>,
     ) -> ResultWallet<Vec<u8>> {
         let lwd = self.lwd();
-        let experimental_unifomr = self.sync_engine.strict_omr_only();
+        let unifomr_v4 = self.sync_engine.unifomr_v4_enabled();
         self.with_drk_mut(async |drk| {
             transactions::build_transfer(
                 drk,
@@ -1297,7 +1320,7 @@ impl DarkfiWalletHandle {
                 token_id.as_deref(),
                 payment_memo.as_deref(),
                 &lwd,
-                experimental_unifomr,
+                unifomr_v4,
             )
             .await
         })
@@ -1600,7 +1623,6 @@ impl DarkfiWalletHandle {
         self.sync_engine.request_stop();
         crate::mesh::set_lwd_splice(None);
         crate::sync::clear_payment_meta_key();
-        crate::sync::clear_detection_key_cache();
         crate::transactions::clear_sent_session_cache();
         Ok(())
     }
@@ -1619,8 +1641,9 @@ impl Drop for DarkfiWalletHandle {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        #[cfg(feature = "darkirc")]
+        darkirc_daemon::wallet_frames::unlink_wallet(&self.drk);
         crate::sync::clear_payment_meta_key();
-        crate::sync::clear_detection_key_cache();
         crate::transactions::clear_sent_session_cache();
         self.cache_key.zeroize();
     }
@@ -1800,7 +1823,7 @@ mod tests {
             use_nym: false,
             nym_socks_port: 1080,
             darkfid_rpc_url: None,
-            strict_omr_only: false,
+            unifomr_v4_enabled: false,
         }
     }
 
@@ -2230,27 +2253,20 @@ mod tests {
     }
 
     #[test]
-    fn drk_light_sync_state_trial_by_choice_is_not_missing_omr_clues() {
+    fn light_sync_state_names_the_reason_unifomr_stopped() {
         let engine = crate::lightwallet_sync::SyncEngine::new("http://127.0.0.1:9067".into());
-        assert!(!engine.strict_omr_only());
         engine.set_omr_available(true);
-        assert_eq!(
-            engine.choose_sync_type(),
-            crate::lightwallet_sync::LightSyncType::TrialDecryption
-        );
+        engine.choose_sync_type();
         let dto: DrkLightSyncState = engine.snapshot().into();
         assert_eq!(dto.sync_method, SyncMethod::TrialDecrypt);
         assert_eq!(dto.fallback_reason, SyncFallbackReason::None);
         assert!(dto.fallback_user_message.is_empty());
 
-        // When OMR failures occurred, fallback_reason still reflects OmrDetectionFailed.
-        let mut failed = engine.snapshot();
-        failed.omr_failure_count = 2;
-        let failed_dto: DrkLightSyncState = failed.into();
-        assert_eq!(
-            failed_dto.fallback_reason,
-            SyncFallbackReason::OmrDetectionFailed
-        );
-        assert!(!failed_dto.fallback_user_message.is_empty());
+        engine.set_omr_overflow(Some(41));
+        let dto: DrkLightSyncState = engine.snapshot().into();
+        assert_eq!(dto.fallback_reason, SyncFallbackReason::OmrWindowOverflow);
+        assert_eq!(dto.omr_overflow_height, Some(41));
+        assert_eq!(dto.status, "Error");
+        assert_eq!(dto.fallback_user_message, dto.status_message);
     }
 }

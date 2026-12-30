@@ -1006,6 +1006,7 @@ dependencies = [
  "base64 0.23.1",
  "bech32",
  "bip39",
+ "blackhawk-chat-frames",
  "blackhawk-pq",
  "blackhawk-scan",
  "blackhawk-unifomr",
@@ -1059,16 +1060,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackhawk-chat-frames"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "blackhawk-unifomr",
+ "blake3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "blackhawk-fuzz"
 version = "0.0.0"
 dependencies = [
  "blackhawk",
+ "blackhawk-chat-frames",
  "blackhawk-pq",
  "blackhawk-rtc",
- "blackhawk-unifomr",
  "bs58",
  "crypto_box",
- "fhe",
  "libfuzzer-sys",
 ]
 
@@ -1118,6 +1128,7 @@ dependencies = [
  "fhe-math",
  "fhe-traits",
  "rand 0.9.5",
+ "rand_chacha 0.9.0",
  "rayon",
  "thiserror 2.0.21",
  "zeroize",

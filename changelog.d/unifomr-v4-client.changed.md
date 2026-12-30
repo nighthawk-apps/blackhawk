@@ -1,0 +1,6 @@
+- The wallet syncs with UnifOMR v4 when the user turns it on (`unifomr_v4_enabled`, `set_unifomr_v4_enabled`, `--unifomr-v4`, `DARKFI_UNIFOMR_V4`; formerly `strict_omr_only`). It needs a lightwalletd with proto 4.0.0 and `unifomr-v4`. Trial decryption stays the default.
+- A UnifOMR session outlives a restart of the app, so the 31 MiB of keys are uploaded at most once a day per server unless the server loses them.
+- When more than 20 payments arrive in one UnifOMR window, the wallet takes in the blocks before the first one that does not fit and stops with `OmrWindowOverflow` and `omr_overflow_height`. Turning UnifOMR off reads the rest.
+- UnifOMR never falls back to trial decryption by itself, and `fallback_reason` says why it stopped.
+- With UnifOMR on, every output of a transaction carries a clue, and with it off none does. Clues of DAO transactions used to show the server which outputs belong to the wallet.
+- A clue that the server refuses no longer makes a sent payment look failed.

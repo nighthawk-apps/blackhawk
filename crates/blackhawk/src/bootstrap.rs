@@ -31,6 +31,12 @@ pub struct LwdSeedPlan {
     has_darkfid: bool,
 }
 
+/// Key for what this library stores next to the wallet database: compact
+/// blocks, payment memos and the UnifOMR state.
+pub(crate) fn cache_key(wallet_pass: &str) -> [u8; 32] {
+    blake3::derive_key("nighthawk compact-block-cache v1", wallet_pass.as_bytes())
+}
+
 /// Open the wallet and money keys without touching the network.
 pub async fn open_local_drk(
     config: &DrkBootstrapConfig,
@@ -92,6 +98,7 @@ pub async fn open_local_drk(
             .unwrap_or_default(),
         has_darkfid,
     };
+    crate::sync::set_payment_meta_key(cache_key(&config.wallet_pass));
     Ok((drk, plan))
 }
 
@@ -378,25 +385,6 @@ async fn restore_hd_extra_keys(
             .map_err(|e| format!("restore hd keys: {e}"))?;
     }
     Ok(())
-}
-
-/// All HD sub-address secrets (`index >= 1`) derived from this wallet's stored seed.
-/// Returns empty when no HD seed or no extra HD addresses exist.
-pub(crate) async fn hd_derived_secrets(drk: &Drk) -> Vec<darkfi_sdk::crypto::SecretKey> {
-    let Ok(Some(seed)) = load_hd_seed(drk).await else {
-        return Vec::new();
-    };
-    let next = load_hd_next_index(drk).await.unwrap_or(1);
-    if next <= 1 {
-        return Vec::new();
-    }
-    let mut secrets = Vec::with_capacity((next - 1) as usize);
-    for index in 1..next {
-        if let Ok(sk) = secret_key_from_seed_index(&seed, index) {
-            secrets.push(sk);
-        }
-    }
-    secrets
 }
 
 /// How many addresses past the last known one a scan also looks for.

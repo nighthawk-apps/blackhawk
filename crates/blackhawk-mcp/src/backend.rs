@@ -37,8 +37,8 @@ pub struct RuntimeConfigSummaryDto {
     /// How the wallet finds its notes: `trial-decryption` (standard) or the
     /// experimental `unifomr`.
     pub sync_method: String,
-    /// Whether strict UnifOMR + streaming Batch PIR sync is enforced.
-    pub strict_omr_only: bool,
+    /// Whether the wallet syncs with UnifOMR v4 instead of trial decryption.
+    pub unifomr_v4_enabled: bool,
     /// Whether spending (`darkfi_send_transfer` / `darkfi_dao_fund`) is permitted.
     pub allow_spend: bool,
     /// Maximum single-transaction spend amount in atomic units.
@@ -96,16 +96,12 @@ pub struct ChainTipDto {
 }
 
 /// Summary returned by `darkfi_omr_capabilities` (`GetOmrCapabilities`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OmrCapabilitiesDto {
     /// Whether server-side UnifOMR detection is enabled.
     pub enabled: bool,
-    /// Advertised OMR scheme (`"unifomr-v2"` when enabled).
+    /// Advertised scheme (`"unifomr-v4"` when enabled).
     pub scheme: String,
-    /// Informational server false-positive rate.
-    pub false_positive_rate: f64,
-    /// Maximum block span per digest request.
-    pub max_range_per_request: u32,
 }
 
 /// Compact transaction summary inside [`CompactBlockSummaryDto`].
@@ -198,6 +194,10 @@ pub struct SyncStatusDto {
     pub synced: bool,
     /// Whether the connected server advertises UnifOMR.
     pub omr_available: bool,
+    /// Block at which UnifOMR stopped because one window holds more payments
+    /// than a request returns. Balances miss everything from there on until the
+    /// wallet runs without `--unifomr-v4`.
+    pub omr_overflow_height: Option<u32>,
     /// Whether the connected server failed protocol major-version negotiation.
     pub proto_version_mismatch: bool,
 }
@@ -914,10 +914,10 @@ impl LiveDarkfiBackend {
 
         let mut walletless_tor_started = false;
         let mut ephemeral_tor_cache_dir = None;
-        let strict_omr_only = config
+        let unifomr_v4_enabled = config
             .wallet
             .as_ref()
-            .map(|w| w.strict_omr_only)
+            .map(|w| w.unifomr_v4_enabled)
             .unwrap_or(false);
 
         let handle = if let Some(mut w) = config.wallet.take() {
@@ -950,7 +950,7 @@ impl LiveDarkfiBackend {
             let wallet_db_path = w.wallet_db_path.to_string_lossy().into_owned();
             let cache_path = w.cache_path.to_string_lossy().into_owned();
             let birthday_height = w.birthday_height;
-            let strict_omr = w.strict_omr_only;
+            let unifomr_v4 = w.unifomr_v4_enabled;
             // Move secret buffers out of `WalletConfig` directly into `DrkBootstrapConfig`
             // (which `DarkfiWalletHandle::new` wraps in `ZeroizeConfigGuard`) so no extra
             // heap copies of the mnemonic or passphrase are created.
@@ -972,7 +972,7 @@ impl LiveDarkfiBackend {
                 use_nym: false,
                 nym_socks_port: 1080,
                 darkfid_rpc_url: None,
-                strict_omr_only: strict_omr,
+                unifomr_v4_enabled: unifomr_v4,
             };
 
             let opened = DarkfiWalletHandle::new(bootstrap)
@@ -1013,13 +1013,13 @@ impl LiveDarkfiBackend {
             tls_pin_count: config.tls_pins.len(),
             use_tor: config.use_tor,
             wallet_configured: handle.is_some(),
-            sync_method: if strict_omr_only {
+            sync_method: if unifomr_v4_enabled {
                 "unifomr"
             } else {
                 "trial-decryption"
             }
             .to_string(),
-            strict_omr_only,
+            unifomr_v4_enabled,
             allow_spend: config.spend_policy.allow_spend,
             max_send_atomic: config.spend_policy.max_send_atomic,
             allow_token_spend: config.spend_policy.allow_token_spend,
@@ -1164,12 +1164,10 @@ impl DarkfiBackend for LiveDarkfiBackend {
 
     fn omr_capabilities(&self) -> Result<OmrCapabilitiesDto, String> {
         self.ensure_server_verified()?;
-        let caps = smol::block_on(self.client.get_omr_capabilities())?;
+        let caps = smol::block_on(self.client.get_omr_capabilities()).map_err(|e| e.message)?;
         Ok(OmrCapabilitiesDto {
             enabled: caps.enabled,
             scheme: caps.scheme,
-            false_positive_rate: caps.false_positive_rate,
-            max_range_per_request: caps.max_range_per_request,
         })
     }
 
@@ -1234,6 +1232,7 @@ impl DarkfiBackend for LiveDarkfiBackend {
                 chain_tip: snap.chain_tip,
                 synced,
                 omr_available: light.omr_available,
+                omr_overflow_height: light.omr_overflow_height,
                 proto_version_mismatch: light.proto_version_mismatch,
             })
         })
@@ -2106,7 +2105,7 @@ mod tests {
         assert!(err.contains("incompatible"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Matching localnet + proto 3.0.0 succeeds and caches verification.
+        // Matching localnet + proto 4.0.0 succeeds and caches verification.
         backend
             .ensure_server_verified_with(|| {
                 calls.fetch_add(1, Ordering::SeqCst);

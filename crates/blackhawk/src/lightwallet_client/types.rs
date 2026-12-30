@@ -1,9 +1,8 @@
 use super::*;
 
 /// Client proto version used for major-version lockstep with lightwalletd.
-pub const CLIENT_PROTO_VERSION: &str = "3.0.0";
+pub const CLIENT_PROTO_VERSION: &str = "4.0.0";
 
-/// True when both sides parse as semver and the major versions differ.
 /// True when the server version is missing or its major differs from this wallet.
 pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
     let Ok(server_semver) = semver::Version::parse(server) else {
@@ -186,7 +185,7 @@ pub struct LightServerInfo {
     /// Backend node (darkfid) version (finding 5.9).
     /// Empty string if server doesn't report it.
     pub backend_version: String,
-    /// Monotonic proto version string (e.g. "2.0.0").
+    /// Monotonic proto version string (e.g. "4.0.0").
     pub proto_version: String,
     /// Whether server proto version is incompatible with client.
     pub proto_version_mismatch: bool,
@@ -223,33 +222,4 @@ pub struct RpcMetrics {
     pub omr_requests: AtomicU64,
     pub pir_requests: AtomicU64,
     pub block_requests: AtomicU64,
-}
-
-/// Round-1 UnifOMR digest for one pooled detection key over a padded window.
-#[derive(Debug, Clone)]
-pub struct OmrDigest {
-    /// FHE digest (length-prefixed frames when the handle holds several keys).
-    pub encrypted_digest: Vec<u8>,
-    /// Packed little-endian u32 slot → block-height map.
-    pub slot_heights: Vec<u8>,
-    /// `false` when the server truncated the window at a whole height.
-    pub complete: bool,
-    /// Hash of the block at the window's end height, when the server sends
-    /// it. Round 2 echoes it so lightwalletd refuses to answer from a
-    /// different chain.
-    pub window_end_hash: Option<[u8; 32]>,
-}
-
-/// OMR capabilities returned by GetOmrCapabilities.
-/// Mirrors the protobuf `OmrCapabilities` message in `lightwallet.proto`.
-#[derive(Debug, Clone)]
-pub struct OmrServerCapabilities {
-    /// Whether OMR is currently enabled and operational
-    pub enabled: bool,
-    /// Advertised OMR scheme; sync accepts only `UNIFOMR_SCHEME_NAME`.
-    pub scheme: String,
-    /// Server-side false positive rate (informational)
-    pub false_positive_rate: f64,
-    /// Maximum block range per digest request
-    pub max_range_per_request: u32,
 }

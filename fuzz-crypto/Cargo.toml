@@ -1,0 +1,98 @@
+[package]
+name = "blackhawk-fuzz-crypto"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Only crates that also build on nightly, so that AddressSanitizer works here.
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+blackhawk-chat-frames = { path = "../crates/blackhawk-chat-frames" }
+blackhawk-scan = { path = "../crates/blackhawk-scan" }
+blackhawk-unifomr = { path = "../crates/blackhawk-unifomr" }
+pasta_curves = "0.5.2"
+
+# Debug assertions for our code. fhe rechecks a division in every modular
+# multiplication, which leaves about one execution per second.
+[profile.release]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.fhe-math]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.fhe]
+debug-assertions = false
+overflow-checks = false
+
+# Not part of the main workspace: fuzz builds need coverage and sanitizer flags.
+[workspace]
+
+[[bin]]
+name = "chat_frames"
+path = "fuzz_targets/chat_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clue_directory_decode"
+path = "fuzz_targets/clue_directory_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compact_pir_decode"
+path = "fuzz_targets/compact_pir_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compact_pir_query"
+path = "fuzz_targets/compact_pir_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_point_decode"
+path = "fuzz_targets/scan_point_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unifomr_clue"
+path = "fuzz_targets/unifomr_clue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unifomr_digest_decode"
+path = "fuzz_targets/unifomr_digest_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unifomr_session_key"
+path = "fuzz_targets/unifomr_session_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "window_plan"
+path = "fuzz_targets/window_plan.rs"
+test = false
+doc = false
+bench = false

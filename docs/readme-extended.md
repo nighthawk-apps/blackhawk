@@ -22,12 +22,47 @@ parent/
   moonshine/
 ```
 
-## One UnifOMR
+## UnifOMR v4
 
-UnifOMR v3 is the only OMR implementation: scheme byte `0x05`, name `unifomr-v2` on the wire (the name did not change with proto `3.0.0`). Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Trial decryption is the default compact-block scan, not a second OMR scheme.
+Trial decryption is the default way to sync. UnifOMR v4 (`unifomr-v4`, scheme byte `0x06`, proto `4.0.0`) is an experimental opt-in: `unifomr_v4_enabled` in `DrkBootstrapConfig`, or `set_unifomr_v4_enabled` on an open wallet. The server finds the payments for the wallet without learning which ones they are.
+
+**It is meant for a busy chain.** The wallet uploads about 31 MiB of keys a day once it reads a UnifOMR window. On a quiet chain that is more total traffic than trial decryption.
+
+### What a cycle does
+
+1. It reads the published message counts of all closed 1,024-block ranges. `plan_sync` turns them into UnifOMR windows (at least 2,560 messages) and blocks to download in full. Nothing but the counts, the tip and the wallet's position decides this.
+2. The first window opens a session. The handle is kept, encrypted, for up to 24 hours, so a restart does not upload the keys again.
+3. Each window takes one Round 1 and exactly one Round 2, whatever matched. Outputs must be among the note commitments of their block.
+4. Blocks with few messages, and those after the last closed range, are downloaded in full and trial-decrypted. `GetCompactOutputBodies` is used for nothing else in this mode.
+
+Code: [`sync/unifomr_v4.rs`](../crates/blackhawk/src/sync/unifomr_v4.rs) (sync), [`lightwallet_client/omr.rs`](../crates/blackhawk/src/lightwallet_client/omr.rs) (RPCs), [`clue_keys.rs`](../crates/blackhawk/src/clue_keys.rs) (clue keys).
+
+### Limits
+
+- **20 payments per window.** If more match, the wallet takes in every block before the first one that does not fit, and stops there with the status `Error`, `OmrWindowOverflow` and `omr_overflow_height`. The server can see that it stopped. The user turns UnifOMR off to read on by trial decryption, which starts again at the block where UnifOMR was turned on. Later UnifOMR can be turned on again.
+- **No fallback.** A server without `unifomr-v4`, or five failures in a row, stops the sync with a reason in `fallback_reason`. The wallet never changes to trial decryption on its own.
+- **Payments without a clue** are not found in UnifOMR windows. Trial decryption finds them.
+- **512 clue keys** fit in a server's directory, which wallets download whole. When it is full, `clue_key_status` is `DirectoryFull`: the wallet syncs as usual, but senders cannot look its key up. A wallet publishes the keys of its first 16 addresses.
+- **DAO treasuries.** The clue of a deposit is for the wallet that pays. Other members see the deposit in blocks that are downloaded in full, or by trial decryption.
+- **Not post-quantum.** DarkFi payments are not, whatever finds them.
+
+### Sending
+
+With UnifOMR on, every output of a transaction carries a clue, and one that nobody can detect when the recipient has no known key. The server cannot tell change from payments that way. A clue key is accepted only with the recipient's own signature. A key the wallet already knows is never replaced by an older version, or by another key of the same version. With UnifOMR off, transactions carry no clues and nothing is looked up.
+
+### Chat clue keys and payment notices
+
+Signed `nighthawk://card?` contact cards (`nighthawk-card-v2`) advertise capability `omr4` and keep URIs at most 2,000 bytes so QR codes remain scannable (no DarkFi address or clue key is placed in the card). Between Nighthawk contacts over the Double Ratchet (`NHDR1:` + `NHMSG1:`/`NHACK1:`):
+
+- **Clue keys (`NHCLUE1:`):** `share_clue_key` sends this wallet's signed 2,702-byte clue-key bundle as nine frames (at most 430 bytes each) and repeats them until acknowledged (up to 7 days). Sharing links a chat identity to a payment address, so apps call it only when the user requests a payment in that chat or asks to share the key. Receivers verify the recipient's Schnorr ownership proof before storing the key, enforce monotonic anti-rollback, and pay that contact without querying the lightwalletd directory.
+- **Payment notices (`NHPAY1:`):** `send_payment_notice` sends a single 197-byte frame describing the paid coin (`network`, claimed `tx_hash`, claimed `hint_height`, `recipient`, `value`, `token_id`, `coin_blind`). `payment_notice` makes no network request. Incoming notices never add to the spendable balance until normal sync meets the recomputed `CoinAttributes::to_coin()` commitment in a block; `value_blind` and `token_blind` are omitted because spending creates fresh blinds; `spend_hook` and `user_data` are omitted because plain spendable coins fix them to no hook and zero. `tx_hash` and `hint_height` are unverified sender claims.
+
+Frames outside the Double Ratchet are dropped, and users cannot type `NHCLUE1:` or `NHPAY1:` prefixes into `send_chat_message`. Wire layouts live in [`crates/blackhawk-chat-frames/README.md`](../crates/blackhawk-chat-frames/README.md).
+
+### Rules
 
 - Do not add a second OMR scheme, clue format or UniFFI crate for UnifOMR.
-- The `-v1` suffix in the domain strings is the current KDF label. Changing one is a new derivation and needs lightwalletd and Moonshine in the same update.
+- Constants and domain strings live in [`crates/blackhawk-unifomr/WIRE.md`](../crates/blackhawk-unifomr/WIRE.md). Changing one needs lightwalletd and Moonshine in the same update.
 - `third_party/darkfi` is the only DarkFi tree; do not vendor a second one.
 - Only `blackhawk-unifomr` is meant for crates.io. `blackhawk` stays `publish = false`.
 
@@ -74,7 +109,7 @@ Run the tests with `cargo test -p blackhawk-scan`.
 
 ## Publishing & consuming
 
-Crate version, `bridge_version()`, and git tag are `v0.4.13`; light-wallet proto is `3.0.0` ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
+Crate version, `bridge_version()`, and git tag are `v0.4.13`; light-wallet proto is `4.0.0` on this branch and 3.0.0 in that tag ([`CHANGELOG.md`](../CHANGELOG.md)). The default Cargo feature is `wallet`. Pass `darkirc` and `nym` (or `nym-android` on Android) to enable chat and the mixnet.
 
 ### 1. `blackhawk-unifomr` (pure Rust, MIT)
 

@@ -11,12 +11,11 @@
 //!    downloads padded compact-output ranges and decrypts locally. The server
 //!    sees which ranges were requested, not which notes matched.
 //!
-//! 2. **Experimental UnifOMR** — opt-in (`strict_omr_only` /
-//!    Advanced → Experimental UnifOMR). Server FHE filtering returns a sparse
-//!    match set; commitments + nullifiers still cover the full scan window for
-//!    Merkle completeness. Requires a lightwalletd built with UnifOMR v2
-//!    (crate feature `unifomr`, advertised scheme `unifomr-v2`); otherwise sync
-//!    halts rather than falling back to trial decrypt.
+//! 2. **UnifOMR v4** — experimental opt-in (`unifomr_v4_enabled`). Published
+//!    message counts decide which blocks are read with UnifOMR and which are
+//!    downloaded in full. A server without `unifomr-v4`, an error or an overflow
+//!    stops the sync; none of them leads to trial decryption, which is the
+//!    user's own choice.
 //!
 //! 3. **Direct darkfid** — DISABLED in production. Only available behind
 //!    `#[cfg(feature = "direct-darkfid")]` for development/debugging.
@@ -27,7 +26,7 @@
 //! - NEVER log server endpoints, detection keys, or block ranges at INFO+.
 //! - Add jitter to all polling intervals to prevent timing fingerprinting.
 //! - Pad block range requests to fixed bucket sizes where possible.
-//! - Do not cache UnifOMR detection-key ciphertexts across requests (linkability).
+//! - Encrypt the UnifOMR keys anew for every session.
 
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -39,29 +38,31 @@ use smol::Executor;
 use crate::lightwallet_sync::{LightSyncStatus, LightSyncType, SyncEngine};
 use crate::DrkPtr;
 
+mod apply;
 mod continuity;
 #[cfg(test)]
 mod cycle_tests;
 mod merkle;
-mod omr;
-mod pir_fetch;
+mod omr_state;
 mod reservations;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod trial;
+mod unifomr_v4;
+#[cfg(test)]
+pub(crate) mod unifomr_v4_tests;
 
 #[cfg(feature = "localnet")]
 pub use crate::note_batch::open_own_note;
+pub use apply::*;
 use continuity::*;
 pub use merkle::*;
-pub use omr::*;
-use pir_fetch::*;
 pub(crate) use reservations::LOST_SEND;
 pub(crate) use trial::*;
 
 /// Apply a full darkfid [`BlockInfo`] through official `Drk::scan_block`.
 ///
-/// Compact-block UnifOMR and trial-decrypt cannot use this — they only have
+/// UnifOMR and trial decryption cannot use this — they only have
 /// stripped `LightCompactBlock`s. Call this only when a full block is already
 /// in memory. Do not fetch full blocks from darkfid just to scan them (S9).
 pub async fn apply_full_block(drk: &drk::Drk, block: &BlockInfo) -> Result<(), String> {
@@ -94,7 +95,7 @@ pub(super) const MAX_CONSECUTIVE_FAILURES: u32 = 15;
 
 /// Maximum time (seconds) for a single sync cycle before it's considered stalled.
 /// If a `try_lightwallet_sync` call takes longer than this, we abort and retry.
-/// Must exceed the 1800s UnifOMR digest RPC timeout.
+/// UnifOMR ends a long catch-up on its own before that.
 pub(super) const MAX_SYNC_CYCLE_SECS: u64 = 2100;
 
 /// Number of startup health probes before entering the sync loop.
@@ -124,12 +125,8 @@ pub(super) fn jittered_sleep_secs(base_secs: u64) -> u64 {
 
 /// Start the background sync loop.
 ///
-/// The sync engine determines the primary path:
-/// 1. Connect to lightwallet server → get server info
-/// 2. If OMR supported and available → use OMR (attempt first)
-/// 3. If OMR fails or unavailable → trial decryption via compact blocks
-///    from the lightwalletd server
-/// 4. If lightwallet server unreachable → retry with exponential backoff
+/// Trial decryption, or UnifOMR when the user turned it on. An unreachable
+/// server is asked again with exponential backoff.
 ///
 /// PRIVACY: This function NEVER falls back to direct darkfid connection.
 /// All sync traffic goes through the lightwalletd server.
@@ -138,12 +135,11 @@ pub async fn sync_once_via_lightwallet(drk: DrkPtr, url: &str) -> Result<(), Str
     let force_trial = std::env::var("E2E_FORCE_TRIAL").ok().as_deref() == Some("1");
     let strict = std::env::var("E2E_STRICT").ok().as_deref() == Some("1");
     if force_trial {
-        // Own change is not covered by the recipient clue. Clear strict and
-        // OMR together, without recording a server downgrade.
+        // Without recording that the server withdrew UnifOMR.
         engine.force_local_trial();
     } else if strict {
         // Headless E2E: bootstrap_drk has no SyncEngine, so honor E2E_STRICT here.
-        engine.set_strict_omr_only(true);
+        engine.set_unifomr_v4_enabled(true);
     }
     if let Ok(info) = engine
         .lightwallet_client()
@@ -339,12 +335,12 @@ pub fn start_background_sync(
                     }
                     // Keep a live connection showing as live between polls; only a
                     // fresh or failed session reads as connecting.
-                    if !matches!(
-                        sync_engine.status(),
-                        LightSyncStatus::Synced
-                            | LightSyncStatus::Degraded
-                            | LightSyncStatus::Syncing
-                    ) {
+                    if !sync_engine.unifomr_halted()
+                        && !matches!(
+                            sync_engine.status(),
+                            LightSyncStatus::Synced | LightSyncStatus::Syncing
+                        )
+                    {
                         sync_engine.set_status(LightSyncStatus::Connecting);
                     }
 
@@ -373,8 +369,7 @@ pub fn start_background_sync(
                     }
 
                     match cycle_result {
-                        Ok(()) if sync_engine.strict_halted() => {
-                            sync_engine.set_status(LightSyncStatus::Error);
+                        Ok(()) if sync_engine.unifomr_halted() => {
                             let next_secs = jittered_sleep_secs(LIGHTWALLET_IDLE_BASE_SECS);
                             idle_for_tip_or_timeout(&sync_engine, next_secs).await;
                         }
@@ -414,7 +409,7 @@ pub fn start_background_sync(
                                 redact_sync_error(&e),
                             );
 
-                            sync_engine.set_status(if sync_engine.strict_halted() {
+                            sync_engine.set_status(if sync_engine.unifomr_halted() {
                                 LightSyncStatus::Error
                             } else {
                                 LightSyncStatus::Retrying
@@ -538,67 +533,6 @@ pub(super) async fn sleep_or_stop(engine: &SyncEngine, secs: u64) {
         let step = left.min(1);
         sleep(step).await;
         left -= step;
-    }
-}
-
-/// Build a UnifOMR detection key for this cycle.
-///
-/// `build_detection_key` uses fresh BFV randomness each call. Caching the
-/// ciphertext let lightwalletd link every request in a 24h window (and
-/// across Tor circuits) by identical key bytes. Rebuild per request.
-pub(super) fn cached_or_build_detection_key(
-    client_crypto: &crate::unifomr::UnifOmrClient,
-    _wallet_secret: &[u8; 32],
-    network: u8,
-) -> Result<Vec<u8>, String> {
-    client_crypto.build_detection_key(network)
-}
-
-/// Session cache of clue-directory registrations so sync does not re-publish
-/// every payment pubkey on every cycle.
-pub(super) static CLUE_PK_REGISTERED: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
-> = std::sync::OnceLock::new();
-
-pub(super) fn clue_registration_id(
-    server: &str,
-    network: u8,
-    pay_pk: &[u8; 32],
-    clue_pk: &[u8],
-) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("darkfi-mobile-ffi clue-reg v1");
-    h.update(&(server.len() as u64).to_le_bytes());
-    h.update(server.as_bytes());
-    h.update(&[network]);
-    h.update(pay_pk);
-    h.update(clue_pk);
-    *h.finalize().as_bytes()
-}
-
-pub(super) fn clue_already_registered(id: &[u8; 32]) -> bool {
-    CLUE_PK_REGISTERED
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-        .lock()
-        .map(|s| s.contains(id))
-        .unwrap_or(false)
-}
-
-pub(super) fn mark_clue_registered(id: [u8; 32]) {
-    if let Ok(mut s) = CLUE_PK_REGISTERED
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-        .lock()
-    {
-        s.insert(id);
-    }
-}
-
-/// Drop cached detection keys and session clue registrations (call on wallet close / re-bootstrap).
-pub fn clear_detection_key_cache() {
-    crate::lightwallet_client::clear_detection_key_pool();
-    if let Some(cell) = CLUE_PK_REGISTERED.get() {
-        if let Ok(mut s) = cell.lock() {
-            s.clear();
-        }
     }
 }
 
@@ -751,13 +685,13 @@ pub(super) async fn try_lightwallet_sync(
         tracing::info!(
             target: "wallet-sync",
             "Backend (darkfid) appears to be catching up (rapid tip advance). \
-             OMR failures during catch-up won't count toward degradation.",
+             UnifOMR failures during catch-up do not count.",
         );
     }
 
-    if sync_engine.strict_omr_only() && !sync_engine.needs_reorg_recovery() {
+    if sync_engine.unifomr_v4_enabled() && !sync_engine.needs_reorg_recovery() {
         let anchors = sync_engine.recent_accepted_blocks();
-        if strict_chain_was_replaced(&client, &anchors, sync_engine.chain_tip()).await? {
+        if unifomr_chain_was_replaced(&client, &anchors, sync_engine.chain_tip()).await? {
             tracing::warn!(target: "wallet-sync", "the chain below the scanned height was replaced");
             sync_engine.flag_reorg();
         }
@@ -766,7 +700,7 @@ pub(super) async fn try_lightwallet_sync(
     // A chain that was restarted while the app was closed is shorter than what
     // the wallet has read, so no window is ever fetched that could show it.
     if sync_engine.server_is_behind_wallet()
-        && !sync_engine.strict_omr_only()
+        && !sync_engine.unifomr_v4_enabled()
         && !sync_engine.needs_reorg_recovery()
     {
         let anchors = sync_engine.recent_accepted_blocks();
@@ -835,6 +769,7 @@ pub(super) async fn try_lightwallet_sync(
             rewind_wallet_after_reorg(&drk_guard, Some(&client), rollback_height).await?
         };
         sync_engine.rewind_to_height(rollback_height);
+        omr_state::clear_overflow(&drk_guard)?;
         if rescan {
             set_rescan_pending(&drk_guard, false)?;
             sync_engine.finish_rescan_request();
@@ -873,83 +808,38 @@ pub(super) async fn try_lightwallet_sync(
     let sync_type = sync_engine.choose_sync_type();
     tracing::info!(
         target: "wallet-sync",
-        "Selected sync path: {:?} (strict_omr_only={})",
-        sync_type,
-        sync_engine.strict_omr_only()
+        "Selected sync path: {sync_type:?}"
     );
 
     let sync_result = match sync_type {
-        LightSyncType::Omr => {
-            sync_engine.set_status(LightSyncStatus::Syncing);
-
-            let result = try_omr_sync(drk, sync_engine, &client).await;
-
-            match result {
-                Ok(()) => {
-                    sync_engine.record_omr_success();
-                    Ok(())
-                }
-                Err(e) => {
-                    // Finding 5.6: don't count OMR failures during backend catch-up
-                    if backend_syncing {
-                        tracing::warn!(
-                            target: "wallet-sync",
-                            "OMR failed during backend catch-up (still counted): {}",
-                            redact_sync_error(&e),
-                        );
-                    }
-
-                    // record_omr_failure returns true only at/above max failures
-                    // (or strict-mode halt). Below threshold: retry OMR next cycle.
-                    let should_fallback = sync_engine.record_omr_failure();
-                    if should_fallback && !sync_engine.strict_omr_only() {
-                        tracing::warn!(
-                            target: "wallet-sync",
-                            "OMR permanently disabled for this session after repeated failures. Falling back to trial decryption."
-                        );
-                        // Fall back to trial decryption via lightwalletd
-                        // (NOT direct darkfid — that would break the privacy model)
-                        try_trial_decryption_sync(drk, sync_engine, &client).await
-                    } else if sync_engine.strict_omr_only() {
-                        tracing::warn!(
-                            target: "wallet-sync",
-                            "OMR sync failed in strict mode: {}. Not falling back to trial decrypt.",
-                            redact_sync_error(&e),
-                        );
-                        Err(e)
-                    } else {
-                        tracing::warn!(
-                            target: "wallet-sync",
-                            "OMR sync failed: {}. Retrying OMR on next cycle to protect privacy.",
-                            redact_sync_error(&e),
-                        );
-                        Err(e)
-                    }
-                }
+        LightSyncType::Omr => match unifomr_v4::sync_unifomr_v4(drk, sync_engine, &client).await {
+            Ok(()) => {
+                sync_engine.record_omr_success();
+                Ok(())
             }
-        }
-        LightSyncType::TrialDecryption
-        | LightSyncType::TrialDecryptionFallback
-        | LightSyncType::MixedRecovery
-        | LightSyncType::CatchUpSync => {
-            if sync_engine.strict_omr_only() {
+            Err(e) => {
                 tracing::warn!(
                     target: "wallet-sync",
-                    "strict_omr_only refuses trial-decrypt sync type {:?}",
-                    sync_type
+                    "UnifOMR sync failed ({:?}): {}",
+                    e.kind,
+                    redact_sync_error(&e.message),
                 );
-                Err("strict_omr_only refuses trial decryption".into())
-            } else {
-                sync_engine.set_status(LightSyncStatus::Syncing);
-                try_trial_decryption_sync(drk, sync_engine, &client).await
+                // A backend that is catching up answers with errors of its own.
+                if unifomr_v4::counts_as_failure(&e) && !backend_syncing {
+                    sync_engine.record_omr_failure(&redact_sync_error(&e.message));
+                }
+                Err(e.message)
             }
+        },
+        LightSyncType::TrialDecryption => {
+            sync_engine.set_status(LightSyncStatus::Syncing);
+            try_trial_decryption_sync(drk, sync_engine, &client).await
         }
         LightSyncType::Idle => Ok(()),
     };
 
     if sync_result.is_ok() {
-        let guard = drk.read().await;
-        publish_scan_status(sync_engine, &guard);
+        publish_scan_status(sync_engine);
     }
 
     let tip = sync_engine.chain_tip();

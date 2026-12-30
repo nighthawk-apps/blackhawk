@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! Byte 0:   OMR_MEMO_MAGIC (0x4F = 'O')
-//! Byte 1:   Scheme byte (0x05 = UnifOMR default)
+//! Byte 1:   Scheme byte (0x06 = UnifOMR v4)
 //! Byte 2:   Flags (0x01 = has_user_memo, 0x02 = unifomr_validated)
 //! Bytes 3-34: Detection clue seed (32 bytes, Blake3 of sender secret + recipient pubkey)
 //! Byte 35:  User memo length (u8, 0 if no memo)
@@ -26,10 +26,10 @@
 /// Magic byte identifying an OMR-aware memo.
 pub const OMR_MEMO_MAGIC: u8 = 0x4F; // 'O' for OMR
 
-/// OMR scheme identifiers (must match lightwalletd's SCHEME_* constants).
-pub const SCHEME_UNIFOMR: u8 = 0x05;
+/// OMR scheme identifier of UnifOMR v4.
+pub const SCHEME_UNIFOMR: u8 = blackhawk_unifomr::SCHEME_UNIFOMR_V4;
 
-/// Default scheme for all outgoing transactions: UnifOMR (0x05).
+/// Default scheme for all outgoing transactions.
 pub const DEFAULT_TX_OMR_SCHEME: u8 = SCHEME_UNIFOMR;
 
 /// Flag bits for the flags byte.
@@ -306,10 +306,7 @@ mod tests {
         let memo = build_omr_memo(&secret, &pubkey, None, None).unwrap();
 
         assert_eq!(memo[0], OMR_MEMO_MAGIC, "First byte must be OMR magic");
-        assert_eq!(
-            memo[1], SCHEME_UNIFOMR,
-            "Default scheme must be UnifOMR (0x05)"
-        );
+        assert_eq!(memo[1], SCHEME_UNIFOMR, "Default scheme must be UnifOMR v4");
         assert_eq!(
             memo[2] & FLAG_UNIFOMR_VALIDATED,
             FLAG_UNIFOMR_VALIDATED,
@@ -371,7 +368,7 @@ mod tests {
     fn test_default_tx_omr_scheme_is_unifomr() {
         assert_eq!(
             DEFAULT_TX_OMR_SCHEME, SCHEME_UNIFOMR,
-            "Default outgoing tx OMR scheme MUST be UnifOMR (0x05)"
+            "Default outgoing tx OMR scheme MUST be UnifOMR v4"
         );
     }
 

@@ -47,9 +47,9 @@ async fn open_wallet() -> Result<DrkWalletPtr, String> {
         use_nym: false,
         nym_socks_port: 0,
         darkfid_rpc_url: None,
-        // E2E_STRICT=1 → UnifOMR-only receive (clue-less payments stay invisible).
+        // E2E_STRICT=1 → sync with UnifOMR v4.
         // E2E_UNIFOMR=1 → attach UnifOMR clues on send (see build_transfer flag).
-        strict_omr_only: std::env::var("E2E_STRICT").ok().as_deref() == Some("1"),
+        unifomr_v4_enabled: std::env::var("E2E_STRICT").ok().as_deref() == Some("1"),
     };
     bootstrap::bootstrap_drk(&config, &ex).await
 }

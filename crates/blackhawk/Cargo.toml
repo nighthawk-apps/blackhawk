@@ -20,6 +20,7 @@ darkirc = ["dep:darkirc"]
 nym = ["dep:nym-smolmix", "dep:hickory-proto"]
 nym-android = ["nym", "dep:jni", "dep:rustls-platform-verifier"]
 localnet = []
+fuzzing = []
 
 [lib]
 name = "blackhawk"
@@ -38,6 +39,7 @@ required-features = ["localnet"]
 [dependencies]
 # X25519MLKEM768 TLS and ML-KEM-768 DM keys, pure Rust (keeps F-Droid builds reproducible).
 blackhawk-pq.workspace = true
+blackhawk-chat-frames.workspace = true
 blackhawk-unifomr.workspace = true
 blackhawk-scan.workspace = true
 
@@ -111,6 +113,7 @@ uniffi = { workspace = true, features = ["build", "scaffolding-ffi-buffer-fns"] 
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+proptest = { workspace = true }
 # Only to check the DM delivery code's call-frame prefix against the real one.
 blackhawk-rtc.workspace = true
 # Paused clock, so the tests of long waits take no time.

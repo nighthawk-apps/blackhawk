@@ -54,17 +54,16 @@ pub const NH_PONG: u8 = 0xAB;
 
 pub const FLAG_HAS_RECIPIENT: u8 = 0x01;
 
-/// BLE must never carry these lightwalletd method tags. UnifOMR (detection,
-/// PIR and the clue-key directory) does not run over Bluetooth: a directory
-/// bucket alone is up to 1024 entries of about 2.7 KB, far over
-/// [`LWD_CTRL_MAX`].
+/// BLE must never carry these lightwalletd method tags. No UnifOMR data call
+/// fits into [`LWD_CTRL_MAX`]: a session upload alone is 31 MiB.
 pub const BLE_FORBIDDEN_LWD: &[&str] = &[
-    "GetUnifOmrDigest",
-    "GetUnifOmrDigestFromPool",
-    "RegisterDetectionKey",
-    "FetchPirMessages",
+    "GetOmrRangeCounts",
+    "RegisterOmrSession",
+    "GetOmrDigest",
+    "FetchCompactPir",
     "RegisterCluePublicKey",
-    "GetClueKeyBucket",
+    "GetClueDirectoryInfo",
+    "GetClueDirectorySnapshot",
     "GetBlockRange",
     "GetNoteCommitments",
     "GetNullifiers",

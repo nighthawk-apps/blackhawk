@@ -2,9 +2,11 @@
 
 Local **stdio** [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server backed by [`blackhawk`](../blackhawk), giving AI agents direct read-only DarkFi network access and opt-in, spend-capped shielded wallet operations without writing custom Rust glue.
 
+This is the Nighthawk LLM/agent surface. Review it locally against the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) and [OWASP LLMSVS](https://github.com/OWASP/www-project-llm-verification-standard). Spending stays off unless `--allow-spend` and `--max-send-atomic` are set. That guidance is not an OWASP certification.
+
 ## Why `blackhawk-mcp` lives in `blackhawk` (not `darkfi-lightwalletd`)
 
-DarkFi is shielded-only. `darkfi-lightwalletd` is intentionally stateless: it holds no seeds, viewing keys, balances, or Halo2 provers and only serves compact blocks, Merkle checkpoints, OMR digests/PIR, and raw transaction broadcast over gRPC (`proto/lightwallet.proto` `3.0.0`). Keeping the MCP server inside `blackhawk` lets agents use one unified connector for both:
+DarkFi is shielded-only. `darkfi-lightwalletd` is intentionally stateless: it holds no seeds, viewing keys, balances, or Halo2 provers and only serves compact blocks, Merkle checkpoints, OMR digests/PIR, and raw transaction broadcast over gRPC (`proto/lightwallet.proto` `4.0.0`). Keeping the MCP server inside `blackhawk` lets agents use one unified connector for both:
 
 1. **Walletless network queries** (`LightwalletClient` over pinned gRPC/TLS) — chain info, tip, validated compact blocks, transaction/mempool presence, authenticated tree state, UnifOMR capabilities, and zkas circuit lookups.
 2. **Sovereign local wallet operations** (`DarkfiWalletHandle`) — syncing by local trial decryption, balance/address/history inspection, DAO inspection, fee estimation, and Halo2 transfer proving/broadcasting, **without ever sending seeds or viewing keys over a network**.
@@ -98,7 +100,12 @@ This wallet can receive and report, but not spend. To allow transfers, add `"--a
 
 **Trial decryption is the standard method and the default; there is nothing to configure.** The wallet downloads padded ranges of compact outputs and decrypts them on your machine, so the server does not learn which notes are yours. It works with any lightwalletd and any sender. `darkfi_wallet_sync_status` reports it as `Trial decryption`, and `darkfi://config` as `"sync_method": "trial-decryption"`.
 
-`--strict-omr-only` switches to UnifOMR, which is experimental. Sender and recipient must both be registered on the same lightwalletd, or payments stay invisible. Do not use it for normal operation.
+`--unifomr-v4` switches to UnifOMR v4, which is experimental and meant for busy chains. Do not use it for normal operation:
+
+- It needs a lightwalletd with `unifomr-v4`. The wallet uploads about 31 MiB of keys a day, so on a quiet chain it costs more traffic than trial decryption.
+- In a UnifOMR window the wallet finds only payments whose sender attached a clue for it.
+- One window returns at most 20 payments. If there are more, sync stops with `status: "Error"`, and `omr_overflow_height` in `darkfi_wallet_sync_status` names the block. The server can see that the wallet stopped. Start again without `--unifomr-v4` to read the rest.
+- It never falls back to trial decryption on its own.
 
 A new wallet starts at the current block. When restoring an existing seed, pass `--birthday-height <height>` from before its first payment (`-1` scans from genesis), or older payments will be missing.
 
@@ -147,7 +154,7 @@ It uses your agent account and the public testnet, so it is not part of CI. CI r
 
 - **Strict stdio framing:** `stdout` carries only JSON-RPC 2.0 lines; diagnostics go to `stderr`. Stdin lines are limited to **256 KiB**; longer ones are rejected with `-32600` and later requests keep working. MCP revisions `2024-11-05` to `2025-11-25` are supported, including the batches of `2025-03-26`. Every `structuredContent` is a JSON object, and bad arguments come back as tool errors the model can correct.
 - **Mandatory TLS pinning off-loopback:** Public `https://` endpoints require 1-4 leaf DER SHA-256 pins. Cleartext `http://` is permitted only on loopback. URL userinfo (`@`) is rejected.
-- **Protocol & chain hard-stop:** Before the first server call, the server must report proto major `3` and the `chain_name` of the configured network.
+- **Protocol & chain hard-stop:** Before the first server call, the server must report proto major `4` and the `chain_name` of the configured network.
 - **Fail-closed mutation & spend policy:** Spending, token administration, DAO writes and DAO key export are all off by default (see the capability gates below). A transfer needs a wallet synced to the tip, an exact decimal amount within `--max-send-atomic`, and confirmed DRK for amount plus fee (`5_420_000` atomic = `0.0542 DRK`).
 - **Secrets stay local:** Seed and passphrase come from the environment or files, never from flags, are wiped from memory after use, and are never logged or returned. Prefer the `_FILE` variables: other programs of the same user can read a process's environment. `darkfi_dao_export_role` is the one tool that returns secret keys, which then reach the agent's model provider, so it has its own flag.
 
@@ -159,9 +166,9 @@ It uses your agent account and the public testnet, so it is not part of CI. CI r
 
 | Tool | Read-Only | Arguments | Purpose |
 |---|:---:|---|---|
-| `darkfi_network_info` | Yes | `{}` | `GetLightInfo` + proto `3.x` and `chain_name` check |
+| `darkfi_network_info` | Yes | `{}` | `GetLightInfo` + proto `4.x` and `chain_name` check |
 | `darkfi_chain_tip` | Yes | `{}` | `GetChainTip` height, hash, `prev_hash`, timestamp |
-| `darkfi_omr_capabilities` | Yes | `{}` | `GetOmrCapabilities` scheme, FPR, max range |
+| `darkfi_omr_capabilities` | Yes | `{}` | `GetOmrCapabilities`: enabled, scheme |
 | `darkfi_get_block` | Yes | `{ height }` | `GetBlock` + client `validate_compact_block` summary |
 | `darkfi_check_transaction` | Yes | `{ tx_hash }` | `GetTransaction` presence and byte length |
 | `darkfi_get_tree_state` | Yes | `{ height }` | `GetTreeState` + `state_root` BLAKE3 check |
@@ -171,7 +178,7 @@ It uses your agent account and the public testnet, so it is not part of CI. CI r
 
 | Tool | Capability Gate | Arguments | Purpose |
 |---|---|---|---|
-| `darkfi_wallet_sync_status` | Read-only | `{}` | Sync state, scanned height/blocks, chain tip, OMR availability |
+| `darkfi_wallet_sync_status` | Read-only | `{}` | Sync state, scanned height/blocks, chain tip, OMR availability, UnifOMR overflow height |
 | `darkfi_wallet_balance` | Read-only | `{}` | Confirmed DRK (atomic + decimal) and token balances |
 | `darkfi_wallet_addresses` | Read-only | `{}` | Primary deposit address and derived HD addresses |
 | `darkfi_wallet_new_address` | Key derive (wallet) | `{}` | Derive and store a new HD receiving address |

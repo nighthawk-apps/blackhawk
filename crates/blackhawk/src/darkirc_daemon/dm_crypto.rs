@@ -211,6 +211,8 @@ pub fn clear_dm_contacts() {
 }
 
 pub(super) struct PresentedPrivmsg {
+    /// Chat key of the contact, when the message went through the ratchet.
+    pub(super) peer: Option<[u8; 32]>,
     pub(super) channel: String,
     pub(super) nick: String,
     pub(super) msg: String,
@@ -316,6 +318,7 @@ pub(super) fn try_decrypt_privmsg(privmsg: &Privmsg) -> Option<PresentedPrivmsg>
             false => (final_msg, None, None),
         };
         return Some(PresentedPrivmsg {
+            peer: via_ratchet.then_some(contact.their_public),
             channel: name.clone(),
             nick: if outgoing && !self_nick.is_empty() {
                 self_nick
@@ -341,6 +344,7 @@ pub(super) fn present_privmsg(privmsg: Privmsg) -> Option<PresentedPrivmsg> {
             .unwrap_or_default();
         let is_outgoing = !self_nick.is_empty() && privmsg.nick == self_nick;
         return Some(PresentedPrivmsg {
+            peer: None,
             channel: privmsg.channel,
             nick: privmsg.nick,
             msg: privmsg.msg,
@@ -355,22 +359,35 @@ pub(super) fn present_privmsg(privmsg: Privmsg) -> Option<PresentedPrivmsg> {
 /// True when a DM to `channel` goes through the Double Ratchet, i.e. the
 /// contact is a Nighthawk peer and can acknowledge delivery.
 pub(super) fn dm_contact_uses_ratchet(channel: &str) -> bool {
+    dm_contact_ratchet_key(channel).is_some()
+}
+
+/// Chat key and registered name of a contact with a Double Ratchet.
+pub(super) fn dm_contact_ratchet_key(channel: &str) -> Option<([u8; 32], String)> {
     let trimmed = channel.trim();
     if trimmed.starts_with('#') {
-        return false;
+        return None;
     }
-    let Ok(contacts) = DM_CONTACTS.read() else {
-        return false;
-    };
-    let Some(contact) = contacts.get(trimmed).or_else(|| {
+    let contacts = DM_CONTACTS.read().ok()?;
+    let (name, contact) = contacts.get_key_value(trimmed).or_else(|| {
         contacts
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
-            .map(|(_, c)| c)
-    }) else {
-        return false;
+    })?;
+    contact.their_pq.as_ref()?;
+    Some((contact.their_public, name.clone()))
+}
+
+/// Names of all contacts with a Double Ratchet, by chat key.
+pub(super) fn ratchet_contacts() -> std::collections::BTreeMap<[u8; 32], String> {
+    let Ok(contacts) = DM_CONTACTS.read() else {
+        return Default::default();
     };
-    contact.their_pq.is_some()
+    contacts
+        .iter()
+        .filter(|(_, contact)| contact.their_pq.is_some())
+        .map(|(name, contact)| (contact.their_public, name.clone()))
+        .collect()
 }
 
 /// Encrypt channel, nick, and message for DMs exactly as upstream `try_encrypt`.
@@ -428,9 +445,9 @@ pub(super) fn try_encrypt_privmsg(privmsg: &mut Privmsg) -> Result<String, Strin
             )?;
         }
         *sess = next_sess;
-        // Our own acknowledgements are never shown, so they stay out of the
-        // bounded echo cache, where a burst of them would evict sent texts.
-        if !super::delivery::is_ack(&privmsg.msg) {
+        // Our own acknowledgements and clue keys are never shown, so they stay
+        // out of the bounded echo cache, where they would evict sent texts.
+        if !super::delivery::is_hidden(&privmsg.msg) {
             crate::ratchet::store_outgoing_echo(
                 &contact.my_secret,
                 &contact.their_public,

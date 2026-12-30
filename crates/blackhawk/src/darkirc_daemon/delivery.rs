@@ -54,9 +54,15 @@ pub(super) fn ack(id: &str) -> String {
     format!("{ACK_PREFIX}{id}")
 }
 
-/// True for an acknowledgement frame (`NHACK1:<id>`).
-pub(super) fn is_ack(plaintext: &str) -> bool {
-    matches!(parse(plaintext), Inner::Ack { .. })
+/// True for payloads that the sender's own chat never shows: acknowledgements
+/// (`NHACK1:<id>`) and clue keys.
+pub(super) fn is_hidden(plaintext: &str) -> bool {
+    use blackhawk_chat_frames::{frame_kind, FrameKind};
+    match parse(plaintext) {
+        Inner::Ack { .. } => true,
+        Inner::Text { text, .. } => frame_kind(text) == Some(FrameKind::ClueKey),
+        Inner::Plain(_) => false,
+    }
 }
 
 pub(super) fn new_message_id() -> String {
@@ -122,9 +128,11 @@ mod tests {
             }
         );
         assert_eq!(parse(&ack(&id)), Inner::Ack { id: &id });
-        assert!(is_ack(&ack(&id)));
-        assert!(!is_ack(&wrap(&id, "hi")));
-        assert!(!is_ack("NHACK1:0123"));
+        assert!(is_hidden(&ack(&id)));
+        assert!(is_hidden(&wrap(&id, "NHCLUE1:")));
+        assert!(!is_hidden(&wrap(&id, "NHPAY1:")));
+        assert!(!is_hidden(&wrap(&id, "hi")));
+        assert!(!is_hidden("NHACK1:0123"));
         assert_eq!(parse("NHMSG1:XYZ:hi"), Inner::Plain("NHMSG1:XYZ:hi"));
         assert_eq!(parse("NHACK1:0123"), Inner::Plain("NHACK1:0123"));
         assert_eq!(parse("hello"), Inner::Plain("hello"));

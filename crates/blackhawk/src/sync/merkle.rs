@@ -19,6 +19,11 @@ pub(crate) fn set_payment_meta_key(key: [u8; 32]) {
     }
 }
 
+/// Tests run in one process and the key is global, so they all install this one
+/// and never clear it.
+#[cfg(test)]
+pub(crate) const TEST_META_KEY: [u8; 32] = [0x5a; 32];
+
 /// Scrub the payment metadata encryption key on wallet close / drop.
 pub(crate) fn clear_payment_meta_key() {
     use zeroize::Zeroize;
@@ -30,17 +35,17 @@ pub(crate) fn clear_payment_meta_key() {
     }
 }
 
-pub(super) fn payment_meta_key() -> Option<[u8; 32]> {
+pub(crate) fn payment_meta_key() -> Option<[u8; 32]> {
     PAYMENT_META_KEY.read().ok().and_then(|g| *g)
 }
 
-pub(super) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let key = payment_meta_key()
         .ok_or_else(|| "payment metadata encryption key unavailable".to_string())?;
     crate::block_cache::wrap_cache_blob(&key, plaintext)
 }
 
-pub(super) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unwrap_payment_meta(data: &[u8]) -> Result<Vec<u8>, String> {
     let key = payment_meta_key()
         .ok_or_else(|| "payment metadata encryption key unavailable".to_string())?;
     crate::block_cache::unwrap_cache_blob(&key, data)
@@ -1048,10 +1053,10 @@ pub(super) fn install_nullifiers(
         .money_smt
         .clear()
         .map_err(|e| format!("Failed to clear the nullifier tree: {e}"))?;
-    let mut tree = super::omr::open_money_smt(drk)?;
+    let mut tree = super::open_money_smt(drk)?;
     drk.smt_insert(&mut tree, &nullifiers)
         .map_err(|e| format!("Failed to rebuild the nullifier tree: {e}"))?;
-    super::omr::commit_money_smt(&mut tree)
+    super::commit_money_smt(&mut tree)
 }
 
 /// Run `fetch(start, end, tip)` over `0..=height` in chunks and concatenate.

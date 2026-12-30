@@ -5,7 +5,7 @@ pub(super) struct TrialBatch {
     reached: Option<u32>,
     /// Block hashes the download named, also below the start of this batch.
     named: std::collections::BTreeMap<u32, [u8; 32]>,
-    window: PreparedOmrWindow,
+    window: PreparedWindow,
 }
 
 /// Validate `CompactOutputBody` header consistency, group rows into blocks,
@@ -73,37 +73,24 @@ pub(super) async fn prepare_trial_batch(
         .collect();
     let (dao_calls, func_events) =
         contract_records_for_range(client, padded_start, padded_end).await?;
-    let precomputed_hits = if !wallet_secrets.is_empty() {
-        Some(precompute_window_note_hits(
-            wallet_secrets,
-            &blocks_for_window,
-            start,
-            scan_end,
-            0,
-            true,
-            &std::collections::HashSet::new(),
-        ))
-    } else {
-        None
-    };
+    let hits = window_note_hits(wallet_secrets, &blocks_for_window, start, scan_end);
     Ok(TrialBatch {
         reached,
         named,
-        window: PreparedOmrWindow {
+        window: PreparedWindow {
             scan_start: start,
             scan_end,
-            matching_heights: Vec::new(),
             commitment_updates,
             nullifier_updates: nullifier_updates
                 .into_iter()
                 .filter(|(height, _)| reached.is_some_and(|end_h| *height <= end_h))
                 .collect(),
+            anchors: block_hashes(&blocks_for_window),
             blocks: blocks_for_window,
-            birthday: 0,
-            trial_decrypt_all: true,
+            append_tree: false,
             dao_calls,
             func_events,
-            precomputed_hits,
+            hits,
         },
     })
 }
@@ -201,7 +188,7 @@ pub(super) async fn trial_decrypt_range(
         let next_start = batch_end.saturating_add(1);
         let apply_fut = async {
             let wallet = drk.write().await;
-            apply_omr_sparse_window(&wallet, &prepared.window).await?;
+            apply_window(&wallet, &prepared.window).await?;
             accept_window(&wallet, sync_engine, &prepared.window)?;
             Ok::<(), String>(())
         };
@@ -230,7 +217,7 @@ pub(super) async fn trial_decrypt_range(
     })
 }
 
-/// The keys trial decryption tries: those of the wallet, and those of the addresses it may have had
+/// The keys a scan tries: those of the wallet, and those of the addresses it may have had
 /// before it was restored.
 pub(super) async fn trial_secrets(
     drk: &drk::Drk,
@@ -238,6 +225,9 @@ pub(super) async fn trial_secrets(
     let mut secrets = all_money_note_secrets(drk).await?;
     let ahead = crate::bootstrap::hd_secrets_ahead(drk).await?;
     secrets.extend(ahead.into_iter().map(|(_, secret)| secret));
+    if secrets.is_empty() {
+        return Err("the wallet has no key to decrypt payments with".into());
+    }
     Ok(secrets)
 }
 
@@ -245,34 +235,22 @@ pub(super) async fn trial_secrets(
 /// read the window again, because it may pay one further on as well.
 pub(super) async fn adopt_paid_addresses(
     drk: &drk::Drk,
-    window: &mut PreparedOmrWindow,
+    window: &mut PreparedWindow,
     secrets: &mut Vec<darkfi_sdk::crypto::SecretKey>,
 ) -> Result<(), String> {
-    while let Some(hits) = window
-        .precomputed_hits
-        .as_ref()
-        .filter(|hits| !hits.is_empty())
-    {
+    while !window.hits.is_empty() {
         let ahead = crate::bootstrap::hd_secrets_ahead(drk).await?;
         let paid = ahead
             .iter()
             .rev()
-            .find(|(_, secret)| hits.values().any(|(_, hit)| hit == secret));
+            .find(|(_, secret)| window.hits.values().any(|(_, hit)| hit == secret));
         let Some((index, _)) = paid else {
             break;
         };
         tracing::info!(target: "wallet-sync", "found a payment to an address made before the restore");
         crate::bootstrap::adopt_hd_keys_through(drk, *index).await?;
         *secrets = trial_secrets(drk).await?;
-        window.precomputed_hits = Some(precompute_window_note_hits(
-            secrets,
-            &window.blocks,
-            window.scan_start,
-            window.scan_end,
-            0,
-            true,
-            &std::collections::HashSet::new(),
-        ));
+        window.hits = window_note_hits(secrets, &window.blocks, window.scan_start, window.scan_end);
     }
     Ok(())
 }
@@ -296,23 +274,14 @@ pub(crate) fn trial_decrypt_window_bounds(
     (td_start, window_end)
 }
 
-/// Trial decrypt a range of compact blocks from the lightwalletd.
-///
-/// This is the fallback path for when:
-/// - The OMR digest is empty but we suspect non-OMR transactions exist
-/// - The OMR detection failed and we need to scan the range manually
-/// - The user's seed is shared with a non-OMR wallet (e.g. `drk` CLI)
-///
-/// Downloads compact blocks in batches, caches them locally, and runs
-/// trial decryption over each block's encrypted notes.
+/// Trial decryption, the default: download every output in padded ranges and
+/// try the wallet's keys on each of them. The server sees which ranges are
+/// read, not which notes decrypt.
 pub(super) async fn try_trial_decryption_sync(
     drk: &DrkPtr,
     sync_engine: &SyncEngine,
     client: &crate::lightwallet_client::LightwalletClient,
 ) -> Result<(), String> {
-    if sync_engine.strict_omr_only() {
-        return Err("strict_omr_only refuses trial decryption".into());
-    }
     let ((scanned, went_back), birthday) = {
         let wallet = drk.write().await;
         let resumed = resume_trial_scan(&wallet)?;

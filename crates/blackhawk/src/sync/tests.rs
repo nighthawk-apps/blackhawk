@@ -1,51 +1,19 @@
 use super::*;
 
 #[test]
-fn clue_registration_id_binds_server_and_keys() {
-    let a = clue_registration_id("tcp://a", 1, &[1; 32], b"pk");
-    assert_ne!(a, clue_registration_id("tcp://b", 1, &[1; 32], b"pk"));
-    assert_ne!(a, clue_registration_id("tcp://a", 0, &[1; 32], b"pk"));
-    assert_ne!(a, clue_registration_id("tcp://a", 1, &[2; 32], b"pk"));
-    assert_ne!(a, clue_registration_id("tcp://a", 1, &[1; 32], b"pk2"));
-}
-
-#[test]
-fn strict_omr_rejects_disabled_or_unsupported_scheme_even_when_scan_start_exceeds_tip() {
+fn only_a_server_with_this_very_scheme_is_used() {
     use crate::lightwallet_client::OmrServerCapabilities;
-    let disabled = OmrServerCapabilities {
-        enabled: false,
-        scheme: blackhawk_unifomr::UNIFOMR_SCHEME_NAME.to_string(),
-        false_positive_rate: 0.0,
-        max_range_per_request: 10_000,
+    let check = |enabled: bool, scheme: &str| {
+        unifomr_v4::validate_omr_capabilities(&OmrServerCapabilities {
+            enabled,
+            scheme: scheme.to_string(),
+        })
     };
-    assert!(omr::check_omr_capabilities_for_sync(&disabled, 100, 50)
-        .unwrap_err()
-        .contains("disabled"));
-
-    let unsupported = OmrServerCapabilities {
-        enabled: true,
-        scheme: "legacy-omr-v1".to_string(),
-        false_positive_rate: 0.0,
-        max_range_per_request: 10_000,
-    };
-    assert!(omr::check_omr_capabilities_for_sync(&unsupported, 100, 50)
-        .unwrap_err()
-        .contains("Unsupported OMR scheme"));
-
-    let valid = OmrServerCapabilities {
-        enabled: true,
-        scheme: blackhawk_unifomr::UNIFOMR_SCHEME_NAME.to_string(),
-        false_positive_rate: 0.0,
-        max_range_per_request: 10_000,
-    };
-    assert_eq!(
-        omr::check_omr_capabilities_for_sync(&valid, 100, 50),
-        Ok(false)
-    );
-    assert_eq!(
-        omr::check_omr_capabilities_for_sync(&valid, 50, 100),
-        Ok(true)
-    );
+    assert_eq!(check(true, "unifomr-v4"), Ok(()));
+    assert!(check(false, "unifomr-v4").is_err());
+    assert!(check(true, "").is_err());
+    let err = check(true, "unifomr-v2").unwrap_err();
+    assert!(err.contains("unifomr-v2"), "{err}");
 }
 
 #[test]
@@ -331,29 +299,6 @@ fn remove_scanned_blocks_above_rewinds_last() {
 }
 
 #[test]
-fn clamp_omr_truncated_tip_errors_below_scan_start() {
-    let err = clamp_omr_truncated_tip(100, 200, Some(50)).unwrap_err();
-    assert!(err.contains("truncated below scan cursor"));
-}
-
-#[test]
-fn clamp_omr_truncated_tip_no_progress_on_empty_slots() {
-    assert_eq!(clamp_omr_truncated_tip(100, 200, None).unwrap(), None);
-}
-
-#[test]
-fn clamp_omr_truncated_tip_clamps_within_window() {
-    assert_eq!(
-        clamp_omr_truncated_tip(100, 200, Some(150)).unwrap(),
-        Some(150)
-    );
-    assert_eq!(
-        clamp_omr_truncated_tip(100, 200, Some(200)).unwrap(),
-        Some(200)
-    );
-}
-
-#[test]
 fn test_redact_sync_error_strips_ipv6_onion_and_proxy_schemes() {
     let input =
         "fail socks5://127.0.0.1:9050/abc.onion:9601 grpc://[2001:db8::1]:9067 wss://lw.example";
@@ -432,7 +377,7 @@ fn route_gate_honors_session_direct_override() {
 }
 
 #[test]
-fn record_window_accepted_block_records_all_valid_blocks_in_height_order() {
+fn a_full_window_remembers_all_its_blocks_in_height_order() {
     let engine = SyncEngine::new("http://127.0.0.1:9067".into());
     let h10 = vec![0xAAu8; 32];
     let h11 = vec![0xBBu8; 32];
@@ -460,7 +405,9 @@ fn record_window_accepted_block_records_all_valid_blocks_in_height_order() {
             txs: vec![],
         },
     ];
-    record_window_accepted_block(&engine, &blocks);
+    for (height, hash) in block_hashes(&blocks) {
+        engine.record_accepted_block(height, &hash);
+    }
     let history = engine.recent_accepted_blocks();
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], (10, [0xAAu8; 32]));
@@ -518,20 +465,19 @@ fn trial_window_does_not_append_or_mark_tree_spendable() {
         assert_eq!(merkle_tree_height(&drk), Some(0));
 
         // Run a trial-decrypt window over 1..=2 with commitments.
-        let window = omr::PreparedOmrWindow {
+        let window = PreparedWindow {
             scan_start: 1,
             scan_end: 2,
-            matching_heights: Vec::new(),
             commitment_updates: vec![(1, vec![c1]), (2, vec![c2])],
             nullifier_updates: Vec::new(),
             blocks: Vec::new(),
-            birthday: 0,
-            trial_decrypt_all: true,
+            append_tree: false,
             dao_calls: Vec::new(),
             func_events: Vec::new(),
-            precomputed_hits: Some(std::collections::HashMap::new()),
+            hits: Default::default(),
+            anchors: Vec::new(),
         };
-        omr::apply_omr_sparse_window(&drk, &window).await.unwrap();
+        apply_window(&drk, &window).await.unwrap();
 
         // Trial decryption must not mutate the Money tree or stamp merkle_tree_height.
         assert_eq!(
@@ -588,139 +534,25 @@ fn publish_scan_status_synced_when_scanned_reaches_tip_without_merkle_from_genes
         engine.set_chain_tip(500);
         engine.set_scanned_height(500);
         engine.set_status(LightSyncStatus::Syncing);
-        omr::publish_scan_status(&engine, &drk);
+        publish_scan_status(&engine);
         assert_eq!(engine.status(), LightSyncStatus::Synced);
 
-        // Keep Degraded when already Degraded at tip.
-        engine.set_status(LightSyncStatus::Degraded);
-        omr::publish_scan_status(&engine, &drk);
-        assert_eq!(engine.status(), LightSyncStatus::Degraded);
+        // A stopped UnifOMR sync stays an error, at the tip or behind it.
+        engine.set_unifomr_v4_enabled(true);
+        engine.set_omr_overflow(Some(501));
+        for scanned in [500, 250] {
+            engine.set_scanned_height(scanned);
+            publish_scan_status(&engine);
+            assert_eq!(engine.status(), LightSyncStatus::Error);
+        }
+        engine.set_unifomr_v4_enabled(false);
 
-        // Keep Error when in Error state (at tip or behind tip).
-        engine.set_status(LightSyncStatus::Error);
-        omr::publish_scan_status(&engine, &drk);
-        assert_eq!(engine.status(), LightSyncStatus::Error);
-
-        engine.set_scanned_height(250);
-        omr::publish_scan_status(&engine, &drk);
-        assert_eq!(engine.status(), LightSyncStatus::Error);
-
-        // Behind tip when not Error transitions to Scanning.
+        // Behind the tip the status goes to Scanning.
         engine.set_status(LightSyncStatus::Syncing);
-        omr::publish_scan_status(&engine, &drk);
+        publish_scan_status(&engine);
         assert_eq!(engine.status(), LightSyncStatus::Scanning);
     });
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn strict_load_window_blocks_never_falls_back_to_compact_output_bodies() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    smol::block_on(async {
-        // 1. Strict mode with non-empty matches: PIR failure must return Err and never fetch bodies.
-        let bodies_calls = AtomicUsize::new(0);
-        let dummy_calls = AtomicUsize::new(0);
-        let res = omr::load_window_blocks_with(
-            &[42],
-            true,
-            false,
-            || async { Err("FetchPirBatch RPC failed".to_string()) },
-            || async {
-                dummy_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            || async {
-                bodies_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-        )
-        .await;
-        assert!(res.is_err());
-        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(dummy_calls.load(Ordering::SeqCst), 0);
-
-        // Recording the failure in SyncEngine increments OMR failure state.
-        let engine = SyncEngine::new_strict("http://127.0.0.1:9067".into());
-        assert_eq!(engine.snapshot().omr_failure_count, 0);
-        assert!(!engine.record_omr_failure());
-        assert_eq!(engine.snapshot().omr_failure_count, 1);
-
-        // 2. Strict mode with use_pir=false must also refuse compact output bodies.
-        let bodies_calls = AtomicUsize::new(0);
-        let res = omr::load_window_blocks_with(
-            &[42],
-            false,
-            false,
-            || async { Ok(Vec::new()) },
-            || async { Ok(()) },
-            || async {
-                bodies_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-        )
-        .await;
-        assert!(res.is_err());
-        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
-
-        // 3. Strict mode with empty matches still issues dummy PIR and never fetches bodies.
-        let bodies_calls = AtomicUsize::new(0);
-        let dummy_calls = AtomicUsize::new(0);
-        let blocks = omr::load_window_blocks_with(
-            &[],
-            true,
-            false,
-            || async { Err("unexpected non-empty pir".to_string()) },
-            || async {
-                dummy_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            || async {
-                bodies_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-        )
-        .await
-        .unwrap();
-        assert!(blocks.is_empty());
-        assert_eq!(dummy_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
-
-        // Dummy PIR failure in strict mode returns Err without falling back to bodies.
-        let bodies_calls = AtomicUsize::new(0);
-        let res = omr::load_window_blocks_with(
-            &[],
-            true,
-            false,
-            || async { Ok(Vec::new()) },
-            || async { Err("dummy PIR failed".to_string()) },
-            || async {
-                bodies_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-        )
-        .await;
-        assert!(res.is_err());
-        assert_eq!(bodies_calls.load(Ordering::SeqCst), 0);
-
-        // 4. Non-strict (trial_decrypt_all=true) fetches compact output bodies directly.
-        let bodies_calls = AtomicUsize::new(0);
-        let blocks = omr::load_window_blocks_with(
-            &[],
-            true,
-            true,
-            || async { Err("should not call pir".to_string()) },
-            || async { Err("should not call dummy pir".to_string()) },
-            || async {
-                bodies_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-        )
-        .await
-        .unwrap();
-        assert!(blocks.is_empty());
-        assert_eq!(bodies_calls.load(Ordering::SeqCst), 1);
-    });
 }
 
 #[test]
@@ -943,28 +775,6 @@ fn remember_own_output_clears_merkle_spendable_flags() {
 }
 
 #[test]
-fn next_clue_registration_version_upgrades_on_conflict_and_stale() {
-    assert_eq!(
-        omr::next_clue_registration_version(
-            1,
-            "RegisterCluePublicKey RPC: status: InvalidArgument, message: \"Failed to store clue pk: clue public key already registered at this key_version\""
-        ),
-        Some(2)
-    );
-    assert_eq!(
-        omr::next_clue_registration_version(
-            1,
-            "RegisterCluePublicKey RPC: status: InvalidArgument, message: \"Failed to store clue pk: stale clue registration: key_version 1 < registered 3\""
-        ),
-        Some(3)
-    );
-    assert_eq!(
-        omr::next_clue_registration_version(1, "transport unavailable"),
-        None
-    );
-}
-
-#[test]
 fn clear_spendable_merkle_flags_forces_next_spend_rebuild() {
     let dir = std::env::temp_dir().join(format!(
         "blackhawk-clear-merkle-flags-{}",
@@ -1012,215 +822,6 @@ fn clear_spendable_merkle_flags_forces_next_spend_rebuild() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn select_omr_client_secrets_dedups_hd_and_keeps_external_and_dao_secrets() {
-    use darkfi_sdk::crypto::Keypair;
-    use rand::rngs::OsRng;
-
-    let default_sk = Keypair::random(&mut OsRng).secret;
-    let hd1 = Keypair::random(&mut OsRng).secret;
-    let hd2 = Keypair::random(&mut OsRng).secret;
-    let external = Keypair::random(&mut OsRng).secret;
-    let dao_notes = Keypair::random(&mut OsRng).secret;
-
-    let wallet_secrets = vec![default_sk, hd1, hd2, external, dao_notes, external];
-    let hd_secrets = vec![hd1, hd2];
-
-    let selected = omr::select_omr_client_secrets(&default_sk, &wallet_secrets, &hd_secrets);
-    assert_eq!(selected.len(), 3);
-    assert_eq!(*selected[0], default_sk.inner().to_repr());
-    assert_eq!(*selected[1], external.inner().to_repr());
-    assert_eq!(*selected[2], dao_notes.inner().to_repr());
-
-    assert_eq!(
-        *omr::clue_secret_for_address(&default_sk, &default_sk, &hd_secrets),
-        default_sk.inner().to_repr()
-    );
-    assert_eq!(
-        *omr::clue_secret_for_address(&default_sk, &hd1, &hd_secrets),
-        default_sk.inner().to_repr()
-    );
-    assert_eq!(
-        *omr::clue_secret_for_address(&default_sk, &external, &hd_secrets),
-        external.inner().to_repr()
-    );
-}
-
-#[test]
-fn decrypt_unif_omr_heights_unions_multi_secret_framed_digest() {
-    use blackhawk_unifomr::{
-        build_omr_clue_from_pk, clue_keypair_for_address, flatten_messages, pack_slot_heights,
-        unpack_slot_heights, ClueNote, UnifOmrClient, UnifOmrDetector,
-    };
-
-    let wallet_a = [0x41u8; 32];
-    let wallet_b = [0x42u8; 32];
-    let client_a = UnifOmrClient::from_wallet(&wallet_a, 0x01).unwrap();
-    let client_b = UnifOmrClient::from_wallet(&wallet_b, 0x01).unwrap();
-
-    let (_, pk_a) = clue_keypair_for_address(&wallet_a, 0x01, &[0x01; 32]).unwrap();
-    let (_, pk_b) = clue_keypair_for_address(&wallet_b, 0x01, &[0x02; 32]).unwrap();
-
-    let notes = vec![
-        (
-            12u32,
-            vec![ClueNote {
-                omr_clue: build_omr_clue_from_pk(&pk_a),
-            }],
-        ),
-        (
-            44u32,
-            vec![ClueNote {
-                omr_clue: build_omr_clue_from_pk(&pk_b),
-            }],
-        ),
-    ];
-
-    let detector = UnifOmrDetector::new(0x01).unwrap();
-    let (messages, slot_heights) = flatten_messages(&notes);
-    let slot_bytes = pack_slot_heights(&slot_heights);
-    let unpacked = unpack_slot_heights(&slot_bytes).unwrap();
-
-    let det_a = client_a.build_detection_key(0x01).unwrap();
-    let det_b = client_b.build_detection_key(0x01).unwrap();
-    let digest_a = detector.encode_messages(&det_a, &messages).unwrap();
-    let digest_b = detector.encode_messages(&det_b, &messages).unwrap();
-
-    let mut framed = Vec::new();
-    framed.extend_from_slice(&(digest_a.len() as u32).to_le_bytes());
-    framed.extend_from_slice(&digest_a);
-    framed.extend_from_slice(&(digest_b.len() as u32).to_le_bytes());
-    framed.extend_from_slice(&digest_b);
-
-    let union = omr::decrypt_unif_omr_heights(&[client_a, client_b], &framed, &unpacked).unwrap();
-    assert_eq!(union, vec![12, 44]);
-}
-
-fn digest_window(slot_heights: &[u32], complete: bool, end_hash: Option<[u8; 32]>) -> DigestWindow {
-    DigestWindow {
-        slot_heights: slot_heights.to_vec(),
-        complete,
-        end_hash,
-    }
-}
-
-#[test]
-fn digest_with_messages_must_carry_window_end_hash() {
-    let packed: Vec<u8> = [100u32, 100, 103]
-        .iter()
-        .flat_map(|h| h.to_le_bytes())
-        .collect();
-    let digest = |slot_heights: Vec<u8>, window_end_hash| crate::lightwallet_client::OmrDigest {
-        encrypted_digest: Vec::new(),
-        slot_heights,
-        complete: true,
-        window_end_hash,
-    };
-
-    let err = DigestWindow::from_digest(&digest(packed.clone(), None), 100, 110).unwrap_err();
-    assert!(err.contains("no window_end_hash"), "{err}");
-
-    let bound = DigestWindow::from_digest(&digest(packed, Some([1; 32])), 100, 110).unwrap();
-    assert_eq!(bound.end_hash, Some([1; 32]));
-
-    // An empty window has nothing for Round 2 to bind.
-    let empty = DigestWindow::from_digest(&digest(Vec::new(), None), 100, 110).unwrap();
-    assert_eq!(empty.end_hash, None);
-}
-
-#[test]
-fn multi_key_digests_must_share_one_window() {
-    let base = digest_window(&[100, 100, 103], true, Some([1; 32]));
-    let mut seen = None;
-    merge_digest_window(&mut seen, base.clone(), 0).unwrap();
-    merge_digest_window(&mut seen, base.clone(), 1).unwrap();
-    assert_eq!(seen.as_ref(), Some(&base));
-
-    for (field, other) in [
-        (
-            "slot_heights",
-            digest_window(&[100, 103], true, Some([1; 32])),
-        ),
-        (
-            "complete",
-            digest_window(&[100, 100, 103], false, Some([1; 32])),
-        ),
-        (
-            "window_end_hash",
-            digest_window(&[100, 100, 103], true, Some([2; 32])),
-        ),
-        (
-            "window_end_hash",
-            digest_window(&[100, 100, 103], true, None),
-        ),
-    ] {
-        let err = merge_digest_window(&mut seen, other, 2).unwrap_err();
-        assert!(
-            err.contains(&format!("key 2 disagrees with key 0 on {field}")),
-            "{err}"
-        );
-        // The first key's window is kept, never overwritten.
-        assert_eq!(seen.as_ref(), Some(&base));
-    }
-}
-
-#[test]
-fn window_matches_keep_scan_range_slots() {
-    use std::collections::BTreeSet;
-    // Padded window [96, 111], scan range [100, 110].
-    let window = digest_window(&[97, 100, 100, 104, 110, 111], true, None);
-    let matched: BTreeSet<usize> = [0, 1, 2, 3, 5].into_iter().collect();
-    let got = select_window_matches(&window, &matched, 100, 110)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        got,
-        WindowMatches {
-            scan_end: 110,
-            slots: vec![1, 2, 3],
-            heights: vec![100, 104],
-        }
-    );
-
-    let bad: BTreeSet<usize> = [6].into_iter().collect();
-    let err = select_window_matches(&window, &bad, 100, 110).unwrap_err();
-    assert!(err.contains("slot 6 of 6"), "{err}");
-}
-
-#[test]
-fn truncated_window_never_advances_past_covered_height() {
-    use std::collections::BTreeSet;
-    let matched: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
-
-    // Truncated after height 104: scan end clamps there.
-    let window = digest_window(&[100, 102, 104], false, None);
-    let got = select_window_matches(&window, &matched, 100, 110)
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.scan_end, 104);
-    assert_eq!(got.heights, vec![100, 102, 104]);
-
-    // Truncated with nothing covered: no progress.
-    let empty = digest_window(&[], false, None);
-    assert_eq!(
-        select_window_matches(&empty, &BTreeSet::new(), 100, 110).unwrap(),
-        None
-    );
-
-    // Truncated inside the padding below the cursor: refuse the window.
-    let below = digest_window(&[96, 98], false, None);
-    let err = select_window_matches(&below, &matched, 100, 110).unwrap_err();
-    assert!(err.contains("truncated below scan cursor"), "{err}");
-
-    // A complete digest covers the whole scan range even with no clues.
-    let none = digest_window(&[], true, None);
-    let got = select_window_matches(&none, &BTreeSet::new(), 100, 110)
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.scan_end, 110);
-    assert!(got.slots.is_empty());
-}
-
 fn make_omr_block(
     height: u32,
     hash: [u8; 32],
@@ -1266,19 +867,19 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let mut bad_extra = make_omr_block(101, [0x11; 32], h100, tx2, coin2, note.clone(), 6);
     bad_extra.hash = vec![0x11; 16];
-    let err = omr::merge_compact_blocks(&mut base, vec![bad_extra], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![bad_extra], None).unwrap_err();
     assert!(err.contains("hash is 16 bytes"), "{err}");
 
     // 2. Conflicting hash at same height rejected.
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let conflict_hash = make_omr_block(100, [0xFF; 32], h99, tx2, coin2, note.clone(), 6);
-    let err = omr::merge_compact_blocks(&mut base, vec![conflict_hash], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![conflict_hash], None).unwrap_err();
     assert!(err.contains("Conflicting block hash"), "{err}");
 
     // 3. Conflicting prev_hash at same height rejected.
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let conflict_prev = make_omr_block(100, h100, [0xEE; 32], tx2, coin2, note.clone(), 6);
-    let err = omr::merge_compact_blocks(&mut base, vec![conflict_prev], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![conflict_prev], None).unwrap_err();
     assert!(err.contains("Conflicting block prev_hash"), "{err}");
 
     // 4a. Identical clued token mint present in BOTH PIR and `extra` deduplicates cleanly to 1 output.
@@ -1293,7 +894,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
         mint_code,
     )];
     let identical_extra = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
-    omr::merge_compact_blocks(&mut base, vec![identical_extra], None).unwrap();
+    merge_compact_blocks(&mut base, vec![identical_extra], None).unwrap();
     assert_eq!(base.len(), 1);
     assert_eq!(base[0].txs.len(), 1);
     assert_eq!(base[0].txs[0].outputs.len(), 1);
@@ -1321,7 +922,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
             omr_metadata_enc: Vec::new(),
             func_code: mint_code,
         });
-    omr::merge_compact_blocks(&mut base, vec![mixed_extra], None).unwrap();
+    merge_compact_blocks(&mut base, vec![mixed_extra], None).unwrap();
     assert_eq!(base.len(), 1);
     assert_eq!(base[0].txs.len(), 1);
     assert_eq!(base[0].txs[0].outputs.len(), 2);
@@ -1329,7 +930,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
     // 4b. Matching (height, tx_hash, coin) with conflicting func_code or encrypted_note rejected.
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let conflict_func = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
-    let err = omr::merge_compact_blocks(&mut base, vec![conflict_func], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![conflict_func], None).unwrap_err();
     assert!(err.contains("Duplicate coin"), "{err}");
 
     let mut base = vec![make_omr_block(
@@ -1342,7 +943,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
         mint_code,
     )];
     let conflict_note = make_omr_block(100, h100, h99, tx1, coin1, vec![0x99u8; 64], mint_code);
-    let err = omr::merge_compact_blocks(&mut base, vec![conflict_note], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![conflict_note], None).unwrap_err();
     assert!(err.contains("Duplicate coin"), "{err}");
 
     // Matching coin in a different transaction rejected even if payload matches.
@@ -1356,7 +957,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
         mint_code,
     )];
     let dup_other_tx = make_omr_block(100, h100, h99, tx2, coin1, note.clone(), mint_code);
-    let err = omr::merge_compact_blocks(&mut base, vec![dup_other_tx], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![dup_other_tx], None).unwrap_err();
     assert!(err.contains("Duplicate coin"), "{err}");
 
     // 4c. Intra-source duplicate within `extra` rejected (both with and without PIR overlap).
@@ -1364,7 +965,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
     let mut dup_in_extra = make_omr_block(100, h100, h99, tx1, coin1, note.clone(), mint_code);
     let repeated = dup_in_extra.txs[0].outputs[0].clone();
     dup_in_extra.txs[0].outputs.push(repeated);
-    let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra.clone()], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![dup_in_extra.clone()], None).unwrap_err();
     assert!(err.contains("Duplicate coin"), "{err}");
 
     let mut base = vec![make_omr_block(
@@ -1376,7 +977,7 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
         note.clone(),
         mint_code,
     )];
-    let err = omr::merge_compact_blocks(&mut base, vec![dup_in_extra], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![dup_in_extra], None).unwrap_err();
     assert!(err.contains("Duplicate coin"), "{err}");
 
     // Intra-source duplicate within PIR (`base`) rejected.
@@ -1384,19 +985,19 @@ fn merge_compact_blocks_rejects_malformed_conflicts_and_duplicate_coins() {
     let repeated = dup_in_base.txs[0].outputs[0].clone();
     dup_in_base.txs[0].outputs.push(repeated);
     let mut base = vec![dup_in_base];
-    let err = omr::merge_compact_blocks(&mut base, Vec::new(), None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, Vec::new(), None).unwrap_err();
     assert!(err.contains("Duplicate coin in compact block"), "{err}");
 
     // 5. Broken adjacent chaining across merged blocks rejected.
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let broken_chain = make_omr_block(101, [0x11; 32], [0xBB; 32], tx2, coin2, note.clone(), 6);
-    let err = omr::merge_compact_blocks(&mut base, vec![broken_chain], None).unwrap_err();
+    let err = merge_compact_blocks(&mut base, vec![broken_chain], None).unwrap_err();
     assert!(err.contains("parent-hash chaining"), "{err}");
 
     // 6. Valid distinct coin at same height merges cleanly.
     let mut base = vec![make_omr_block(100, h100, h99, tx1, coin1, note.clone(), 3)];
     let ok_extra = make_omr_block(100, h100, h99, tx2, coin2, note, 6);
-    omr::merge_compact_blocks(&mut base, vec![ok_extra], None).unwrap();
+    merge_compact_blocks(&mut base, vec![ok_extra], None).unwrap();
     assert_eq!(base.len(), 1);
     assert_eq!(base[0].txs.len(), 2);
 }
@@ -1440,33 +1041,6 @@ fn trial_decrypt_paths_reject_conflicting_compact_output_body_headers() {
     assert!(err.contains("Conflicting block header metadata"), "{err}");
     let err = trial::trial_blocks_from_bodies(conflicting_prev.clone(), 100, 100).unwrap_err();
     assert!(err.contains("Conflicting block header metadata"), "{err}");
-
-    // OMR non-strict `load_window_blocks_with(..., trial_decrypt_all=true)` rejects both conflicts.
-    smol::block_on(async {
-        let err = omr::load_window_blocks_with(
-            &[],
-            true,
-            true,
-            || async { Err("should not call pir".into()) },
-            || async { Err("should not call dummy pir".into()) },
-            || async { Ok(conflicting_hash) },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Conflicting block header metadata"), "{err}");
-
-        let err = omr::load_window_blocks_with(
-            &[],
-            true,
-            true,
-            || async { Err("should not call pir".into()) },
-            || async { Err("should not call dummy pir".into()) },
-            || async { Ok(conflicting_prev) },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Conflicting block header metadata"), "{err}");
-    });
 }
 
 #[test]
@@ -1486,7 +1060,7 @@ fn merge_compact_blocks_verifies_window_end_hash() {
         note.clone(),
         crate::note_batch::MONEY_FUNC_TOKEN_MINT,
     )];
-    let err = omr::merge_compact_blocks(&mut blocks, extra, Some((110, h110))).unwrap_err();
+    let err = merge_compact_blocks(&mut blocks, extra, Some((110, h110))).unwrap_err();
     assert!(err.contains("window_end_hash"), "{err}");
 
     let mut blocks = Vec::new();
@@ -1499,12 +1073,12 @@ fn merge_compact_blocks_verifies_window_end_hash() {
         note,
         crate::note_batch::MONEY_FUNC_TOKEN_MINT,
     )];
-    omr::merge_compact_blocks(&mut blocks, extra_ok, Some((110, h110))).unwrap();
+    merge_compact_blocks(&mut blocks, extra_ok, Some((110, h110))).unwrap();
     assert_eq!(blocks.len(), 1);
 }
 
 #[test]
-fn precompute_omr_window_hits_includes_extra_mint_heights_when_matching_empty() {
+fn the_notes_of_a_window_are_opened_once_inside_the_scan_range() {
     use darkfi_money_contract::client::MoneyNote;
     use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID};
     use darkfi_sdk::crypto::{note::AeadEncryptedNote, BaseBlind, FuncId, Keypair, ScalarBlind};
@@ -1546,21 +1120,18 @@ fn precompute_omr_window_hits_includes_extra_mint_heights_when_matching_empty() 
         crate::note_batch::MONEY_FUNC_TOKEN_MINT,
     )];
 
-    // Strict OMR (trial_decrypt_all=false) with EMPTY matching_heights, but
-    // extra_heights=[105] must still precompute and decrypt the token-mint note.
-    let hits =
-        omr::precompute_omr_window_hits(&[kp.secret], &blocks, 100, 110, 100, false, &[], &[105])
-            .expect(
-            "extra token-mint heights must trigger precompute even when matching_heights is empty",
-        );
+    let hits = window_note_hits(&[kp.secret], &blocks, 100, 110);
     let (decrypted, _) = hits
         .get(coin_bytes.as_slice())
-        .expect("token-mint note must be present in precomputed hits");
+        .expect("the note opens with the wallet's key");
     assert_eq!(decrypted.value, 777_000);
+    // The padding around the scan range belongs to other cycles.
+    assert!(window_note_hits(&[kp.secret], &blocks, 106, 110).is_empty());
+    assert!(window_note_hits(&[kp.secret], &blocks, 100, 104).is_empty());
 }
 
 /// Runs `check` on a new empty wallet in its own directory.
-pub(super) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
+pub(crate) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
     let dir = std::env::temp_dir().join(format!(
         "nh-{name}-{}-{}",
         std::process::id(),
@@ -1591,32 +1162,31 @@ pub(super) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &st
 }
 
 /// A window of heights as each sync path prepares it.
-fn scan_window(
+async fn scan_window(
+    drk: &drk::Drk,
     heights: std::ops::RangeInclusive<u32>,
-    trial_decrypt_all: bool,
+    trial: bool,
     blocks: Vec<crate::lightwallet_client::LightCompactBlock>,
-) -> omr::PreparedOmrWindow {
+) -> PreparedWindow {
     let commitment_updates = blocks
         .iter()
         .map(|b| (b.height, vec![b.txs[0].outputs[0].coin.clone()]))
         .collect();
-    omr::PreparedOmrWindow {
+    // UnifOMR never downloads a block that its digest did not point to.
+    let blocks = if trial { blocks } else { Vec::new() };
+    let secrets = all_money_note_secrets(drk).await.unwrap();
+    let hits = window_note_hits(&secrets, &blocks, *heights.start(), *heights.end());
+    PreparedWindow {
         scan_start: *heights.start(),
         scan_end: *heights.end(),
-        matching_heights: Vec::new(),
         commitment_updates,
         nullifier_updates: Vec::new(),
-        // UnifOMR never downloads a block that its digest did not point to.
-        blocks: if trial_decrypt_all {
-            blocks
-        } else {
-            Vec::new()
-        },
-        birthday: 0,
-        trial_decrypt_all,
+        blocks,
+        append_tree: !trial,
         dao_calls: Vec::new(),
         func_events: Vec::new(),
-        precomputed_hits: None,
+        hits,
+        anchors: Vec::new(),
     }
 }
 
@@ -1637,9 +1207,9 @@ fn a_bad_list_of_coins_stops_the_scan() {
             (vec![coin(2)[..31].to_vec(), coin(3)], "got 31"),
             (vec![coin(2), coin(3), coin(2)], "Duplicate"),
         ] {
-            let mut window = scan_window(1..=1, false, Vec::new());
+            let mut window = scan_window(&drk, 1..=1, false, Vec::new()).await;
             window.commitment_updates = vec![(1, coins.clone())];
-            let err = apply_omr_sparse_window(&drk, &window).await.unwrap_err();
+            let err = apply_window(&drk, &window).await.unwrap_err();
             assert!(err.contains(error), "{err}");
             assert!(root().await == before);
             let updates = vec![(0, vec![coin(1)]), (1, coins)];
@@ -1723,14 +1293,14 @@ fn a_restored_wallet_shows_its_own_payment_as_sent() {
         other.txs[0].tx_hash = vec![103; 32];
         second.txs.push(other.txs.remove(0));
 
-        let mut window = scan_window(1..=2, true, vec![first, second.clone()]);
+        let mut window = scan_window(&drk, 1..=2, true, vec![first, second.clone()]).await;
         window.commitment_updates[1].1 = second
             .txs
             .iter()
             .flat_map(|tx| tx.outputs.iter().map(|o| o.coin.clone()))
             .collect();
         window.nullifier_updates = vec![(2, vec![spent])];
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        apply_window(&drk, &window).await.unwrap();
 
         let history = crate::transactions::list_transaction_history(&drk)
             .await
@@ -1802,21 +1372,19 @@ fn a_restored_wallet_finds_payments_to_its_other_addresses() {
         assert!(ahead.iter().all(|(index, _)| *index != 6));
 
         // Block 1 pays address 6, which is only in reach once block 2 has shown address 3.
-        let mut window = scan_window(1..=2, true, vec![pay(1, address(6)), pay(2, address(3))]);
-        let mut secrets = trial::trial_secrets(&drk).await.unwrap();
-        window.precomputed_hits = Some(precompute_window_note_hits(
-            &secrets,
-            &window.blocks,
-            1,
-            2,
-            0,
+        let mut window = scan_window(
+            &drk,
+            1..=2,
             true,
-            &Default::default(),
-        ));
+            vec![pay(1, address(6)), pay(2, address(3))],
+        )
+        .await;
+        let mut secrets = trial::trial_secrets(&drk).await.unwrap();
+        window.hits = window_note_hits(&secrets, &window.blocks, 1, 2);
         trial::adopt_paid_addresses(&drk, &mut window, &mut secrets)
             .await
             .unwrap();
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        apply_window(&drk, &window).await.unwrap();
 
         let mut found: Vec<u64> = drk
             .get_coins(true)
@@ -1884,15 +1452,15 @@ fn switching_unifomr_off_finds_the_payments_it_missed() {
 
         // Trial decryption reads 1..=2 and finds the payment in 2.
         assert_eq!(resume_trial_scan(&drk).unwrap(), (0, false));
-        let window = scan_window(1..=2, true, vec![payment(5, 2)]);
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        let window = scan_window(&drk, 1..=2, true, vec![payment(5, 2)]).await;
+        apply_window(&drk, &window).await.unwrap();
         assert_eq!(coins(&drk).await, 1);
 
         // UnifOMR passes 3..=5. The payment in 4 has no clue, so it is not seen.
         note_unifomr_scan(&drk, 0).unwrap();
         let missed = payment(7, 4);
-        let window = scan_window(3..=5, false, vec![missed.clone()]);
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        let window = scan_window(&drk, 3..=5, false, vec![missed.clone()]).await;
+        apply_window(&drk, &window).await.unwrap();
         assert_eq!(coins(&drk).await, 1);
         assert_eq!(drk.get_last_scanned_block().unwrap().0, 5);
 
@@ -1900,8 +1468,8 @@ fn switching_unifomr_off_finds_the_payments_it_missed() {
         assert_eq!(resume_trial_scan(&drk).unwrap(), (2, true));
         assert_eq!(drk.get_last_scanned_block().unwrap().0, 2);
         assert_eq!(coins(&drk).await, 1);
-        let window = scan_window(3..=5, true, vec![missed]);
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        let window = scan_window(&drk, 3..=5, true, vec![missed]).await;
+        apply_window(&drk, &window).await.unwrap();
         assert_eq!(coins(&drk).await, 2);
         assert_eq!(resume_trial_scan(&drk).unwrap(), (5, false));
     });
@@ -1914,7 +1482,7 @@ fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
         persist_scanned_height(&drk, 90).unwrap();
         assert_eq!(resume_trial_scan(&drk).unwrap(), (90, false));
     });
-    with_test_wallet("unifomr-legacy-strict", async |drk, _| {
+    with_test_wallet("unifomr-legacy", async |drk, _| {
         // UnifOMR is on, and may have been since the birthday.
         persist_scanned_height(&drk, 90).unwrap();
         note_unifomr_scan(&drk, 40).unwrap();
@@ -1930,7 +1498,7 @@ fn a_wallet_from_an_older_version_knows_where_unifomr_may_have_started() {
     });
 }
 
-/// In strict UnifOMR mode nothing is trial-decrypted, so moving only that
+/// In UnifOMR mode nothing is trial-decrypted, so moving only that
 /// height back never found the payments a new DAO key can read.
 #[test]
 fn a_key_that_came_later_moves_the_unifomr_scan_back_once() {
@@ -1984,17 +1552,17 @@ fn a_proposal_gets_the_nullifiers_from_before_the_birthday() {
 
     with_test_wallet("nullifiers", async |drk, _| {
         drk.money_keygen(&mut Vec::new()).await.unwrap();
-        let root = || omr::open_money_smt(&drk).unwrap().root();
-        let mut window = scan_window(3..=5, true, Vec::new());
+        let root = || open_money_smt(&drk).unwrap().root();
+        let mut window = scan_window(&drk, 3..=5, true, Vec::new()).await;
         window.nullifier_updates = vec![list(4, &[41, 42])];
-        apply_omr_sparse_window(&drk, &window).await.unwrap();
+        apply_window(&drk, &window).await.unwrap();
         assert_ne!(root(), chain.root());
 
         // A nullifier from a block that is no longer on the chain goes away.
-        let mut tree = omr::open_money_smt(&drk).unwrap();
+        let mut tree = open_money_smt(&drk).unwrap();
         tree.insert_batch(vec![(nullifier(99), nullifier(99))])
             .unwrap();
-        omr::commit_money_smt(&mut tree).unwrap();
+        commit_money_smt(&mut tree).unwrap();
 
         let updates = [list(1, &[11, 12]), list(2, &[21]), list(4, &[41, 42])];
         merkle::install_nullifiers(&drk, &updates).unwrap();
@@ -2340,8 +1908,8 @@ fn a_pending_send_keeps_its_coins_when_they_are_found_again() {
                 darkfi_serial::serialize(&note),
                 0,
             );
-            let window = scan_window(41..=60, true, vec![block]);
-            apply_omr_sparse_window(&drk, &window).await.unwrap();
+            let window = scan_window(&drk, 41..=60, true, vec![block]).await;
+            apply_window(&drk, &window).await.unwrap();
             let coins = drk.get_coins(true).await.unwrap();
             let row = (coins[0].2, coins[0].3, coins[0].4.as_str());
             assert_eq!(row, (true, None, tx_hash.as_str()), "rescan: {rescan}");
@@ -2562,7 +2130,7 @@ impl continuity::ChainProbe for FakeChain {
 }
 
 #[test]
-fn strict_unifomr_notices_a_replaced_chain_without_naming_its_cursor() {
+fn unifomr_notices_a_replaced_chain_without_naming_its_cursor() {
     let anchors = [(2048, [1; 32]), (2100, [1; 32])];
     let check = |tip: u32, fork: u32| {
         let chain = FakeChain {
@@ -2570,7 +2138,7 @@ fn strict_unifomr_notices_a_replaced_chain_without_naming_its_cursor() {
             fork,
             asked: Default::default(),
         };
-        let replaced = smol::block_on(strict_chain_was_replaced(&chain, &anchors, tip)).unwrap();
+        let replaced = smol::block_on(unifomr_chain_was_replaced(&chain, &anchors, tip)).unwrap();
         (replaced, chain.asked.into_inner().unwrap())
     };
     assert_eq!(check(2101, 2101), (false, vec![]));
@@ -2630,10 +2198,9 @@ fn a_window_with_a_broken_nullifier_does_not_move_the_cursor() {
     with_test_wallet("broken-nullifier", async |drk, _| {
         persist_scanned_height(&drk, 60).unwrap();
         for broken in [vec![1; 31], vec![0xff; 32]] {
-            let mut window = scan_window(61..=61, true, Vec::new());
-            window.precomputed_hits = Some(Default::default());
+            let mut window = scan_window(&drk, 61..=61, true, Vec::new()).await;
             window.nullifier_updates = vec![(61, vec![broken])];
-            let err = apply_omr_sparse_window(&drk, &window).await.unwrap_err();
+            let err = apply_window(&drk, &window).await.unwrap_err();
             assert!(err.contains("Invalid nullifier at height 61"), "{err}");
             assert_eq!(drk.get_last_scanned_block().unwrap().0, 60);
         }

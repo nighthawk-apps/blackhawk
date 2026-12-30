@@ -10,3 +10,6 @@ crates/**/target
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+/fuzz-crypto/target
+/fuzz-crypto/corpus
+/fuzz-crypto/artifacts
