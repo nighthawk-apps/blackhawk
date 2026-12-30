@@ -2082,6 +2082,7 @@ mod tests {
             proto_version: proto_version.into(),
             proto_version_mismatch: false,
             tip_fetched_unix: 1_766_000_000,
+            dao_vote_commitments: true,
         };
 
         // Wrong chain_name rejected and NOT cached.

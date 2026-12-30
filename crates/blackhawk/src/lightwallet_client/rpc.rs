@@ -238,7 +238,12 @@ impl LightwalletClient {
             let local =
                 proxy_host == "127.0.0.1" || proxy_host == "localhost" || proxy_host == "::1";
             let proxy_port = if local {
-                crate::transport_manager::loopback_proxy_port(*proxy_port)
+                crate::transport_manager::loopback_proxy_port(*proxy_port).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "local Nym SOCKS proxy is stopped",
+                    )
+                })?
             } else {
                 *proxy_port
             };
@@ -648,6 +653,7 @@ impl LightwalletClient {
                 proto_version,
                 proto_version_mismatch,
                 tip_fetched_unix: info.tip_fetched_unix,
+                dao_vote_commitments: info.dao_vote_commitments,
             })
         })
         .await;
@@ -1589,6 +1595,7 @@ impl LightwalletClient {
                     backend_version: info.backend_version,
                     proto_version: info.proto_version,
                     tip_fetched_unix: info.tip_fetched_unix,
+                    dao_vote_commitments: info.dao_vote_commitments,
                 }
                 .encode_to_vec())
             }

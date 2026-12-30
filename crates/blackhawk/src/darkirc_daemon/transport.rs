@@ -45,10 +45,11 @@ pub(super) struct TransportPlan {
 
 pub(super) fn transport_plan(transport: crate::DarkircTransport, socks_port: u16) -> TransportPlan {
     let auth = crate::transport_manager::current_socks_auth();
-    let socks_port = crate::transport_manager::loopback_proxy_port(socks_port);
+    let resolved_port = crate::transport_manager::loopback_proxy_port(socks_port);
     let proxy = || {
+        let port = resolved_port?;
         url::Url::parse(&format!(
-            "socks5://{}:{}@127.0.0.1:{socks_port}",
+            "socks5://{}:{}@127.0.0.1:{port}",
             auth.username, auth.password
         ))
         .ok()
@@ -70,7 +71,7 @@ pub(super) fn transport_plan(transport: crate::DarkircTransport, socks_port: u16
         // and DAG sync never starts.
         crate::DarkircTransport::Tor => TransportPlan {
             profile_name: "socks5",
-            seeds: tor_socks5_seeds(socks_port),
+            seeds: resolved_port.map(tor_socks5_seeds).unwrap_or_default(),
             mixed_profiles: vec!["tor".to_string()],
             tor_socks5_proxy: proxy(),
             nym_socks5_proxy: None,
@@ -80,16 +81,20 @@ pub(super) fn transport_plan(transport: crate::DarkircTransport, socks_port: u16
         // Nym SOCKS proxy and mix discovered `tcp+tls` peers through it as well.
         crate::DarkircTransport::Nym => TransportPlan {
             profile_name: "socks5+tls",
-            seeds: DARKIRC_CLEARNET_SEEDS
-                .iter()
-                .filter_map(|seed| {
-                    url::Url::parse(&format!(
-                        "socks5+tls://{}:{}@127.0.0.1:{socks_port}/{seed}",
-                        auth.username, auth.password
-                    ))
-                    .ok()
+            seeds: resolved_port
+                .map(|port| {
+                    DARKIRC_CLEARNET_SEEDS
+                        .iter()
+                        .filter_map(|seed| {
+                            url::Url::parse(&format!(
+                                "socks5+tls://{}:{}@127.0.0.1:{port}/{seed}",
+                                auth.username, auth.password
+                            ))
+                            .ok()
+                        })
+                        .collect()
                 })
-                .collect(),
+                .unwrap_or_default(),
             mixed_profiles: vec!["tcp+tls".to_string()],
             tor_socks5_proxy: None,
             nym_socks5_proxy: proxy(),

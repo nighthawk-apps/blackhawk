@@ -174,11 +174,23 @@ fn bind_socks(configured: u16) -> std::io::Result<std::net::TcpListener> {
 }
 
 /// The port to dial for a Nym proxy that is configured on `configured`.
-pub(crate) fn bound_port(configured: u16) -> u16 {
+///
+/// Returns `None` when Nym was displaced off `configured` by another local
+/// process and is currently stopped, so callers refuse the dial rather than
+/// falling back to the foreign process on `configured`.
+pub(crate) fn bound_port(configured: u16) -> Option<u16> {
     let stopped = lifecycle_state() == NYM_STOPPED;
     match *SOCKS_PORT.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((asked, bound)) if asked == configured && !stopped => bound,
-        _ => configured,
+        Some((asked, bound)) if asked == configured => {
+            if !stopped {
+                Some(bound)
+            } else if bound != configured {
+                None
+            } else {
+                Some(configured)
+            }
+        }
+        _ => Some(configured),
     }
 }
 
@@ -1384,8 +1396,8 @@ mod tests {
             let bound = ours.local_addr().unwrap().port();
             assert_ne!(bound, configured);
             NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
-            assert_eq!(bound_port(configured), bound);
-            assert_eq!(bound_port(bound), bound);
+            assert_eq!(bound_port(configured), Some(bound));
+            assert_eq!(bound_port(bound), Some(bound));
 
             // The endpoint names the configured port, as a saved setting does.
             let endpoint = format!("socks5://127.0.0.1:{configured}/https://lw.example:443");
@@ -1414,9 +1426,55 @@ mod tests {
             let again = bind_socks(configured).unwrap();
             assert_eq!(again.local_addr().unwrap().port(), bound);
 
-            // The free port means nothing once Nym is off.
+            // Once stopped after displacement, do not fall back to the foreign port.
             NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
-            assert_eq!(bound_port(configured), configured);
+            assert_eq!(bound_port(configured), None);
+            *SOCKS_PORT.lock().unwrap() = None;
+        });
+    }
+
+    /// Once stop is requested after port displacement, `bound_port` must not
+    /// revert to the configured port held by another local process, and client
+    /// dials must refuse rather than offering RFC 1929 credentials to it.
+    #[test]
+    fn stop_after_port_displacement_refuses_dial_and_never_reverts_to_configured() {
+        let _guard = NYM_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            other.set_nonblocking(true).unwrap();
+            let configured = other.local_addr().unwrap().port();
+
+            let ours = bind_socks(configured).unwrap();
+            let bound = ours.local_addr().unwrap().port();
+            assert_ne!(bound, configured);
+            NYM_STOP_REQUESTED.store(false, Ordering::SeqCst);
+            NYM_STATE.store(NYM_CONNECTED, Ordering::SeqCst);
+            assert_eq!(bound_port(configured), Some(bound));
+
+            // Stop requested while the proxy thread has not finished exiting.
+            stop_nym_proxy();
+            assert_eq!(bound_port(configured), None);
+
+            let endpoint = format!("socks5://127.0.0.1:{configured}/https://lw.example:443");
+            let client = crate::lightwallet_client::LightwalletClient::from_endpoint_and_pin(
+                &endpoint,
+                Some([7; 32]),
+            );
+            assert!(client.get_light_info().await.is_err());
+            let accepted = other.accept().map(|_| ()).map_err(|e| e.kind());
+            assert_eq!(accepted, Err(std::io::ErrorKind::WouldBlock));
+
+            // Proxy has fully exited (state == STOPPED, stop flag cleared).
+            NYM_STATE.store(NYM_STOPPED, Ordering::SeqCst);
+            NYM_STOP_REQUESTED.store(false, Ordering::SeqCst);
+            assert_eq!(bound_port(configured), None);
+            assert!(client.get_light_info().await.is_err());
+            let accepted = other.accept().map(|_| ()).map_err(|e| e.kind());
+            assert_eq!(accepted, Err(std::io::ErrorKind::WouldBlock));
+
+            drop((ours, other));
             *SOCKS_PORT.lock().unwrap() = None;
         });
     }
@@ -1763,7 +1821,7 @@ mod tests {
         let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let configured = other.local_addr().unwrap().port();
         assert!(start_nym_proxy(configured).unwrap());
-        let port = bound_port(configured);
+        let port = bound_port(configured).unwrap();
         assert_ne!(port, configured);
         wait_until_running(Duration::from_secs(150)).unwrap();
         let body = tokio::runtime::Runtime::new().unwrap().block_on(async {

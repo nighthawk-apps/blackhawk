@@ -171,6 +171,31 @@ pub async fn apply_dao_calls(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), 
     apply_dao_calls_with_state(drk, calls, &money_tree, &smt_snapshot, true).await
 }
 
+/// Require lightwalletd >= 0.3.28 advertising 4-part DAO vote payloads
+/// (including yes and weight commitments) before syncing or rebuilding DAO state.
+pub(crate) fn ensure_dao_vote_commitments_supported(
+    info: &crate::lightwallet_client::LightServerInfo,
+) -> Result<(), String> {
+    if !info.dao_vote_commitments {
+        return Err(
+            "lightwalletd does not advertise DAO vote commitment support \
+             (requires darkfi-lightwalletd >= 0.3.28); update the server before syncing"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+enum ApplyCallError {
+    /// Wire/decode or storage failure (e.g. legacy 2-part vote payload from
+    /// pre-0.3.28 lightwalletd). Must abort the batch so the scan cursor does
+    /// not advance past dropped votes.
+    Fatal(String),
+    /// Per-call validation rejection (e.g. forged commitment mismatch or bad
+    /// non-vote call) that is logged and skipped.
+    Skipped(String),
+}
+
 pub(crate) async fn apply_dao_calls_with_state(
     drk: &Drk,
     calls: &[CompactDaoCall],
@@ -189,7 +214,7 @@ pub(crate) async fn apply_dao_calls_with_state(
     let mut daos_tree_dirty = false;
     let mut proposals_tree_dirty = false;
     for call in calls {
-        if let Err(e) = apply_one(
+        match apply_one(
             drk,
             &daos,
             call,
@@ -203,12 +228,16 @@ pub(crate) async fn apply_dao_calls_with_state(
         )
         .await
         {
-            tracing::warn!(
-                target: "wallet-sync",
-                "compact DAO call kind {} at height {} skipped: {e}",
-                call.kind,
-                call.height
-            );
+            Ok(()) => {}
+            Err(ApplyCallError::Fatal(e)) => return Err(e),
+            Err(ApplyCallError::Skipped(e)) => {
+                tracing::warn!(
+                    target: "wallet-sync",
+                    "compact DAO call kind {} at height {} skipped: {e}",
+                    call.kind,
+                    call.height
+                );
+            }
         }
     }
     if daos_tree_dirty || proposals_tree_dirty {
@@ -235,24 +264,25 @@ async fn apply_one(
     money_tree: &MerkleTree,
     nullifiers_smt_snapshot: &HashMap<BigUint, pallas::Base>,
     append_trees: bool,
-) -> Result<(), String> {
+) -> Result<(), ApplyCallError> {
     match call.kind {
-        DAO_KIND_MINT => apply_mint(drk, call, daos_tree, daos_tree_dirty, append_trees).await,
-        DAO_KIND_PROPOSE => {
-            apply_propose(
-                drk,
-                daos,
-                call,
-                proposals_tree,
-                proposals_tree_dirty,
-                money_tree,
-                nullifiers_smt_snapshot,
-                append_trees,
-            )
+        DAO_KIND_MINT => apply_mint(drk, call, daos_tree, daos_tree_dirty, append_trees)
             .await
-        }
+            .map_err(ApplyCallError::Skipped),
+        DAO_KIND_PROPOSE => apply_propose(
+            drk,
+            daos,
+            call,
+            proposals_tree,
+            proposals_tree_dirty,
+            money_tree,
+            nullifiers_smt_snapshot,
+            append_trees,
+        )
+        .await
+        .map_err(ApplyCallError::Skipped),
         DAO_KIND_VOTE => apply_vote(drk, daos, call).await,
-        DAO_KIND_EXEC => apply_exec(drk, call).await,
+        DAO_KIND_EXEC => apply_exec(drk, call).await.map_err(ApplyCallError::Skipped),
         _ => Ok(()),
     }
 }
@@ -369,8 +399,8 @@ async fn apply_vote(
     drk: &Drk,
     daos: &[drk::dao::DaoRecord],
     call: &CompactDaoCall,
-) -> Result<(), String> {
-    let proposal_bulla = proposal_bulla(&call.bulla)?;
+) -> Result<(), ApplyCallError> {
+    let proposal_bulla = proposal_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
     let proposal_row = match drk.get_dao_proposal_by_bulla(&proposal_bulla).await {
         Ok(row) => row,
         Err(_) => return Ok(()),
@@ -384,10 +414,14 @@ async fn apply_vote(
     let Some(secret) = dao.params.votes_secret_key else {
         return Ok(());
     };
-    let (note, nullifiers, yes, all): VotePayload =
-        deserialize(&call.payload).map_err(|e| format!("vote payload: {e}"))?;
+    let (note, nullifiers, yes, all): VotePayload = deserialize(&call.payload).map_err(|e| {
+        ApplyCallError::Fatal(format!(
+            "vote payload decode failed at height {} (server may be pre-0.3.28): {e}",
+            call.height
+        ))
+    })?;
     let vote = open_vote(&note, &VoteCommits { yes, all }, &secret)
-        .ok_or("the vote does not match its commitments")?;
+        .ok_or_else(|| ApplyCallError::Skipped("the vote does not match its commitments".into()))?;
     store_vote(drk, call, &proposal_bulla, vote, nullifiers).await
 }
 
@@ -397,10 +431,12 @@ async fn store_vote(
     proposal: &DaoProposalBulla,
     vote: OpenedVote,
     nullifiers: Vec<Nullifier>,
-) -> Result<(), String> {
+) -> Result<(), ApplyCallError> {
     let spent: HashSet<[u8; 32]> = nullifiers.iter().map(Nullifier::to_bytes).collect();
     if spent.is_empty() || spent.len() != nullifiers.len() {
-        return Err("a vote needs nullifiers that all differ".into());
+        return Err(ApplyCallError::Skipped(
+            "a vote needs nullifiers that all differ".into(),
+        ));
     }
     let vote = VoteRecord {
         id: 0,
@@ -410,7 +446,7 @@ async fn store_vote(
         all_vote_value: vote.weight,
         all_vote_blind: vote.weight_blind,
         block_height: call.height,
-        tx_hash: tx_hash(&call.tx_hash)?,
+        tx_hash: tx_hash(&call.tx_hash).map_err(ApplyCallError::Skipped)?,
         call_index: 0,
         nullifiers,
     };
@@ -419,12 +455,14 @@ async fn store_vote(
     let known = drk
         .get_dao_proposal_votes(proposal)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ApplyCallError::Fatal(e.to_string()))?;
     let mut counted = known.iter().flat_map(|seen| &seen.nullifiers);
     if counted.any(|nullifier| spent.contains(&nullifier.to_bytes())) {
         return Ok(());
     }
-    drk.put_dao_vote(&vote).await.map_err(|e| e.to_string())
+    drk.put_dao_vote(&vote)
+        .await
+        .map_err(|e| ApplyCallError::Fatal(e.to_string()))
 }
 
 async fn apply_exec(drk: &Drk, call: &CompactDaoCall) -> Result<(), String> {
@@ -593,6 +631,8 @@ pub(crate) async fn rebuild_dao_trees(
     client: &crate::lightwallet_client::LightwalletClient,
     height: u32,
 ) -> Result<(), String> {
+    let info = client.get_light_info().await?;
+    ensure_dao_vote_commitments_supported(&info)?;
     let calls = fetch_dao_calls_through(client, height).await?;
     install_dao_trees(drk, &calls).await
 }
@@ -615,6 +655,86 @@ async fn fetch_dao_calls_through(
     .await
 }
 
+/// One-time upgrade migration: purge DAO votes stored before 0.4.13 (which were
+/// inserted without commitment verification) and rewind sync so they are
+/// refetched and verified.
+///
+/// Returns `Ok(true)` when pre-0.4.13 votes were purged and sync was rewound.
+/// Subsequent calls see the persisted marker and return `Ok(false)` without
+/// touching verified 0.4.13+ votes.
+///
+/// Sync is rewound before the purge, and the marker is stored only after both
+/// succeed, so a crash at any point either retries the purge and rewind or
+/// already has the rewound cursor and refetches the votes.
+pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, String> {
+    if crate::sync::dao_votes_verified_migrated(drk)? {
+        return Ok(false);
+    }
+    if !dao_votes_table_exists(drk).await? {
+        crate::sync::mark_dao_votes_verified_migrated(drk)?;
+        return Ok(false);
+    }
+    let rows = drk
+        .wallet
+        .query_multiple(
+            &drk::dao::DAO_VOTES_TABLE,
+            &[drk::dao::DAO_VOTES_COL_BLOCK_HEIGHT],
+            vec![],
+        )
+        .await
+        .map_err(|e| format!("query stored DAO votes for migration: {e}"))?;
+    if rows.is_empty() {
+        crate::sync::mark_dao_votes_verified_migrated(drk)?;
+        return Ok(false);
+    }
+    let min_height = rows
+        .iter()
+        .map(|row| match row.first() {
+            Some(drk::walletdb::Value::Integer(h)) => u32::try_from(*h).unwrap_or(0),
+            _ => 0,
+        })
+        .min()
+        .unwrap_or(0);
+    crate::sync::rescan_from(drk, min_height)?;
+    crate::sync::lower_dao_scan_floor(drk, min_height)?;
+    let query = format!("DELETE FROM {};", *drk::dao::DAO_VOTES_TABLE);
+    drk.wallet
+        .exec_sql(&query, vec![])
+        .await
+        .map_err(|e| format!("purge pre-0.4.13 DAO votes: {e}"))?;
+    crate::sync::mark_dao_votes_verified_migrated(drk)?;
+    tracing::info!(
+        target: "wallet-sync",
+        "purged {} pre-0.4.13 unverified DAO vote(s); rewinding sync to recheck from height {}",
+        rows.len(),
+        min_height
+    );
+    Ok(true)
+}
+
+/// True when the wallet already has the DAO votes table.
+///
+/// `WalletDb::query_multiple` reports a missing table as
+/// `WalletDbError::QueryPreparationFailed`, so this checks `sqlite_master`
+/// before any query against `dao_votes`.
+///
+/// `DAO_VOTES_TABLE` is `{DAO_CONTRACT_ID}_dao_votes` with the mixed-case
+/// contract id. Turso writes schema names ASCII-lowercased, and `name = ?1`
+/// uses BINARY collation, so the lookup compares with `COLLATE NOCASE`.
+async fn dao_votes_table_exists(drk: &Drk) -> Result<bool, String> {
+    let rows = drk
+        .wallet
+        .query_custom(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE;",
+            vec![drk::walletdb::Value::from(
+                drk::dao::DAO_VOTES_TABLE.as_str(),
+            )],
+        )
+        .await
+        .map_err(|e| format!("check DAO votes table: {e}"))?;
+    Ok(!rows.is_empty())
+}
+
 /// Replace both DAO trees with ones built from `calls` (every DAO call from
 /// genesis, in chain order) and mark the leaves this wallet owns.
 ///
@@ -622,6 +742,7 @@ async fn fetch_dao_calls_through(
 /// member who joins a DAO late passed those blocks before holding its keys, and
 /// a payout proves the sum of all votes, so one that is missing makes it fail.
 pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), String> {
+    migrate_unverified_dao_votes(drk).await?;
     let daos = drk.get_daos().await.map_err(|e| e.to_string())?;
     let mut proposals = drk.get_proposals().await.map_err(|e| e.to_string())?;
     let mut ordered: Vec<&CompactDaoCall> = calls.iter().collect();
@@ -681,17 +802,21 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
                 let recorded = if call.kind == DAO_KIND_VOTE {
                     apply_vote(drk, &daos, call).await
                 } else if proposal.exec_tx_hash.is_none() {
-                    apply_exec(drk, call).await
+                    apply_exec(drk, call).await.map_err(ApplyCallError::Skipped)
                 } else {
                     Ok(())
                 };
-                if let Err(e) = recorded {
-                    tracing::warn!(
-                        target: "wallet-dao",
-                        "DAO call kind {} at height {} skipped: {e}",
-                        call.kind,
-                        call.height
-                    );
+                match recorded {
+                    Ok(()) => {}
+                    Err(ApplyCallError::Fatal(e)) => return Err(e),
+                    Err(ApplyCallError::Skipped(e)) => {
+                        tracing::warn!(
+                            target: "wallet-dao",
+                            "DAO call kind {} at height {} skipped: {e}",
+                            call.kind,
+                            call.height
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1730,6 +1855,222 @@ mod tests {
             assert!(stored
                 .witness(darkfi_sdk::bridgetree::Position::from(0), 0)
                 .is_err());
+        });
+    }
+
+    /// Pre-0.3.28 lightwalletd servers send 2-part DAO vote payloads (without
+    /// yes/weight commitments) and omit the `dao_vote_commitments` capability.
+    /// Decode errors must abort both `apply_dao_calls` and `install_dao_trees`
+    /// instead of silently dropping votes, and the capability check must reject
+    /// servers that do not advertise commitment support.
+    #[test]
+    fn legacy_two_part_or_malformed_vote_payload_returns_error() {
+        with_dao_wallet("dao-vote-legacy", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (bulla, mut calls) = chain_calls(&dao, two_strangers);
+            let nullifier = Nullifier::from(pallas::Base::from(1u64));
+            let (note, nullifiers, _, _) = vote_payload(&dao, vec![nullifier]);
+
+            // Legacy 2-part payload: (note, nullifiers) with no commitments.
+            calls[2].payload = serialize(&(note, nullifiers));
+            let err = apply_dao_calls(&drk, &calls).await.unwrap_err();
+            assert!(err.contains("vote payload"), "unexpected error: {err}");
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+
+            let err = install_dao_trees(&drk, &calls).await.unwrap_err();
+            assert!(err.contains("vote payload"), "unexpected error: {err}");
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+
+            // Truncated/corrupt payload bytes.
+            calls[2].payload = vec![0xFF, 0x01];
+            let err = apply_dao_calls(&drk, &calls).await.unwrap_err();
+            assert!(err.contains("vote payload"), "unexpected error: {err}");
+            let err = install_dao_trees(&drk, &calls).await.unwrap_err();
+            assert!(err.contains("vote payload"), "unexpected error: {err}");
+
+            // Capability check rejects pre-0.3.28 LightInfo and accepts >= 0.3.28.
+            let mut info = crate::lightwallet_client::LightServerInfo {
+                server_version: "0.3.26".into(),
+                chain_name: "darkfi-testnet".into(),
+                chain_tip_height: 100,
+                block_target: 30,
+                omr_supported: false,
+                best_block_hash: vec![0u8; 32],
+                backend_version: String::new(),
+                proto_version: crate::lightwallet_client::CLIENT_PROTO_VERSION.into(),
+                proto_version_mismatch: false,
+                tip_fetched_unix: 0,
+                dao_vote_commitments: false,
+            };
+            let cap_err = ensure_dao_vote_commitments_supported(&info).unwrap_err();
+            assert!(
+                cap_err.contains("DAO vote commitment support"),
+                "unexpected error: {cap_err}"
+            );
+            info.dao_vote_commitments = true;
+            assert!(ensure_dao_vote_commitments_supported(&info).is_ok());
+        });
+    }
+
+    /// Pre-0.4.13 wallets may hold unverified DAO votes whose nullifiers would
+    /// otherwise cause deduplication to skip the new verified copy. The one-time
+    /// migration must purge them, rewind sync (including below the wallet
+    /// birthday), allow the verified copy to be stored, and never wipe votes again.
+    #[test]
+    fn upgrade_migration_purges_pre_0_4_13_unverified_votes_once_and_rewinds_sync() {
+        with_dao_wallet("dao-vote-migrate", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let n1 = Nullifier::from(pallas::Base::from(1u64));
+            let (bulla, calls) = chain_calls(&dao, |_| vec![n1]);
+
+            // Apply mint and propose only, leaving sync at height 90.
+            apply_dao_calls(&drk, &calls[..2]).await.unwrap();
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(10));
+
+            // Simulate a pre-0.4.13 stored unverified/tampered vote at height 5
+            // (below the DAO mint at 10 and birthday at 50).
+            let tampered = VoteRecord {
+                id: 0,
+                proposal: bulla,
+                vote_option: false,
+                yes_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                all_vote_value: 999_999,
+                all_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                block_height: 5,
+                tx_hash: TransactionHash([5; 32]),
+                call_index: 0,
+                nullifiers: vec![n1],
+            };
+            drk.put_dao_vote(&tampered).await.unwrap();
+            assert_eq!(
+                drk.get_dao_proposal_votes(&bulla).await.unwrap()[0].all_vote_value,
+                999_999
+            );
+
+            // Migration purges the unverified vote and rewinds both sync cursors.
+            assert!(migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+            assert_eq!(crate::sync::resume_unifomr_scan(&drk), Ok((4, true)));
+
+            // Refetching the genuine vote stores the verified copy.
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
+            let stored = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].vote_option);
+            assert_eq!(stored[0].all_vote_value, 40);
+
+            // Subsequent runs do not wipe verified votes or rewind sync again.
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            let after = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(after.len(), 1);
+            assert!(after[0].vote_option);
+            assert_eq!(after[0].all_vote_value, 40);
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+        });
+    }
+
+    /// A fresh 0.4.13+ wallet with no stored votes records the migration marker
+    /// without rewinding sync, and preserves votes added afterward.
+    #[test]
+    fn upgrade_migration_marks_empty_wallet_without_rewinding() {
+        with_dao_wallet("dao-vote-migrate-empty", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (bulla, calls) = chain_calls(&dao, two_strangers);
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+
+            apply_dao_calls(&drk, &calls).await.unwrap();
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+        });
+    }
+
+    /// A crash after the scan cursor is rewound, but before the migration
+    /// marker is stored, must still purge the unverified votes and leave sync
+    /// rewound so the verified copies are refetched.
+    #[test]
+    fn upgrade_migration_interrupted_after_rewind_still_refetches_votes() {
+        with_dao_wallet("dao-vote-migrate-crash", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let n1 = Nullifier::from(pallas::Base::from(1u64));
+            let (bulla, calls) = chain_calls(&dao, |_| vec![n1]);
+
+            apply_dao_calls(&drk, &calls[..2]).await.unwrap();
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+
+            let tampered = VoteRecord {
+                id: 0,
+                proposal: bulla,
+                vote_option: false,
+                yes_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                all_vote_value: 999_999,
+                all_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                block_height: 5,
+                tx_hash: TransactionHash([5; 32]),
+                call_index: 0,
+                nullifiers: vec![n1],
+            };
+            drk.put_dao_vote(&tampered).await.unwrap();
+
+            // Simulate a crash after rewind and before the purge is marked done.
+            crate::sync::rescan_from(&drk, 5).unwrap();
+            crate::sync::lower_dao_scan_floor(&drk, 5).unwrap();
+            assert!(!crate::sync::dao_votes_verified_migrated(&drk).unwrap());
+            assert_eq!(
+                drk.get_dao_proposal_votes(&bulla).await.unwrap()[0].all_vote_value,
+                999_999
+            );
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+
+            // The next run retries the purge and keeps the rewound cursor.
+            assert!(migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+            assert_eq!(crate::sync::resume_unifomr_scan(&drk), Ok((4, true)));
+
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
+            let stored = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].vote_option);
+            assert_eq!(stored[0].all_vote_value, 40);
+        });
+    }
+
+    /// A wallet whose DAO votes table has not been created yet has no
+    /// pre-0.4.13 unverified votes to purge. Migration records the marker
+    /// without querying the missing table or rewinding sync.
+    #[test]
+    fn upgrade_migration_marks_wallet_without_dao_votes_table() {
+        with_dao_wallet("dao-vote-migrate-no-table", async |drk| {
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            drk.wallet
+                .exec_sql(
+                    &format!("DROP TABLE {};", *drk::dao::DAO_VOTES_TABLE),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert!(!dao_votes_table_exists(&drk).await.unwrap());
+
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(crate::sync::dao_votes_verified_migrated(&drk).unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
         });
     }
 }
