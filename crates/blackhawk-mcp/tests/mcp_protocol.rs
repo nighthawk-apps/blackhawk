@@ -18,6 +18,18 @@ use blackhawk_mcp::mcp::McpServer;
 use blackhawk_mcp::policy::{SpendPolicy, MAX_MCP_LINE_BYTES, MAX_TX_LIST_LIMIT};
 use serde_json::{json, Value};
 
+#[test]
+fn network_info_tool_description_names_proto_4x() {
+    let tools = blackhawk_mcp::tools::tool_definitions();
+    let info = tools
+        .iter()
+        .find(|t| t["name"] == "darkfi_network_info")
+        .expect("darkfi_network_info tool");
+    let desc = info["description"].as_str().expect("description string");
+    assert!(desc.contains("4.x"), "{desc}");
+    assert!(!desc.contains("3.x"), "{desc}");
+}
+
 #[derive(Default)]
 struct MockDarkfiBackend {
     fail_wallet_domain: AtomicBool,
@@ -37,22 +49,22 @@ impl DarkfiBackend for MockDarkfiBackend {
             use_tor: false,
             wallet_configured: true,
             sync_method: "trial-decryption".to_string(),
-            strict_omr_only: false,
+            unifomr_v4_enabled: false,
             allow_spend: true,
             max_send_atomic: 100_000_000,
             allow_token_spend: false,
             allow_token_admin: true,
             allow_dao_write: true,
             allow_dao_key_export: true,
-            client_proto_version: "3.0.0".to_string(),
+            client_proto_version: "4.0.0".to_string(),
         }
     }
 
     fn network_info(&self) -> Result<NetworkInfoDto, String> {
         Ok(NetworkInfoDto {
             server_version: "0.3.23".to_string(),
-            proto_version: "3.0.0".to_string(),
-            client_proto_version: "3.0.0".to_string(),
+            proto_version: "4.0.0".to_string(),
+            client_proto_version: "4.0.0".to_string(),
             proto_version_mismatch: false,
             chain_name: "darkfi-testnet".to_string(),
             chain_tip_height: 42_000,
@@ -76,9 +88,7 @@ impl DarkfiBackend for MockDarkfiBackend {
     fn omr_capabilities(&self) -> Result<OmrCapabilitiesDto, String> {
         Ok(OmrCapabilitiesDto {
             enabled: true,
-            scheme: "unifomr-v2".to_string(),
-            false_positive_rate: 0.0001,
-            max_range_per_request: 10_000,
+            scheme: "unifomr-v4".to_string(),
         })
     }
 
@@ -142,6 +152,7 @@ impl DarkfiBackend for MockDarkfiBackend {
             chain_tip: 42_000,
             synced: true,
             omr_available: true,
+            omr_overflow_height: None,
             proto_version_mismatch: false,
         })
     }
@@ -533,7 +544,7 @@ fn stdio_protocol_covers_handshake_all_30_tools_resources_and_oversized_line_rec
     let cfg_json: Value = serde_json::from_str(cfg_text).unwrap();
     assert!(cfg_json.get("mnemonic").is_none());
     assert!(cfg_json.get("wallet_pass").is_none());
-    assert_eq!(cfg_json["client_proto_version"], "3.0.0");
+    assert_eq!(cfg_json["client_proto_version"], "4.0.0");
     assert_eq!(cfg_json["allow_token_admin"], true);
     assert_eq!(cfg_json["allow_dao_write"], true);
     assert_eq!(cfg_json["allow_dao_key_export"], true);
@@ -733,7 +744,7 @@ fn live_backend_rejects_unpinned_remote_and_handles_walletless_loopback() {
     assert!(!cfg.allow_token_admin);
     assert!(!cfg.allow_dao_write);
     assert!(!cfg.allow_dao_key_export);
-    assert_eq!(cfg.client_proto_version, "3.0.0");
+    assert_eq!(cfg.client_proto_version, "4.0.0");
 
     for res in [
         backend.wallet_sync_status().map(|_| ()),
@@ -914,7 +925,7 @@ fn live_testnet_network_and_wallet_smoke() {
             wallet_db_path: tmp.path().join("wallet.db"),
             cache_path: tmp.path().join("cache"),
             birthday_height: 0,
-            strict_omr_only: false,
+            unifomr_v4_enabled: false,
             mnemonic,
             wallet_pass: pass,
         }),

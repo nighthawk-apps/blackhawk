@@ -5,19 +5,18 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use std::sync::{Mutex, RwLock};
 
+use blackhawk_chat_frames::PaymentNotice;
 use darkfi::tx::Transaction;
 use darkfi_money_contract::{model::MoneyTransferParamsV1, MoneyFunction};
 use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
 use darkfi_sdk::crypto::keypair::Address;
 use darkfi_sdk::crypto::ContractId;
-use darkfi_sdk::pasta::group::ff::PrimeField;
 use darkfi_serial::{deserialize_async, serialize_async};
 use drk::Drk;
 
-use crate::lightwallet_client::LightwalletClient;
+use crate::lightwallet_client::{lightwallet_proto::RawTransaction, LightwalletClient};
 
 use crate::{
-    omr_envelope::{parse_envelope, strip_envelope, wrap_envelope},
     tx_inspect::{contract_summary_for_tx, net_value_atomic, outgoing_recipient},
     DrkTransactionRecord, SyncMethod,
 };
@@ -275,8 +274,7 @@ where
             }
             let advice = if landed { MAY_STILL_LAND } else { "" };
             return Err(format!(
-                "SendTransaction via lightwalletd failed ({e}). No darkfid fallback: \
-                 the UnifOMR clue hint was not stored.{advice}"
+                "SendTransaction via lightwalletd failed ({e}). No darkfid fallback.{advice}"
             ));
         }
     };
@@ -345,7 +343,7 @@ pub async fn build_transfer(
     token_id: Option<&str>,
     payment_memo: Option<&str>,
     lwd: &LightwalletClient,
-    experimental_unifomr: bool,
+    unifomr_v4: bool,
 ) -> Result<Vec<u8>, String> {
     let recipient = parse_recipient(drk, recipient_address)?;
     let amount = parse_positive_amount("amount", amount)?;
@@ -353,25 +351,22 @@ pub async fn build_transfer(
 
     let memo_bytes = crate::memo::parse_payment_memo(payment_memo)?.unwrap_or_default();
 
-    // Experimental UnifOMR: resolve the recipient's clue key before any
-    // proving work, so an unregistered recipient fails fast.
-    let omr = if experimental_unifomr {
-        let secret = drk
-            .default_secret()
-            .await
-            .map_err(|e| format!("Failed to get wallet secret for OMR clue: {e}"))?;
-        let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
-        let recipient_pk_bytes: [u8; 32] = recipient.public_key().to_bytes();
-        let (omr_scheme, omr_clue) =
-            resolve_outgoing_omr_clue(&recipient_pk_bytes, network_byte(drk), lwd).await?;
-        let metadata_enc = encrypt_outgoing_omr_metadata(
-            &secret_bytes,
-            &recipient,
-            payment_memo,
-            omr_scheme,
-            &omr_clue,
-        )?;
-        Some((omr_clue, metadata_enc))
+    // Before any proving work: a clue key that is not the recipient's own stops
+    // the payment. A recipient without a known key does not.
+    let omr = if unifomr_v4 {
+        let recipient_pk = recipient.public_key().to_bytes();
+        let key =
+            crate::clue_keys::resolve_clue_key(drk, network_byte(drk), &recipient_pk, lwd).await?;
+        if key.is_none() {
+            tracing::info!(
+                target: "wallet-tx",
+                "no clue key known for the recipient: only trial decryption will find this payment"
+            );
+        }
+        let clue = crate::clue_keys::clue_for(key.as_ref())?;
+        let secret = crate::clue_keys::detection_secret(drk).await?;
+        let metadata = encrypt_outgoing_omr_metadata(&secret, &recipient, payment_memo, &clue)?;
+        Some((clue, metadata))
     } else {
         None
     };
@@ -387,16 +382,17 @@ pub async fn build_transfer(
         token,
         spend_hook: None,
         user_data: None,
+        blind: darkfi_sdk::crypto::Blind::random(&mut rand::rngs::OsRng),
         memo: memo_bytes,
     };
+    let notice = crate::payment_notice::describe(network_byte(drk), &payment.coin())
+        .ok_or("transfer: not a payment to an address")?;
     let tx = crate::transfer::build(drk, payment)
         .await
         .map_err(|e| format!("transfer: {e}"))?;
     let tx_bytes = serialize_async(&tx).await;
-    match omr {
-        Some((clue, metadata_enc)) => wrap_envelope(&metadata_enc, &clue, &tx_bytes),
-        None => Ok(tx_bytes),
-    }
+    let omr = omr.as_ref().map(|(clue, meta)| (&clue[..], &meta[..]));
+    crate::tx_envelope::seal(&notice, omr, &tx_bytes)
 }
 
 /// Encrypt the UnifOMR metadata (memo key, user memo, scheme) for the
@@ -406,7 +402,6 @@ fn encrypt_outgoing_omr_metadata(
     secret_bytes: &[u8; 32],
     recipient: &Address,
     payment_memo: Option<&str>,
-    omr_scheme: u8,
     omr_clue: &[u8],
 ) -> Result<Vec<u8>, String> {
     let recipient_pk_bytes: [u8; 32] = recipient.public_key().to_bytes();
@@ -422,68 +417,22 @@ fn encrypt_outgoing_omr_metadata(
         &memo_key,
         &recipient_pk_bytes,
         payment_memo,
-        Some(omr_scheme),
+        Some(crate::memo::SCHEME_UNIFOMR),
     )?;
     metadata.extend_from_slice(b"|CLUE|");
     metadata.extend_from_slice(blake3::hash(omr_clue).as_bytes());
-    let enc = crate::memo::encrypt_omr_metadata(&metadata, recipient.public_key())?;
-    tracing::info!(
-        target: "wallet-tx",
-        "OMR clue: scheme=0x{omr_scheme:02x}, clue_len={}, metadata_enc_len={}, user_memo_present={}",
-        omr_clue.len(),
-        enc.len(),
-        payment_memo.map(str::trim).filter(|s| !s.is_empty()).is_some()
-    );
-    Ok(enc)
+    crate::memo::encrypt_omr_metadata(&metadata, recipient.public_key())
 }
 
-/// Look up the recipient's UnifOMR clue key privately (by directory bucket)
-/// and build a paper clue. The entry must carry the recipient's own ownership
-/// proof, signed by their payment key, so lightwalletd cannot substitute a key.
-/// A money transfer stops at an error: a recipient on strict UnifOMR would not
-/// find a payment without a clue.
-pub(crate) async fn resolve_outgoing_omr_clue(
-    recipient_pk: &[u8; 32],
-    network_byte: u8,
-    lwd: &LightwalletClient,
-) -> Result<(u8, Vec<u8>), String> {
-    const SCHEME_UNIFOMR: u8 = crate::memo::SCHEME_UNIFOMR;
-
-    let entry = lwd
-        .lookup_clue_key(recipient_pk)
-        .await
-        .map_err(|e| format!("GetClueKeyBucket failed: {e}"))?
-        .ok_or("recipient has no UnifOMR clue key on this lightwalletd")?;
-    crate::unifomr::verify_clue_pk_ownership(
-        network_byte,
-        entry.key_version,
-        recipient_pk,
-        &entry.clue_public_key,
-        &entry.ownership_proof,
-    )
-    .map_err(|e| format!("UnifOMR clue key ownership proof failed ({e})"))?;
-    let pk = crate::unifomr::deserialize_public_key(&entry.clue_public_key)
-        .map_err(|e| format!("Invalid UnifOMR clue public key: {e}"))?;
-    let clue = crate::unifomr::build_omr_clue_from_pk(&pk);
-    tracing::info!(
-        target: "wallet-tx",
-        "Using the recipient-signed UnifOMR clue public key"
-    );
-    Ok((SCHEME_UNIFOMR, clue))
-}
-
-/// Compact output that this wallet cannot decrypt. That is the payment.
-/// Several foreign outputs, or none, keep the historical index 0.
-async fn payment_output_index(drk: &Drk, tx: &Transaction) -> Result<u32, String> {
-    let secrets = drk.get_money_secrets().await.map_err(|e| e.to_string())?;
-    let visible = crate::lightwallet_client::visible_money_outputs(tx).await?;
-    let mut foreign = Vec::new();
-    for output in &visible {
-        if crate::note_batch::open_own_note(&secrets, &output.note, &output.coin).is_none() {
-            foreign.push(output.index);
-        }
-    }
-    Ok(if foreign.len() == 1 { foreign[0] } else { 0 })
+/// Index of the output that pays `payment`.
+async fn payment_output_index(tx: &Transaction, payment: &PaymentNotice) -> Result<u32, String> {
+    let coin = crate::payment_notice::coin_of(payment)?.to_coin();
+    crate::lightwallet_client::visible_money_outputs(tx)
+        .await?
+        .iter()
+        .find(|output| output.coin == coin)
+        .map(|output| output.index)
+        .ok_or_else(|| "the transaction does not contain the payment it was built for".into())
 }
 
 /// Inputs marked spent before `SendTransaction`. Released only when the RPC
@@ -558,11 +507,9 @@ pub async fn broadcast_transfer(
     recipient_address: Option<&str>,
     lwd: &LightwalletClient,
 ) -> Result<String, String> {
-    let raw_tx = strip_omr_envelope(tx_bytes)?;
+    let envelope = crate::tx_envelope::open(tx_bytes)?;
 
-    let sent_scheme = extract_envelope_scheme(tx_bytes);
-
-    let tx: Transaction = deserialize_async(raw_tx)
+    let tx: Transaction = deserialize_async(envelope.tx)
         .await
         .map_err(|e| format!("decode tx: {e}"))?;
 
@@ -588,29 +535,32 @@ pub async fn broadcast_transfer(
         return Err(format!("simulate_tx: {err_s}"));
     }
 
-    let unifomr_clue = extract_envelope_fhe_clue(tx_bytes).unwrap_or_default();
-    let omr_metadata_enc = extract_envelope_omr_memo(tx_bytes).unwrap_or_default();
-
-    let secret = drk
-        .default_secret()
-        .await
-        .map_err(|e| format!("wallet secret for change clues: {e}"))?;
-    let secret_bytes = zeroize::Zeroizing::new(secret.inner().to_repr());
-    let payment_index = payment_output_index(drk, &tx).await?;
-    send_reserved_and_confirm(
-        drk,
-        lwd,
-        &tx,
-        lwd.send_transaction_with_wallet_clues(
-            raw_tx.to_vec(),
-            unifomr_clue,
-            omr_metadata_enc,
-            &*secret_bytes,
-            network_byte(drk),
-            payment_index,
-        ),
-    )
-    .await?;
+    let mut payment_index = None;
+    let mut raw = RawTransaction {
+        data: envelope.tx.to_vec(),
+        ..Default::default()
+    };
+    if let Some(mut payment) = envelope.payment {
+        let index = payment_output_index(&tx, &payment).await?;
+        payment.tx_hash = tx.hash().0;
+        let (scanned, _) = drk.get_last_scanned_block().map_err(|e| e.to_string())?;
+        payment.hint_height = scanned;
+        // Before the broadcast: a payment that lands after an error can still
+        // be announced. Without the record only the notice is missing.
+        if let Err(e) = crate::payment_notice::remember_sent(drk, &payment) {
+            tracing::warn!(target: "wallet-tx", "payment not kept for a notice: {e}");
+        }
+        payment_index = Some(index);
+    }
+    if let Some((clue, metadata)) = envelope.omr {
+        let index = payment_index.ok_or("transaction envelope is malformed")?;
+        raw.omr_clue = clue.to_vec();
+        raw.omr_metadata_enc = metadata.to_vec();
+        raw.omr_clue_output_index = index;
+        raw.extra_omr_clues =
+            crate::clue_keys::clues_for_other_outputs(drk, &tx, Some(index)).await?;
+    }
+    send_reserved_and_confirm(drk, lwd, &tx, lwd.send_transaction(raw)).await?;
 
     if let Ok(mut map) = CONFIRMED_BROADCASTS.write() {
         map.insert(tx_hash.clone(), ());
@@ -639,9 +589,9 @@ pub async fn broadcast_transfer(
         );
     }
 
-    if let Some(scheme) = sent_scheme {
+    if envelope.omr.is_some() {
         if let Ok(mut cache) = SENT_SYNC_SCHEMES.write() {
-            cache.insert(tx_hash.clone(), scheme);
+            cache.insert(tx_hash.clone(), crate::memo::SCHEME_UNIFOMR);
         }
     }
 
@@ -796,6 +746,7 @@ pub async fn list_transaction_history(drk: &Drk) -> Result<Vec<DrkTransactionRec
     let mut rows = drk.get_txs_history().await.map_err(|e| e.to_string())?;
     sort_newest_first(&mut rows);
     let mut records = Vec::with_capacity(rows.len());
+    let mut coins = std::collections::HashSet::new();
 
     for (tx_hash, status, block_height) in rows {
         let recipient_address = outgoing_recipient(drk, &tx_hash);
@@ -813,6 +764,13 @@ pub async fn list_transaction_history(drk: &Drk) -> Result<Vec<DrkTransactionRec
             fee_atomic = extract_tx_fee_atomic(&tx);
             net_atomic = net_value_atomic(drk, &tx, &tx_hash).await.unwrap_or(0);
             summary_opt = Some(contract_summary_for_tx(&tx));
+            let outputs = crate::lightwallet_client::visible_money_outputs(&tx).await;
+            coins.extend(
+                outputs
+                    .iter()
+                    .flatten()
+                    .map(|output| output.coin.to_bytes()),
+            );
         }
 
         let is_sent = is_outgoing_transaction(
@@ -845,41 +803,17 @@ pub async fn list_transaction_history(drk: &Drk) -> Result<Vec<DrkTransactionRec
             sync_method,
         });
     }
+    let announced = crate::payment_notice::history_rows(drk, &coins).await?;
+    if !announced.is_empty() {
+        records.extend(announced);
+        // Like above: without a block first, then the newest.
+        records.sort_by_key(|record| {
+            let height = u32::try_from(record.block_height).unwrap_or(u32::MAX);
+            std::cmp::Reverse(height)
+        });
+    }
 
     Ok(records)
-}
-
-/// Strip the OMR envelope prefix from transaction bytes.
-///
-/// If the bytes start with `b"O2"`, parse memo/clue lengths and return
-/// only the raw tx bytes. Otherwise returns the input unchanged.
-fn strip_omr_envelope(data: &[u8]) -> Result<&[u8], String> {
-    strip_envelope(data)
-}
-
-fn extract_envelope_scheme(data: &[u8]) -> Option<u8> {
-    // If data has an OMR envelope, the scheme is always UnifOMR (the only supported scheme).
-    // The metadata field is now recipient-encrypted, so we can't parse the scheme byte.
-    let _env = parse_envelope(data)?;
-    Some(crate::memo::SCHEME_UNIFOMR)
-}
-
-fn extract_envelope_fhe_clue(data: &[u8]) -> Option<Vec<u8>> {
-    let env = parse_envelope(data)?;
-    if env.fhe_clue.is_empty() {
-        None
-    } else {
-        Some(env.fhe_clue.to_vec())
-    }
-}
-
-fn extract_envelope_omr_memo(data: &[u8]) -> Option<Vec<u8>> {
-    let env = parse_envelope(data)?;
-    if env.omr_memo.is_empty() {
-        None
-    } else {
-        Some(env.omr_memo.to_vec())
-    }
 }
 
 /// Invalidate transactions confirmed at heights above `rewind_height`.
@@ -994,52 +928,6 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_omr_envelope_with_tag() {
-        let omr_memo = vec![0x4F, 0x05, 0x03]; // 3-byte UnifOMR memo
-        let raw_tx = b"raw_transaction_data";
-        let envelope = wrap_envelope(&omr_memo, &[], raw_tx).unwrap();
-
-        let stripped = strip_omr_envelope(&envelope).unwrap();
-        assert_eq!(stripped, raw_tx);
-    }
-
-    #[test]
-    fn test_strip_omr_envelope_no_tag() {
-        let raw_tx = b"just_a_raw_transaction";
-        let stripped = strip_omr_envelope(raw_tx).unwrap();
-        assert_eq!(stripped, raw_tx);
-    }
-
-    #[test]
-    fn test_strip_omr_envelope_empty() {
-        let stripped = strip_omr_envelope(&[]).unwrap();
-        assert_eq!(stripped, &[] as &[u8]);
-    }
-
-    #[test]
-    fn test_strip_omr_envelope_too_short() {
-        let stripped = strip_omr_envelope(b"OM").unwrap();
-        assert_eq!(stripped, b"OM");
-    }
-
-    #[test]
-    fn test_envelope_preserves_large_unifomr_clue() {
-        let memo = crate::memo::build_omr_memo(&[1u8; 32], &[2u8; 32], None, Some(0x05)).unwrap();
-        // In production, memo would be encrypted. For this test, use plaintext as the metadata blob.
-        let (_sk, pk) = crate::unifomr::clue_keypair_from_wallet(&[9u8; 32], 0x01).unwrap();
-        let clue = crate::unifomr::build_omr_clue_from_pk(&pk);
-        assert!(
-            clue.len() > 255,
-            "UnifOMR clue must use O2 u32 length (multi-KB)"
-        );
-        let env = wrap_envelope(&memo, &clue, b"txbytes").unwrap();
-        let parsed = parse_envelope(&env).expect("O2 parse");
-        assert_eq!(parsed.fhe_clue, clue.as_slice());
-        // extract_envelope_scheme returns UNIFOMR when any envelope is present
-        assert_eq!(extract_envelope_scheme(&env), Some(0x05));
-    }
-
-    #[test]
     fn test_registered_clue_matches_receiver_detection_sk() {
         // Receiver wallet secret → registerable pk → sender clue → decrypt small error.
         //
@@ -1049,7 +937,6 @@ mod tests {
         //
         // Paper Param2 r'=149 assumes digest mod-switch (Q→Q'=q) which is not
         // yet wired. The interim R_PRIME=32768 can be exceeded by raw BFV noise.
-        // See docs/unifomr_mvp_limits.md SHIP NOTICE.
         let receiver_secret = [7u8; 32];
         let (sk, pk) = crate::unifomr::clue_keypair_from_wallet(&receiver_secret, 0x01).unwrap();
         let clue_bytes = crate::unifomr::build_omr_clue_from_pk(&pk);
@@ -1343,5 +1230,69 @@ mod tests {
         assert!(!is_merkle_root_not_found_err("ContractError::Custom(6)"));
         assert!(!is_merkle_root_not_found_err("DuplicateNullifier"));
         assert!(!is_merkle_root_not_found_err("request timed out"));
+    }
+
+    #[test]
+    fn described_payment_before_build_is_found_by_payment_output_index() {
+        use darkfi_money_contract::client::MoneyNote;
+        use darkfi_money_contract::model::DARK_TOKEN_ID;
+        use darkfi_money_contract::{
+            MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_FEE_NS_V1,
+            MONEY_CONTRACT_ZKAS_MINT_NS_V1,
+        };
+        use darkfi_sdk::crypto::{Blind, PublicKey, SecretKey};
+        use rand::rngs::OsRng;
+
+        let dir = std::env::temp_dir().join(format!("nh-tx-index-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let circuits = crate::zkas_cache::global_zkas_cache();
+        for (namespace, file) in [
+            (MONEY_CONTRACT_ZKAS_MINT_NS_V1, "mint_v1.zk"),
+            (MONEY_CONTRACT_ZKAS_BURN_NS_V1, "burn_v1.zk"),
+            (MONEY_CONTRACT_ZKAS_FEE_NS_V1, "fee_v1.zk"),
+        ] {
+            circuits.insert_bincode(
+                &MONEY_CONTRACT_ID.to_string(),
+                namespace,
+                crate::transfer::tests::bincode(file),
+            );
+        }
+        drk::rpc::set_zkas_lookup_fallback(Some(zkas_lookup_fallback));
+
+        let recipient = SecretKey::random(&mut OsRng);
+        let amount = 40_000_000u64;
+        let memo = b"coffee".to_vec();
+        smol::block_on(async {
+            let drk = crate::transfer::tests::wallet_with(&dir, &[100_000_000, 50_000_000]).await;
+            let payment = crate::transfer::Payment {
+                recipient: PublicKey::from_secret(recipient),
+                amount,
+                token: *DARK_TOKEN_ID,
+                spend_hook: None,
+                user_data: None,
+                blind: Blind::random(&mut OsRng),
+                memo: memo.clone(),
+            };
+            let notice =
+                crate::payment_notice::describe(network_byte(&drk), &payment.coin()).unwrap();
+            let tx = crate::transfer::build(&drk, payment).await.unwrap();
+            let idx = payment_output_index(&tx, &notice).await.unwrap();
+            let visible = crate::lightwallet_client::visible_money_outputs(&tx)
+                .await
+                .unwrap();
+            let output = visible.iter().find(|o| o.index == idx).unwrap();
+            assert_eq!(
+                output.coin,
+                crate::payment_notice::coin_of(&notice).unwrap().to_coin()
+            );
+            let decrypted: MoneyNote = output.note.decrypt(&recipient).unwrap();
+            assert_eq!(decrypted.value, amount);
+            assert_eq!(decrypted.memo, memo);
+
+            let mut wrong = notice;
+            wrong.value += 1;
+            assert!(payment_output_index(&tx, &wrong).await.is_err());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod omr;
 mod pool;
 mod rpc;
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub(crate) use tls::ring_crypto_provider;
 mod types;
 mod validation;
 
+pub use omr::*;
 pub use pool::*;
 use tls::*;
 pub use types::*;

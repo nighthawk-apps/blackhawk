@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Nighthawk Apps
  * Licensed under the MIT License.
  *
- * UnifOMR v2 RLWE clue cryptography (ePrint 2026/910 Param2):
+ * UnifOMR v4 RLWE clue cryptography (ePrint 2026/910 Param2):
  *   - Sparse ternary secret & randomness (h = 80) with NTT polynomial mul
  *   - Truncated `b` (\ell = 2) -> 2,573-byte clues via 20-bit bit-packing
  *   - Seed-compressed public keys (`a_seed || b`) -> 2,596 bytes
@@ -11,7 +11,7 @@
 
 use crate::ntt::{ntt_1024, pack_20bit, unpack_20bit};
 use crate::params::{
-    read_u16_le, CLUE_ELL, CLUE_H, CLUE_N, CLUE_Q, CLUE_VERSION, SCHEME_UNIFOMR,
+    read_u16_le, CLUE_ELL, CLUE_H, CLUE_N, CLUE_Q, CLUE_VERSION, SCHEME_UNIFOMR_V4,
     UNIFOMR_CLUE_DOMAIN, UNIFOMR_DET_DOMAIN, UNIFOMR_MAX_CLUE_SIZE,
 };
 use rand::rngs::StdRng;
@@ -19,10 +19,10 @@ use rand::{rng, CryptoRng, RngCore, SeedableRng};
 use std::sync::OnceLock;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Exact wire byte length of a UnifOMR v2 clue: 4 header + 2560 `a` + 5 `b` + 4 checksum.
+/// Exact wire byte length of a UnifOMR v4 clue: 4 header + 2560 `a` + 5 `b` + 4 checksum.
 pub const CLUE_WIRE_LEN: usize = 4 + (CLUE_N * 20).div_ceil(8) + (CLUE_ELL * 20).div_ceil(8) + 4;
 
-/// Exact wire byte length of a UnifOMR v2 clue public key: 4 header + 32 `a_seed` + 2560 `b`.
+/// Exact wire byte length of a UnifOMR v4 clue public key: 4 header + 32 `a_seed` + 2560 `b`.
 pub const CLUE_PK_WIRE_LEN: usize = 4 + 32 + (CLUE_N * 20).div_ceil(8);
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -122,7 +122,7 @@ pub(crate) fn sample_sparse_ternary<R: RngCore + CryptoRng>(
 /// Deterministically expand uniform ring polynomial `a` in `[0, q)` from a 32-byte seed.
 pub fn expand_a_from_seed(seed: &[u8; 32]) -> Vec<u64> {
     let mut h = blake3::Hasher::new();
-    h.update(b"DarkFi-UnifOMR-PK-A-v2");
+    h.update(b"DarkFi-UnifOMR-v4-CluePK-A");
     h.update(seed);
     let mut reader = h.finalize_xof();
     let mut a = Vec::with_capacity(CLUE_N);
@@ -190,7 +190,7 @@ impl RlwePublicKey {
         Self { a_seed, b }
     }
 
-    /// Generate a UnifOMR v2 clue encrypting `0^{\ell}` with `h_tilde = CLUE_H = 80`.
+    /// Generate a UnifOMR v4 clue encrypting `0^{\ell}` with `h_tilde = CLUE_H = 80`.
     pub fn encrypt_zeros<R: RngCore + CryptoRng>(&self, rng: &mut R) -> RlweCiphertext {
         let u = sample_sparse_ternary(CLUE_N, CLUE_H, rng);
         let pk_a = self.expand_a();
@@ -217,7 +217,7 @@ pub fn serialize_clue(ct: &RlweCiphertext) -> Vec<u8> {
     let ell = ct.b.len();
     let mut body = Vec::with_capacity(CLUE_WIRE_LEN);
     body.push(CLUE_VERSION);
-    body.push(SCHEME_UNIFOMR);
+    body.push(SCHEME_UNIFOMR_V4);
     body.extend_from_slice(&(n as u16).to_le_bytes());
     pack_20bit(&ct.a, &mut body);
     debug_assert_eq!(ell, CLUE_ELL);
@@ -234,7 +234,7 @@ pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
     if bytes[0] != CLUE_VERSION {
         return Err(format!("bad clue version {:02x}", bytes[0]));
     }
-    if bytes[1] != SCHEME_UNIFOMR {
+    if bytes[1] != SCHEME_UNIFOMR_V4 {
         return Err(format!("not UnifOMR clue (scheme {:02x})", bytes[1]));
     }
     let n = read_u16_le(bytes, 2)? as usize;
@@ -259,7 +259,7 @@ pub fn deserialize_clue(bytes: &[u8]) -> Result<RlweCiphertext, String> {
     Ok(RlweCiphertext { a, b })
 }
 
-/// Parse and LWEmongrass-validate a UnifOMR v2 RLWE clue in a single pass.
+/// Parse and LWEmongrass-validate a UnifOMR v4 RLWE clue in a single pass.
 pub fn parse_and_validate_clue(clue: &[u8]) -> Result<RlweCiphertext, String> {
     if clue.is_empty() {
         return Err("Clue cannot be empty".into());
@@ -304,7 +304,7 @@ pub fn derive_clue_seed(wallet_secret: &[u8], network: u8) -> Result<[u8; 32], S
     h.update(UNIFOMR_CLUE_DOMAIN);
     h.update(b"-KeyGen");
     h.update(&[network]);
-    h.update(&[SCHEME_UNIFOMR]);
+    h.update(&[SCHEME_UNIFOMR_V4]);
     Ok(*h.finalize().as_bytes())
 }
 
@@ -321,7 +321,7 @@ pub fn derive_det_seed(wallet_secret: &[u8], network: u8) -> Result<[u8; 32], St
     h.update(UNIFOMR_DET_DOMAIN);
     h.update(b"-KeyGen");
     h.update(&[network]);
-    h.update(&[SCHEME_UNIFOMR]);
+    h.update(&[SCHEME_UNIFOMR_V4]);
     Ok(*h.finalize().as_bytes())
 }
 
@@ -333,7 +333,7 @@ pub fn build_omr_clue_from_pk(pk: &RlwePublicKey) -> Vec<u8> {
 pub fn serialize_public_key(pk: &RlwePublicKey) -> Vec<u8> {
     let mut out = Vec::with_capacity(CLUE_PK_WIRE_LEN);
     out.push(CLUE_VERSION);
-    out.push(SCHEME_UNIFOMR);
+    out.push(SCHEME_UNIFOMR_V4);
     out.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
     out.extend_from_slice(&pk.a_seed);
     pack_20bit(&pk.b, &mut out);
@@ -344,7 +344,7 @@ pub fn deserialize_public_key(bytes: &[u8]) -> Result<RlwePublicKey, String> {
     if bytes.len() < 4 {
         return Err("pk too short".into());
     }
-    if bytes[0] != CLUE_VERSION || bytes[1] != SCHEME_UNIFOMR {
+    if bytes[0] != CLUE_VERSION || bytes[1] != SCHEME_UNIFOMR_V4 {
         return Err("bad pk header".into());
     }
     let n = read_u16_le(bytes, 2)? as usize;
@@ -391,7 +391,7 @@ pub fn clue_keypair_for_address(
     let seed = zeroize::Zeroizing::new(derive_clue_seed(wallet_secret, network)?);
     let sk = RlweSecretKey::from_seed(*seed);
     let mut h = blake3::Hasher::new_keyed(&seed);
-    h.update(b"DarkFi-UnifOMR-CluePK-Addr-v1");
+    h.update(b"DarkFi-UnifOMR-v4-CluePK-Addr");
     h.update(&[network]);
     h.update(payment_pubkey);
     let pk_seed = zeroize::Zeroizing::new(*h.finalize().as_bytes());

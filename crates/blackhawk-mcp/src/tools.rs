@@ -34,7 +34,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "darkfi_network_info",
-            "description": "Query GetLightInfo on darkfi-lightwalletd and verify protocol version 3.x and chain_name compatibility.",
+            "description": "Query GetLightInfo on darkfi-lightwalletd and verify protocol version 4.x and chain_name compatibility.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -54,7 +54,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "darkfi_omr_capabilities",
-            "description": "Query lightwalletd UnifOMR detection capabilities (enabled, scheme, false_positive_rate, max_range_per_request).",
+            "description": "Query lightwalletd UnifOMR detection capabilities (enabled, scheme).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -598,9 +598,9 @@ pub fn read_resource<B: DarkfiBackend>(backend: &B, uri: &str) -> Result<Value, 
             let summary = backend.runtime_config();
             let guide = format!(
                 "# DarkFi MCP Agent Guide\n\n\
-                 - **Protocol:** `darkfi.lightwallet` proto `{}` (`GetLightInfo` enforces matching major version `3.x` and `chain_name`).\n\
+                 - **Protocol:** `darkfi.lightwallet` proto `{}` (`GetLightInfo` enforces matching major version `4.x` and `chain_name`).\n\
                  - **Active runtime:** network=`{}`, endpoint=`{}`, wallet_configured=`{}`, allow_spend=`{}`, max_send_atomic=`{}`, allow_token_admin=`{}`, allow_dao_write=`{}`, allow_dao_key_export=`{}`.\n\
-                 - **Sync:** method=`{}`. Trial decryption is the standard method: the wallet downloads padded block ranges and decrypts them locally, so the server does not learn which notes are yours. UnifOMR is experimental and only used with `--strict-omr-only`.\n\
+                 - **Sync:** method=`{}`. Trial decryption is the standard method: the wallet downloads padded block ranges and decrypts them locally, so the server does not learn which notes are yours. UnifOMR v4 is experimental, meant for busy chains, and only used with `--unifomr-v4`. When it stops, `status` is `Error` and `status_message` says why; it never falls back to trial decryption.\n\
                  - **Units:** `1 DRK = 100_000_000` atomic units (up to 8 decimals). Default lightwallet transfer schedule fee is `5_420_000` atomic (`0.0542 DRK`).\n\
                  - **Flow:** `darkfi_network_info` -> `darkfi_wallet_sync_status` -> `darkfi_wallet_balance` -> `darkfi_estimate_fee` -> `darkfi_send_transfer` -> `darkfi_check_transaction`.\n\
                  - **Custom Tokens & DAOs:** `darkfi_token_*` admin calls require `--allow-token-admin`; DAO writes require `--allow-dao-write` (`darkfi_dao_fund` also enforces `--allow-spend` + `--max-send-atomic`); `darkfi_dao_export_role` outputs role secret keys and requires `--allow-dao-key-export`.\n\

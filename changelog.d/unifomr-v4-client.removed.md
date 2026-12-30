@@ -1,0 +1,2 @@
+- `SyncFallbackReason` values `MissingOmrClues`, `KeyPoolExpired`, `KeyPoolNotRegistered` and `Unknown`, and the sync status `Degraded`.
+- `false_positive_rate` and `max_range_per_request` in `darkfi_omr_capabilities` of `blackhawk-mcp`.

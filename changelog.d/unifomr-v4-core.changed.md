@@ -1,0 +1,5 @@
+- `blackhawk-unifomr` implements UnifOMR v4 (`unifomr-v4`, scheme byte `0x06`) and nothing older. Clues, clue keys, detection keys and digests of v3 are rejected.
+- Retrieving matches takes one request and an 885,504-byte answer per window, about a twentieth of v3, for at most 20 matches. Wallets upload 31.1 MiB of session keys per day, so v4 is meant for busy chains.
+- Wallets choose UnifOMR windows from published message counts and trial-decrypt quiet ranges.
+- The clue-key directory is a full snapshot of at most 512 entries, a temporary limit.
+- `fhe` is pinned to exactly 0.1.1, because its key and ciphertext encoding is part of the wire format.

@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Nighthawk Apps
  * Licensed under the MIT License.
  *
- * UnifOMR v2 BFV Partial-Decryption Detector (ePrint 2026/910 Param2):
+ * UnifOMR v4 BFV Partial-Decryption Detector (ePrint 2026/910 Param2):
  *   - Sparse ternary BFV secret key (h_BFV = 128)
  *   - Seed-compressed raw-NTT detection key (30.03 MiB vs 120 MiB)
  *   - Amortized clue-window precomputation (PreparedClueWindow)
@@ -12,8 +12,8 @@
  */
 
 use crate::clue::{
-    clue_keypair_from_wallet, derive_det_seed, deserialize_clue, sample_sparse_ternary,
-    validate_unifomr_clue, RlweCiphertext, RlweSecretKey,
+    clue_keypair_from_wallet, derive_det_seed, parse_and_validate_clue, sample_sparse_ternary,
+    RlweCiphertext, RlweSecretKey,
 };
 use crate::ntt::{
     center_u64_to_i64, mod_inv, ntt_4096, pack_20bit, pack_60bit, packed_60bit_len, unpack_20bit,
@@ -22,7 +22,7 @@ use crate::ntt::{
 use crate::params::{
     bfv_params, read_u16_le, read_u32_le, ClueNote, OmrError, BFV_DEGREE, BFV_SK_HAMMING_WEIGHT,
     CLUE_ELL, CLUE_N, CLUE_Q, DET_KEY_VERSION, DIGEST_FORMAT_VERSION, MAX_OMR_MESSAGES, R_PRIME,
-    SCHEME_UNIFOMR, UNIFOMR_SCHEME_NAME,
+    SCHEME_UNIFOMR_V4, UNIFOMR_SCHEME_NAME,
 };
 use fhe::bfv::{BfvParameters, Ciphertext, Encoding, Plaintext, SecretKey};
 use fhe_math::rq::traits::TryConvertFrom;
@@ -32,14 +32,17 @@ use rand::rngs::StdRng;
 use rand::{rng, RngCore, SeedableRng};
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-const MIN_RESPONSE_TIME: Duration = Duration::from_millis(100);
 const DET_KEY_HEADER_LEN: usize = 7;
 
+/// Exact length of a detection key: header, then a 32-byte seed and a packed
+/// 60-bit polynomial for each clue coefficient.
+pub const DETECTION_KEY_WIRE_LEN: usize =
+    DET_KEY_HEADER_LEN + CLUE_N * (32 + (BFV_DEGREE * 60).div_ceil(8));
+
 /// Encode sparse ternary BFV key into `SecretKeyProto { repeated sint64 coeffs = 1; }` bytes.
-fn encode_bfv_secret_key_proto(coeffs: &[i64]) -> Vec<u8> {
+pub(crate) fn encode_bfv_secret_key_proto(coeffs: &[i64]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(coeffs.len() + 64);
     for &c in coeffs {
         let zz = ((c << 1) ^ (c >> 63)) as u64;
@@ -62,10 +65,9 @@ fn encode_bfv_secret_key_proto(coeffs: &[i64]) -> Vec<u8> {
     out
 }
 
-/// Client-side UnifOMR v2 state (holds `det_sk` and `clue_sk`).
+/// Client-side UnifOMR v4 Round-1 state (holds `det_sk` and `clue_sk`).
 #[derive(ZeroizeOnDrop)]
 pub struct UnifOmrClient {
-    #[zeroize(skip)]
     pub det_sk: SecretKey,
     det_sk_coeffs: Vec<i64>,
     pub clue_sk: RlweSecretKey,
@@ -155,7 +157,7 @@ impl UnifOmrClient {
         })
     }
 
-    /// Build seed-compressed raw-NTT v3 detection key (`30.03 MiB`).
+    /// Build the seed-compressed raw-NTT detection key (`30.03 MiB`).
     pub fn build_detection_key(&self, network: u8) -> Result<Vec<u8>, String> {
         let degree = self.params.degree();
         let t = self.params.plaintext();
@@ -222,7 +224,7 @@ impl UnifOmrClient {
         let mut out = Vec::with_capacity(total_len);
         out.push(DET_KEY_VERSION);
         out.push(network);
-        out.push(SCHEME_UNIFOMR);
+        out.push(SCHEME_UNIFOMR_V4);
         out.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
         out.extend_from_slice(&(degree as u16).to_le_bytes());
         for res in entries {
@@ -231,7 +233,7 @@ impl UnifOmrClient {
         Ok(out)
     }
 
-    /// Decrypt v2 compact ModSW digest directly over `Z_q[X]/(X^D + 1)` via NTT.
+    /// Decrypt the compact mod-switched digest over `Z_q[X]/(X^D + 1)` via NTT.
     pub fn decrypt_digest_slots(&self, digest: &[u8]) -> Result<Vec<u64>, String> {
         if digest.len() < 5 {
             return Err("empty digest".into());
@@ -313,7 +315,13 @@ impl UnifOmrClient {
         let params = bfv_params()?;
         let t = params.plaintext();
         let degree = params.degree();
-        if message_count > 0 && slots.len() != message_count.div_ceil(degree) * degree {
+        // Also keeps the multiplication below from overflowing on 32-bit targets.
+        if message_count > MAX_OMR_MESSAGES {
+            return Err(
+                format!("window has {message_count} messages (max {MAX_OMR_MESSAGES})").into(),
+            );
+        }
+        if slots.len() != message_count.div_ceil(degree) * degree {
             return Err(format!(
                 "digest has {} slots; {message_count} messages need {} chunks",
                 slots.len(),
@@ -330,17 +338,6 @@ impl UnifOmrClient {
             .collect())
     }
 
-    /// Heights of the matching slots (sorted, de-duplicated).
-    pub fn range_check_matches(slots: &[u64], slot_heights: &[u32]) -> Result<Vec<u32>, OmrError> {
-        let mut out: Vec<u32> = Self::range_check_slots(slots, slot_heights.len())?
-            .into_iter()
-            .map(|i| slot_heights[i])
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        Ok(out)
-    }
-
     /// Decrypt a digest and return its matching message slots.
     pub fn decrypt_matching_slots(
         &self,
@@ -350,32 +347,9 @@ impl UnifOmrClient {
         let slots = self.decrypt_digest_slots(digest)?;
         Self::range_check_slots(&slots, message_count)
     }
-
-    pub fn decrypt_matching_heights(
-        &self,
-        digest: &[u8],
-        slot_heights: &[u32],
-    ) -> Result<Vec<u32>, OmrError> {
-        let slots = self.decrypt_digest_slots(digest)?;
-        Self::range_check_matches(&slots, slot_heights)
-    }
 }
 
-/// Reject client-supplied ciphertexts that are not fresh level-0 two-part ciphertexts.
-pub fn check_fresh_ciphertext(ct: &Ciphertext, params: &BfvParameters) -> Result<(), String> {
-    if ct.len() != 2 {
-        return Err(format!("expected 2 polynomials, got {}", ct.len()));
-    }
-    let level = params
-        .level_of_context(ct[0].ctx())
-        .map_err(|e| format!("ciphertext context: {e:?}"))?;
-    if level != 0 {
-        return Err(format!("expected level 0, got {level}"));
-    }
-    Ok(())
-}
-
-/// Parse v3 seed-compressed detection key directly into level-0 NTT polynomials.
+/// Parse a seed-compressed detection key directly into level-0 NTT polynomials.
 pub fn parse_detection_key(
     key: &[u8],
     params: &Arc<BfvParameters>,
@@ -390,7 +364,7 @@ pub fn parse_detection_key(
         ));
     }
     let network = key[1];
-    if key[2] != SCHEME_UNIFOMR {
+    if key[2] != SCHEME_UNIFOMR_V4 {
         return Err(format!("expected UnifOMR scheme, got {:02x}", key[2]));
     }
     let n = read_u16_le(key, 3)? as usize;
@@ -659,36 +633,11 @@ impl UnifOmrDetector {
     }
 }
 
-pub fn evaluate_padded(
-    detector: &UnifOmrDetector,
-    detection_key: &[u8],
-    block_notes: &[(u32, Vec<ClueNote>)],
-) -> Result<Vec<u8>, String> {
-    let start = Instant::now();
-    let out = detector.evaluate(detection_key, block_notes)?;
-    let elapsed = start.elapsed();
-    if elapsed < MIN_RESPONSE_TIME {
-        std::thread::sleep(MIN_RESPONSE_TIME - elapsed);
-    }
-    Ok(out)
-}
-
-pub fn encode_messages_padded(
-    detector: &UnifOmrDetector,
-    detection_key: &[u8],
-    messages: &[RlweCiphertext],
-) -> Result<Vec<u8>, String> {
-    let start = Instant::now();
-    let out = detector.encode_messages(detection_key, messages)?;
-    let elapsed = start.elapsed();
-    if elapsed < MIN_RESPONSE_TIME {
-        std::thread::sleep(MIN_RESPONSE_TIME - elapsed);
-    }
-    Ok(out)
-}
-
-/// [`flatten_messages`] that also keeps each kept message's companion value
-/// (e.g. its Round-2 PIR entry), in the same slot order.
+/// The window's messages: every note with a valid clue, in order, with its
+/// height and companion value (its encoded [`crate::PirMessage`] on a server).
+///
+/// The number of messages this keeps is the count a server publishes for
+/// [`crate::window`].
 pub fn flatten_messages_with<P: Clone>(
     block_notes: &[(u32, Vec<(ClueNote, P)>)],
 ) -> (Vec<RlweCiphertext>, Vec<u32>, Vec<P>) {
@@ -697,10 +646,7 @@ pub fn flatten_messages_with<P: Clone>(
     let mut extras = Vec::new();
     for (h, notes) in block_notes {
         for (note, extra) in notes {
-            if note.omr_clue.is_empty() {
-                continue;
-            }
-            if let Ok(ct) = crate::clue::parse_and_validate_clue(&note.omr_clue) {
+            if let Ok(ct) = parse_and_validate_clue(&note.omr_clue) {
                 messages.push(ct);
                 slot_heights.push(*h);
                 extras.push(extra.clone());
@@ -710,115 +656,46 @@ pub fn flatten_messages_with<P: Clone>(
     (messages, slot_heights, extras)
 }
 
+/// [`flatten_messages_with`] without companion values.
 pub fn flatten_messages(block_notes: &[(u32, Vec<ClueNote>)]) -> (Vec<RlweCiphertext>, Vec<u32>) {
     let mut messages = Vec::new();
     let mut slot_heights = Vec::new();
     for (h, notes) in block_notes {
         for note in notes {
-            if note.omr_clue.is_empty() {
-                continue;
-            }
-            if validate_unifomr_clue(&note.omr_clue).is_ok() {
-                if let Ok(ct) = deserialize_clue(&note.omr_clue) {
-                    messages.push(ct);
-                    slot_heights.push(*h);
-                }
+            if let Ok(ct) = parse_and_validate_clue(&note.omr_clue) {
+                messages.push(ct);
+                slot_heights.push(*h);
             }
         }
     }
     (messages, slot_heights)
 }
 
-pub fn cap_messages_to_whole_heights(
-    messages: &mut Vec<RlweCiphertext>,
-    slot_heights: &mut Vec<u32>,
-) -> Result<bool, OmrError> {
-    if messages.len() != slot_heights.len() {
-        return Err(format!(
-            "messages length {} != slot_heights length {}",
-            messages.len(),
-            slot_heights.len()
-        )
-        .into());
-    }
-    if messages.len() <= MAX_OMR_MESSAGES {
-        return Ok(false);
-    }
-    let boundary_h = slot_heights[MAX_OMR_MESSAGES - 1];
-    let mut cut = MAX_OMR_MESSAGES;
-    if slot_heights[MAX_OMR_MESSAGES] == boundary_h {
-        while cut > 0 && slot_heights[cut - 1] == boundary_h {
-            cut -= 1;
-        }
-        if cut == 0 {
-            return Err(format!(
-                "single height {boundary_h} exceeds MAX_OMR_MESSAGES ({MAX_OMR_MESSAGES})"
-            )
-            .into());
-        }
-    }
-    debug_assert!(cut <= MAX_OMR_MESSAGES);
-    messages.truncate(cut);
-    slot_heights.truncate(cut);
-    Ok(true)
-}
-
-pub fn pack_slot_heights(slot_heights: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(slot_heights.len() * 4);
-    for h in slot_heights {
-        out.extend_from_slice(&h.to_le_bytes());
-    }
-    out
-}
-
-pub fn unpack_slot_heights(bytes: &[u8]) -> Result<Vec<u32>, String> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err(format!(
-            "slot_heights length {} not a multiple of 4",
-            bytes.len()
-        ));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect())
-}
-
-pub fn validate_slot_heights(
-    slot_heights: &[u32],
-    padded_start: u32,
-    padded_end: u32,
-) -> Result<(), String> {
-    if slot_heights.len() > MAX_OMR_MESSAGES {
-        return Err(format!(
-            "slot_heights length {} exceeds DoS bound",
-            slot_heights.len()
-        ));
-    }
-    if slot_heights.windows(2).any(|w| w[1] < w[0]) {
-        return Err("slot_heights not non-decreasing".into());
-    }
-    if let (Some(&lo), Some(&hi)) = (slot_heights.first(), slot_heights.last()) {
-        if lo < padded_start || hi > padded_end {
-            return Err(format!(
-                "slot_heights [{lo}, {hi}] outside requested [{padded_start}, {padded_end}]"
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clue::{
-        clue_keypair_for_address, sample_gaussian_sigma_half, serialize_clue, serialize_public_key,
-        RlwePublicKey,
+        clue_keypair_for_address, deserialize_clue, sample_gaussian_sigma_half, serialize_clue,
+        serialize_public_key, validate_unifomr_clue, RlwePublicKey,
     };
     use crate::params::{CLUE_H, CLUE_VERSION};
-    use fhe::bfv::PublicKey;
+
+    fn matching_heights(client: &UnifOmrClient, digest: &[u8], heights: &[u32]) -> Vec<u32> {
+        let slots = client.decrypt_matching_slots(digest, heights.len());
+        slots.unwrap().into_iter().map(|i| heights[i]).collect()
+    }
+
+    #[test]
+    fn range_check_bounds_the_message_count() {
+        let check = UnifOmrClient::range_check_slots;
+        assert!(check(&[], 0).unwrap().is_empty());
+        assert!(check(&[0; BFV_DEGREE], 0).is_err());
+        assert!(check(&[], usize::MAX).is_err());
+        assert!(check(&[], usize::MAX - BFV_DEGREE + 2).is_err());
+        let most = vec![0; MAX_OMR_MESSAGES];
+        assert_eq!(check(&most, MAX_OMR_MESSAGES).unwrap().len(), most.len());
+        assert!(check(&most, MAX_OMR_MESSAGES + 1).is_err());
+    }
 
     #[test]
     fn test_ntt_matches_schoolbook_mul() {
@@ -880,7 +757,7 @@ mod tests {
     fn test_poison_clue_rejected() {
         let mut bad = vec![0u8; 100];
         bad[0] = CLUE_VERSION;
-        bad[1] = SCHEME_UNIFOMR;
+        bad[1] = SCHEME_UNIFOMR_V4;
         assert!(validate_unifomr_clue(&bad).is_err());
     }
 
@@ -892,9 +769,10 @@ mod tests {
         let mut r = rng();
         let clue = serialize_clue(&pk.encrypt_zeros(&mut r));
         let det_key = client.build_detection_key(0x01).unwrap();
+        assert_eq!(det_key.len(), DETECTION_KEY_WIRE_LEN);
         assert_eq!(det_key.len(), 31_490_055);
         let detector = UnifOmrDetector::new(0x01).unwrap();
-        assert_eq!(detector.scheme(), "unifomr-v2");
+        assert_eq!(detector.scheme(), "unifomr-v4");
         let notes = vec![(100u32, vec![ClueNote { omr_clue: clue }])];
         let digest = detector.evaluate(&det_key, &notes).unwrap();
         assert_eq!(
@@ -903,8 +781,7 @@ mod tests {
         );
         assert_eq!(digest.len(), 40_965);
         let (_, slot_heights) = flatten_messages(&notes);
-        let slots = client.decrypt_digest_slots(&digest).unwrap();
-        let matches = UnifOmrClient::range_check_matches(&slots, &slot_heights).unwrap();
+        let matches = matching_heights(&client, &digest, &slot_heights);
         assert_eq!(matches, vec![100]);
     }
 
@@ -937,9 +814,7 @@ mod tests {
         let (_, parsed) = parse_detection_key(&det_key, &detector.params).unwrap();
         let prepared = detector.prepare_window(&messages).unwrap();
         let digest = detector.evaluate_prepared(&parsed, &prepared).unwrap();
-        let matches = alice_client
-            .decrypt_matching_heights(&digest, &slot_heights)
-            .unwrap();
+        let matches = matching_heights(&alice_client, &digest, &slot_heights);
         assert_eq!(matches, vec![7, 23]);
     }
 
@@ -970,9 +845,7 @@ mod tests {
         let prepared = detector.prepare_window(&messages).unwrap();
         assert_eq!(prepared.chunk_count(), 2);
         let digest = detector.evaluate_prepared(&parsed, &prepared).unwrap();
-        let matches = alice_client
-            .decrypt_matching_heights(&digest, &slot_heights)
-            .unwrap();
+        let matches = matching_heights(&alice_client, &digest, &slot_heights);
         assert_eq!(matches, vec![10_000, 14_095, 14_096, 14_999]);
     }
 
@@ -995,72 +868,11 @@ mod tests {
     #[test]
     fn test_detection_key_rejects_bad_length_and_poison() {
         let params = bfv_params().unwrap();
-        let mut bad = vec![DET_KEY_VERSION, 0x01, SCHEME_UNIFOMR];
+        let mut bad = vec![DET_KEY_VERSION, 0x01, SCHEME_UNIFOMR_V4];
         bad.extend_from_slice(&(CLUE_N as u16).to_le_bytes());
         bad.extend_from_slice(&(BFV_DEGREE as u16).to_le_bytes());
         bad.extend_from_slice(&[0xFFu8; 64]);
         assert!(parse_detection_key(&bad, &params).is_err());
-
-        // Also test check_fresh_ciphertext rejects level-switched PIR ciphertexts.
-        let pir_params = crate::params::pir_bfv_params().unwrap();
-        let mut r = StdRng::seed_from_u64(5);
-        let sk = SecretKey::random(&pir_params, &mut r);
-        let pk = PublicKey::new(&sk, &mut r);
-        let pt = Plaintext::try_encode(&[1u64], Encoding::simd(), &pir_params).unwrap();
-        let mut switched: Ciphertext = <PublicKey as fhe_traits::FheEncrypter<
-            Plaintext,
-            Ciphertext,
-        >>::try_encrypt(&pk, &pt, &mut r)
-        .unwrap();
-        switched.switch_to_level(1).unwrap();
-        assert!(check_fresh_ciphertext(&switched, &pir_params)
-            .unwrap_err()
-            .contains("level"));
-    }
-
-    #[test]
-    fn test_clue_pk_len_and_validate_slot_heights() {
-        assert_eq!(crate::directory::clue_public_key_wire_len(), 2_596);
-        assert!(validate_slot_heights(&[10, 10, 15, 20], 10, 20).is_ok());
-        assert!(validate_slot_heights(&[12, 11], 10, 20).is_err());
-        assert!(validate_slot_heights(&[9, 12], 10, 20).is_err());
-        assert!(validate_slot_heights(&[12, 21], 10, 20).is_err());
-    }
-
-    #[test]
-    fn test_cap_messages_to_whole_heights() {
-        let n = MAX_OMR_MESSAGES + 10;
-        let empty = RlweCiphertext {
-            a: Vec::new(),
-            b: Vec::new(),
-        };
-        let mut messages = vec![empty.clone(); n];
-        let mut slot_heights = vec![1u32; MAX_OMR_MESSAGES - 5];
-        slot_heights.extend(std::iter::repeat_n(2u32, 15));
-        assert!(cap_messages_to_whole_heights(&mut messages, &mut slot_heights).unwrap());
-        assert_eq!(slot_heights.len(), MAX_OMR_MESSAGES - 5);
-        assert_eq!(messages.len(), MAX_OMR_MESSAGES - 5);
-
-        // Exact boundary at MAX_OMR_MESSAGES keeps all of height 1 without dropping it.
-        let mut exact_messages = vec![empty.clone(); MAX_OMR_MESSAGES + 3];
-        let mut exact_heights = vec![1u32; MAX_OMR_MESSAGES];
-        exact_heights.extend(std::iter::repeat_n(2u32, 3));
-        assert!(cap_messages_to_whole_heights(&mut exact_messages, &mut exact_heights).unwrap());
-        assert_eq!(exact_heights.len(), MAX_OMR_MESSAGES);
-        assert_eq!(exact_messages.len(), MAX_OMR_MESSAGES);
-
-        // Single height exceeding MAX_OMR_MESSAGES must return Err, never cut > cap.
-        let mut single_messages = vec![empty.clone(); MAX_OMR_MESSAGES + 1];
-        let mut single_heights = vec![7u32; MAX_OMR_MESSAGES + 1];
-        let err =
-            cap_messages_to_whole_heights(&mut single_messages, &mut single_heights).unwrap_err();
-        assert!(err.0.contains("exceeds MAX_OMR_MESSAGES"), "{err}");
-
-        // At or below cap returns Ok(false) untouched.
-        let mut small_messages = vec![empty; 4];
-        let mut small_heights = vec![1u32, 1, 2, 2];
-        assert!(!cap_messages_to_whole_heights(&mut small_messages, &mut small_heights).unwrap());
-        assert_eq!(small_messages.len(), 4);
     }
 
     #[test]
@@ -1128,9 +940,7 @@ mod tests {
         ];
         let (messages, slot_heights) = flatten_messages(&notes);
         let digest = detector.encode_messages(&det_key, &messages).unwrap();
-        let matches = client
-            .decrypt_matching_heights(&digest, &slot_heights)
-            .unwrap();
+        let matches = matching_heights(&client, &digest, &slot_heights);
         assert_eq!(matches, vec![10, 25]);
     }
 }

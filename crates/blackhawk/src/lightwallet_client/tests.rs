@@ -658,44 +658,13 @@ fn min_encrypted_note_len_covers_ephem_key_and_tag() {
 }
 
 #[test]
-fn proto_major_mismatch_lockstep_3x() {
-    assert!(!proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
-    assert!(!proto_major_mismatch("3.1.4", CLIENT_PROTO_VERSION));
-    assert!(proto_major_mismatch("2.2.0", CLIENT_PROTO_VERSION));
-    assert!(proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
+fn only_proto_4_servers_match() {
+    assert!(!proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
+    assert!(!proto_major_mismatch("4.1.4", CLIENT_PROTO_VERSION));
+    assert!(proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
+    assert!(proto_major_mismatch("5.0.0", CLIENT_PROTO_VERSION));
     assert!(proto_major_mismatch("", CLIENT_PROTO_VERSION));
     assert!(proto_major_mismatch("not-semver", CLIENT_PROTO_VERSION));
-}
-
-#[test]
-fn change_clue_indexes_skip_the_payment_output() {
-    assert!(non_payment_output_indexes(1, 0).is_empty());
-    assert_eq!(non_payment_output_indexes(3, 0), vec![1, 2]);
-    assert_eq!(non_payment_output_indexes(4, 2), vec![0, 1, 3]);
-}
-
-#[test]
-fn wallet_change_clue_is_not_copied_from_the_recipient() {
-    let secret = [9u8; 32];
-    let (_sk, pk) = crate::unifomr::clue_keypair_from_wallet(&secret, 1).unwrap();
-    let wallet_clue = crate::unifomr::build_omr_clue_from_pk(&pk);
-    let recipient_clue = vec![0xab; wallet_clue.len().max(1)];
-    let clues = clues_for_indexes(&[1, 2], &wallet_clue);
-    assert_eq!(clues.len(), 2);
-    assert!(clues.iter().all(|c| c.output_index != 0));
-    assert!(clues.iter().all(|c| c.omr_clue == wallet_clue));
-    assert!(clues
-        .iter()
-        .all(|c| c.omr_clue.as_slice() != recipient_clue.as_slice()));
-}
-
-#[test]
-fn pool_miss_detects_not_found_and_expiry() {
-    assert!(pool_digest_needs_reregister(
-        "GetUnifOmrDigestFromPool RPC: status: NotFound, message: \"handle expired\""
-    ));
-    assert!(pool_digest_needs_reregister("not found"));
-    assert!(!pool_digest_needs_reregister("transport error"));
 }
 
 #[test]
@@ -846,75 +815,6 @@ async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channe
     assert_eq!(fatal_calls, 1);
 }
 
-#[test]
-fn detection_key_pool_keys_by_endpoint_network_and_rejects_zero_expiry() {
-    let ep_a = "https://pool-test-a.example:9067";
-    let ep_b = "https://pool-test-b.example:9067";
-    let tag_1 = omr_secret_pool_tag(&[0x11; 32], 0x01);
-    let tag_2 = omr_secret_pool_tag(&[0x22; 32], 0x01);
-    assert_ne!(tag_1, tag_2);
-    clear_detection_key_pool();
-
-    // expires_unix == 0 must be rejected as expired (not stored, and rejected on read).
-    store_detection_handle(ep_a, 0x01, tag_1, vec![1, 2, 3], 0);
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 0).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 100).is_none());
-
-    // Valid future expiry is isolated by (endpoint, network, secret_tag).
-    store_detection_handle(ep_a, 0x01, tag_1, vec![0xAA; 16], 1_000);
-    store_detection_handle(ep_a, 0x01, tag_2, vec![0xAB; 16], 1_000);
-    store_detection_handle(ep_a, 0x02, tag_1, vec![0xBB; 16], 1_000);
-    store_detection_handle(ep_b, 0x01, tag_1, vec![0xCC; 16], 1_000);
-
-    assert_eq!(
-        fresh_detection_handle(ep_a, 0x01, tag_1, 500),
-        Some(vec![0xAA; 16])
-    );
-    assert_eq!(
-        fresh_detection_handle(ep_a, 0x01, tag_2, 500),
-        Some(vec![0xAB; 16])
-    );
-    assert_eq!(
-        fresh_detection_handle(ep_a, 0x02, tag_1, 500),
-        Some(vec![0xBB; 16])
-    );
-    assert_eq!(
-        fresh_detection_handle(ep_b, 0x01, tag_1, 500),
-        Some(vec![0xCC; 16])
-    );
-    // At or past expiry returns None.
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 1_000).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 1_001).is_none());
-
-    // Overwriting with expires_unix == 0 clears that entry without touching others.
-    store_detection_handle(ep_a, 0x01, tag_1, vec![0xDD; 16], 0);
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_none());
-    assert_eq!(
-        fresh_detection_handle(ep_a, 0x01, tag_2, 500),
-        Some(vec![0xAB; 16])
-    );
-    assert_eq!(
-        fresh_detection_handle(ep_a, 0x02, tag_1, 500),
-        Some(vec![0xBB; 16])
-    );
-
-    // invalidate_lightwallet_client_pool clears the detection key pool.
-    invalidate_lightwallet_client_pool();
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x02, tag_1, 500).is_none());
-    assert!(fresh_detection_handle(ep_b, 0x01, tag_1, 500).is_none());
-
-    // set_strict_omr_only(false) clears the detection key pool.
-    let engine = crate::lightwallet_sync::SyncEngine::new_strict(ep_a.to_string());
-    store_detection_handle(ep_a, 0x01, tag_1, vec![0xEE; 16], 2_000);
-    store_detection_handle(ep_a, 0x01, tag_2, vec![0xEF; 16], 2_000);
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_some());
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_some());
-    engine.set_strict_omr_only(false);
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_1, 500).is_none());
-    assert!(fresh_detection_handle(ep_a, 0x01, tag_2, 500).is_none());
-}
-
 #[tokio::test]
 async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
     use darkfi::tx::Transaction;
@@ -1039,24 +939,9 @@ async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
 // UnifOMR clue-key bucket and Round-2 stream bounds
 // =========================================================================
 
-/// `n` distinct 32-byte payment keys that hash to `bucket`.
-fn payment_keys_in_bucket(bucket: u32, n: usize) -> Vec<[u8; 32]> {
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0u32;
-    while out.len() < n {
-        let mut pk = [0u8; 32];
-        pk[..4].copy_from_slice(&i.to_le_bytes());
-        if blackhawk_unifomr::clue_key_bucket(&pk) == bucket {
-            out.push(pk);
-        }
-        i += 1;
-    }
-    out
-}
-
-fn clue_entry(payment_pubkey: [u8; 32]) -> lightwallet_proto::ClueKeyEntry {
+fn wire_clue_entry(byte: u8) -> lightwallet_proto::ClueKeyEntry {
     lightwallet_proto::ClueKeyEntry {
-        payment_pubkey: payment_pubkey.to_vec(),
+        payment_pubkey: vec![byte; 32],
         clue_public_key: vec![0x5A; blackhawk_unifomr::CLUE_PK_WIRE_LEN],
         key_version: blackhawk_unifomr::CLUE_KEY_VERSION,
         ownership_proof: vec![0x01; 64],
@@ -1064,156 +949,39 @@ fn clue_entry(payment_pubkey: [u8; 32]) -> lightwallet_proto::ClueKeyEntry {
 }
 
 #[test]
-fn clue_bucket_accepts_distinct_entries_and_finds_recipient() {
-    let bucket = 17;
-    let keys = payment_keys_in_bucket(bucket, 3);
-    let entries: Vec<_> = keys.iter().copied().map(clue_entry).collect();
-    validate_clue_key_bucket(bucket, &entries).unwrap();
-    validate_clue_key_bucket(bucket, &[]).unwrap();
-    let found = find_clue_key_entry(entries.clone(), &keys[1]).unwrap();
-    assert_eq!(found, entries[1]);
-    assert!(find_clue_key_entry(entries, &[0xEE; 32]).is_none());
-}
-
-#[test]
-fn clue_bucket_rejects_more_than_max_entries() {
-    let bucket = 3;
-    let max = blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES;
-    assert_eq!(max, 1024);
-    let keys = payment_keys_in_bucket(bucket, max + 1);
-    let mut entries: Vec<_> = keys.into_iter().map(clue_entry).collect();
-    let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
-    assert!(err.contains("1025 entries"), "{err}");
-    entries.pop();
-    validate_clue_key_bucket(bucket, &entries).unwrap();
-}
-
-#[test]
-fn clue_bucket_rejects_duplicate_payment_pubkey() {
-    let bucket = 200;
-    let keys = payment_keys_in_bucket(bucket, 2);
-    // The server offers two registrations for one recipient, so it would
-    // pick which clue key the sender uses.
-    let mut substitute = clue_entry(keys[0]);
-    substitute.clue_public_key = vec![0xA5; blackhawk_unifomr::CLUE_PK_WIRE_LEN];
-    substitute.key_version = 2;
-    let entries = vec![clue_entry(keys[0]), clue_entry(keys[1]), substitute];
-    let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
-    assert!(err.contains("entry 2 repeats"), "{err}");
-}
-
-#[test]
-fn clue_bucket_rejects_key_version_zero() {
-    let bucket = 9;
-    let keys = payment_keys_in_bucket(bucket, 2);
-    let mut zero = clue_entry(keys[1]);
-    zero.key_version = 0;
-    let err = validate_clue_key_bucket(bucket, &[clue_entry(keys[0]), zero]).unwrap_err();
-    assert!(err.contains("entry 1: key_version is 0"), "{err}");
-}
-
-#[test]
-fn clue_bucket_rejects_malformed_or_misfiled_entries() {
-    let bucket = 42;
-    let key = payment_keys_in_bucket(bucket, 1)[0];
-
-    let mut short_pk = clue_entry(key);
-    short_pk.payment_pubkey.pop();
-    let err = validate_clue_key_bucket(bucket, &[short_pk]).unwrap_err();
-    assert!(err.contains("payment_pubkey is 31 bytes"), "{err}");
-
-    let mut short_clue = clue_entry(key);
-    short_clue.clue_public_key.pop();
-    let err = validate_clue_key_bucket(bucket, &[short_clue]).unwrap_err();
-    assert!(err.contains("clue_public_key"), "{err}");
-
-    let other = payment_keys_in_bucket(bucket + 1, 1)[0];
-    let err = validate_clue_key_bucket(bucket, &[clue_entry(other)]).unwrap_err();
-    assert!(err.contains("another bucket"), "{err}");
-}
-
-#[test]
-fn clue_bucket_decode_cap_fits_a_full_bucket() {
-    use prost::Message;
-    let bucket = 77;
-    let entries: Vec<_> =
-        payment_keys_in_bucket(bucket, blackhawk_unifomr::MAX_CLUE_BUCKET_ENTRIES)
-            .into_iter()
-            .map(clue_entry)
-            .collect();
-    let encoded = lightwallet_proto::ClueKeyBucket { entries }.encoded_len();
-    assert!(
-        encoded <= MAX_CLUE_BUCKET_BYTES,
-        "{encoded} > {MAX_CLUE_BUCKET_BYTES}"
-    );
-}
-
-#[test]
-fn optional_block_hash_requires_32_bytes_when_present() {
-    assert_eq!(optional_block_hash(&[]).unwrap(), None);
-    assert_eq!(optional_block_hash(&[7u8; 32]).unwrap(), Some([7u8; 32]));
-    assert!(optional_block_hash(&[7u8; 31]).is_err());
-    assert!(optional_block_hash(&[7u8; 33]).is_err());
-}
-
-fn pir_chunk(
-    limb_index: u32,
-    stripes: usize,
-    ct_len: usize,
-) -> lightwallet_proto::PirMessagesChunk {
-    lightwallet_proto::PirMessagesChunk {
-        limb_index,
-        payload_ciphertexts: vec![vec![0x11; ct_len]; stripes],
+fn a_directory_answer_has_at_most_512_entries_with_whole_keys() {
+    let most = blackhawk_unifomr::MAX_DIRECTORY_ENTRIES;
+    assert_eq!(most, 512);
+    let entries = directory_entries_from_wire(vec![wire_clue_entry(1); most]).unwrap();
+    assert_eq!(entries.len(), most);
+    let err = directory_entries_from_wire(vec![wire_clue_entry(1); most + 1]).unwrap_err();
+    assert!(err.message.contains("513 entries"), "{err}");
+    for len in [0, 31, 33] {
+        let mut entry = wire_clue_entry(1);
+        entry.payment_pubkey = vec![1; len];
+        assert!(directory_entries_from_wire(vec![entry]).is_err());
     }
 }
 
 #[test]
-fn pir_chunk_must_be_next_limb_with_one_bounded_ciphertext_per_stripe() {
-    let max = blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
-    let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
-    validate_pir_chunk(&pir_chunk(0, 2, 33_000), 0, 2).unwrap();
-    validate_pir_chunk(&pir_chunk(5, 1, max), 5, 1).unwrap();
-
-    let err = validate_pir_chunk(&pir_chunk(1, 2, 100), 0, 2).unwrap_err();
-    assert!(err.contains("out of order"), "{err}");
-    let err = validate_pir_chunk(&pir_chunk(limbs as u32, 1, 100), limbs, 1).unwrap_err();
-    assert!(err.contains("more than"), "{err}");
-
-    // Extra stripes would grow memory before decode; fewer cannot decode.
-    let err = validate_pir_chunk(&pir_chunk(0, 3, 100), 0, 2).unwrap_err();
-    assert!(err.contains("3 ciphertexts (expected 2)"), "{err}");
-    let err = validate_pir_chunk(&pir_chunk(0, 1, 100), 0, 2).unwrap_err();
-    assert!(err.contains("1 ciphertexts (expected 2)"), "{err}");
-
-    let err = validate_pir_chunk(&pir_chunk(0, 1, max + 1), 0, 1).unwrap_err();
-    assert!(err.contains("ciphertext is"), "{err}");
-    let err = validate_pir_chunk(&pir_chunk(0, 1, 0), 0, 1).unwrap_err();
-    assert!(err.contains("ciphertext is 0 bytes"), "{err}");
-}
-
-#[test]
-fn pir_chunk_decode_cap_fits_a_full_chunk() {
-    use prost::Message;
-    let max = blackhawk_unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
-    for stripes in [1, blackhawk_unifomr::MAX_PIR_STRIPES] {
-        let chunk = pir_chunk(
-            blackhawk_unifomr::PIR_MESSAGE_LIMBS as u32 - 1,
-            stripes,
-            max,
-        );
-        assert!(chunk.encoded_len() <= pir_chunk_max_bytes(stripes));
-        assert!(pir_chunk_max_bytes(stripes) < stripes * (max + 64) + 64);
+fn range_counts_list_all_blocks_of_a_range_or_none() {
+    let count = |blocks: usize| lightwallet_proto::OmrRangeCount {
+        total: 7,
+        blocks: vec![0; blocks],
+    };
+    let counts = range_counts_from_wire(vec![count(0), count(1024)]).unwrap();
+    assert_eq!(counts[0].blocks, None);
+    assert_eq!(counts[1].blocks.as_ref().map(Vec::len), Some(1024));
+    for blocks in [1, 1023, 1025] {
+        assert!(range_counts_from_wire(vec![count(blocks)]).is_err());
     }
+    assert!(range_counts_from_wire(vec![count(0); MAX_RANGE_COUNTS]).is_ok());
+    assert!(range_counts_from_wire(vec![count(0); MAX_RANGE_COUNTS + 1]).is_err());
 }
-
-// =========================================================================
-// BH-01: gRPC message caps & streaming item/byte caps
-// =========================================================================
 
 #[test]
 fn grpc_decode_cap_is_lowered_and_stream_budget_enforces_item_and_byte_caps() {
     assert_eq!(MAX_GRPC_DECODING_BYTES, 16 * 1024 * 1024);
-    assert_eq!(MAX_GRPC_ENCODING_BYTES, 160 * 1024 * 1024);
 
     let mut by_items = StreamBudget::new("TestStream", 2, 1024);
     by_items.record(100).unwrap();
@@ -1380,7 +1148,7 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
                 }
                 "/darkfi.lightwallet.DarkFiLightWallet/GetBlock" => {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .max_encoding_message_size(MAX_GRPC_ENCODING_BYTES);
+                        .max_encoding_message_size(usize::MAX);
                     struct BlockSvc(Arc<Option<lightwallet_proto::CompactBlock>>);
                     impl tonic::server::UnaryService<lightwallet_proto::BlockHeight> for BlockSvc {
                         type Response = lightwallet_proto::CompactBlock;
@@ -1802,10 +1570,10 @@ fn cert_hostname_matches_never_falls_back_to_cn_when_any_san_exists() {
 }
 
 /// lightwalletd broadcasts first and reports a refused clue afterwards. The
-/// wallet must not take that for "never sent": it would free the inputs, and
-/// drop the only keys of a DAO that is on its way to the chain.
+/// payment is on its way then, so that is a success: an error would free the
+/// inputs, and drop the only keys of a DAO that is on its way to the chain.
 #[tokio::test]
-async fn a_transaction_sent_without_its_clue_may_have_landed() {
+async fn a_refused_clue_does_not_fail_a_transaction() {
     use crate::transactions::send_may_have_landed;
     let answer = |send_response| async {
         let svc = MockLwdGrpcService {
@@ -1814,7 +1582,11 @@ async fn a_transaction_sent_without_its_clue_may_have_landed() {
         };
         let (endpoint, handle) = spawn_mock_lwd(svc).await;
         let sent = LightwalletClient::new(&endpoint)
-            .send_transaction(vec![1], vec![5; 8], Vec::new())
+            .send_transaction(lightwallet_proto::RawTransaction {
+                data: vec![1],
+                omr_clue: vec![5; 8],
+                ..Default::default()
+            })
             .await;
         handle.abort();
         sent
@@ -1824,9 +1596,7 @@ async fn a_transaction_sent_without_its_clue_may_have_landed() {
         tx_hash: hash.clone(),
         ..Default::default()
     });
-    let err = no_clue.await.unwrap_err();
-    assert!(err.contains("clue_accepted=false"), "{err}");
-    assert!(send_may_have_landed(&err), "{err}");
+    assert_eq!(no_clue.await, Ok(hash.clone()));
 
     let bad_hash = answer(lightwallet_proto::SendResponse {
         clue_accepted: true,
@@ -1919,7 +1689,12 @@ async fn each_address_is_registered_over_its_own_circuit() {
     for address in 1..=3u8 {
         // The mock server does not know this method; only the connection counts.
         let _ = client
-            .register_clue_public_key(vec![address; 32], vec![1; 8], vec![2; 64], 1)
+            .register_clue_public_key(&blackhawk_unifomr::DirectoryEntry {
+                payment_pubkey: [address; 32],
+                clue_public_key: vec![1; 8],
+                key_version: 1,
+                ownership_proof: vec![2; 64],
+            })
             .await;
     }
     assert_eq!(circuits.load(Ordering::SeqCst), 4);

@@ -13,12 +13,12 @@ use darkfi_money_contract::client::transfer_v1::{
     TransferCallBuilder, TransferCallInput, TransferCallOutput,
 };
 use darkfi_money_contract::client::OwnCoin;
-use darkfi_money_contract::model::{TokenId, DARK_TOKEN_ID};
+use darkfi_money_contract::model::{CoinAttributes, TokenId, DARK_TOKEN_ID};
 use darkfi_money_contract::{
     MoneyFunction, MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_MINT_NS_V1,
 };
 use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
-use darkfi_sdk::crypto::{Blind, FuncId, PublicKey};
+use darkfi_sdk::crypto::{BaseBlind, Blind, FuncId, PublicKey};
 use darkfi_sdk::pasta::group::ff::Field;
 use darkfi_sdk::pasta::pallas;
 use darkfi_sdk::tx::ContractCall;
@@ -41,8 +41,24 @@ pub(crate) struct Payment {
     /// Contract that guards the paid coin, with its data.
     pub spend_hook: Option<FuncId>,
     pub user_data: Option<pallas::Base>,
+    /// Random blind of the paid coin.
+    pub blind: BaseBlind,
     /// Goes into the recipient's encrypted note.
     pub memo: Vec<u8>,
+}
+
+impl Payment {
+    /// The coin that this payment creates.
+    pub(crate) fn coin(&self) -> CoinAttributes {
+        CoinAttributes {
+            public_key: self.recipient,
+            value: self.amount,
+            token_id: self.token,
+            spend_hook: self.spend_hook.unwrap_or(FuncId::none()),
+            user_data: self.user_data.unwrap_or(pallas::Base::ZERO),
+            blind: self.blind,
+        }
+    }
 }
 
 /// Coins worth at least `target`: the first ones of `coins`, or the largest
@@ -128,28 +144,17 @@ async fn transfer_call(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let output =
-        |public_key, value, spend_hook: Option<FuncId>, user_data: Option<pallas::Base>| {
-            TransferCallOutput {
-                public_key,
-                value,
-                token_id: payment.token,
-                spend_hook: spend_hook.unwrap_or(FuncId::none()),
-                user_data: user_data.unwrap_or(pallas::Base::ZERO),
-                blind: Blind::random(&mut OsRng),
-            }
-        };
-    let mut outputs = vec![(
-        output(
-            payment.recipient,
-            payment.amount,
-            payment.spend_hook,
-            payment.user_data,
-        ),
-        payment.memo.clone(),
-    )];
+    let mut outputs = vec![(payment.coin(), payment.memo.clone())];
     if total > payment.amount {
-        outputs.push((output(own_key, total - payment.amount, None, None), vec![]));
+        let change = TransferCallOutput {
+            public_key: own_key,
+            value: total - payment.amount,
+            token_id: payment.token,
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            blind: Blind::random(&mut OsRng),
+        };
+        outputs.push((change, vec![]));
     }
     // The order must not tell which output is the change.
     outputs.shuffle(&mut OsRng);
@@ -201,7 +206,7 @@ async fn transfer_call(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use darkfi_money_contract::client::MoneyNote;
     use darkfi_money_contract::model::MoneyTransferParamsV1;
@@ -234,7 +239,7 @@ mod tests {
     }
 
     /// Bincode of a money circuit, compiled from its source.
-    fn bincode(file: &str) -> Vec<u8> {
+    pub(crate) fn bincode(file: &str) -> Vec<u8> {
         use darkfi::zkas::{Analyzer, Compiler, Lexer, Parser};
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../third_party/darkfi/src/contract/money/proof")
@@ -261,7 +266,7 @@ mod tests {
     }
 
     /// A wallet that owns `values` in DRK, one coin each.
-    async fn wallet_with(dir: &std::path::Path, values: &[u64]) -> Drk {
+    pub(crate) async fn wallet_with(dir: &std::path::Path, values: &[u64]) -> Drk {
         use drk::money::*;
         let ex = crate::try_shared_executor().unwrap();
         let drk = Drk::new(
@@ -362,6 +367,7 @@ mod tests {
                 token: *DARK_TOKEN_ID,
                 spend_hook: None,
                 user_data: None,
+                blind: Blind::random(&mut OsRng),
                 memo: b"rent".to_vec(),
             };
             build(&drk, payment).await.unwrap()
@@ -381,6 +387,113 @@ mod tests {
         assert!(tx.calls[1].data.is_money_fee());
         let fee: u64 = deserialize(&tx.calls[1].data.data[1..9]).unwrap();
         assert_eq!(fee, FEE);
+    }
+
+    /// A coin learned from a payment notice has zero value_blind and token_blind.
+    /// DarkFi spending creates fresh output blinds, so it spends like any other coin.
+    #[test]
+    fn a_coin_from_a_payment_notice_can_be_spent() {
+        let dir = std::env::temp_dir().join(format!("nh-notice-spend-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let circuits = crate::zkas_cache::global_zkas_cache();
+        for (namespace, file) in [
+            (MONEY_CONTRACT_ZKAS_MINT_NS_V1, "mint_v1.zk"),
+            (MONEY_CONTRACT_ZKAS_BURN_NS_V1, "burn_v1.zk"),
+            (MONEY_CONTRACT_ZKAS_FEE_NS_V1, "fee_v1.zk"),
+        ] {
+            circuits.insert_bincode(&MONEY_CONTRACT_ID.to_string(), namespace, bincode(file));
+        }
+        drk::rpc::set_zkas_lookup_fallback(Some(crate::transactions::zkas_lookup_fallback));
+        let recipient = SecretKey::random(&mut OsRng);
+        let amount = 50_000_000u64;
+        let (expected_nf, tx) = smol::block_on(async {
+            use darkfi_sdk::pasta::group::ff::PrimeField;
+            use drk::money::*;
+            let ex = crate::try_shared_executor().unwrap();
+            let drk = Drk::new(
+                darkfi_sdk::crypto::keypair::Network::Testnet,
+                dir.join("cache").to_string_lossy().into_owned(),
+                dir.join("wallet.db").to_string_lossy().into_owned(),
+                "test-pass".to_string(),
+                None,
+                &ex,
+                false,
+            )
+            .await
+            .unwrap();
+            drk.initialize_wallet().await.unwrap();
+            drk.initialize_money(&mut Vec::new()).await.unwrap();
+            drk.money_keygen(&mut Vec::new()).await.unwrap();
+            drk.set_default_address(1).await.unwrap();
+            let secret = drk.default_secret().await.unwrap();
+            let notice = blackhawk_chat_frames::PaymentNotice {
+                network: 1,
+                tx_hash: [0; 32],
+                hint_height: 1,
+                recipient: PublicKey::from_secret(secret).to_bytes(),
+                value: 100_000_000,
+                token_id: DARK_TOKEN_ID.to_bytes(),
+                coin_blind: Blind::<pallas::Base>::random(&mut OsRng).inner().to_repr(),
+            };
+            let attrs = crate::payment_notice::coin_of(&notice).unwrap();
+            let coin = attrs.to_coin();
+            let note = MoneyNote {
+                value: attrs.value,
+                token_id: attrs.token_id,
+                spend_hook: attrs.spend_hook,
+                user_data: attrs.user_data,
+                coin_blind: attrs.blind,
+                value_blind: Blind(pallas::Scalar::ZERO),
+                token_blind: Blind(pallas::Base::ZERO),
+                memo: Vec::new(),
+            };
+            let mut tree = drk.get_money_tree().await.unwrap();
+            tree.append(MerkleNode::from(coin.inner()));
+            let leaf_position = tree.mark().unwrap();
+            let own = OwnCoin {
+                coin,
+                note: note.clone(),
+                secret,
+                leaf_position,
+            };
+            let insert = format!(
+                "INSERT INTO {} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, NULL, '-');",
+                *MONEY_COINS_TABLE
+            );
+            let row: Vec<drk::walletdb::Value> = vec![
+                coin.to_bytes().to_vec().into(),
+                serialize(&note.value).into(),
+                serialize(&note.token_id).into(),
+                serialize(&note.spend_hook).into(),
+                serialize(&note.user_data).into(),
+                serialize(&note.coin_blind).into(),
+                serialize(&note.value_blind).into(),
+                serialize(&note.token_blind).into(),
+                serialize(&secret).into(),
+                serialize(&leaf_position).into(),
+                serialize(&note.memo).into(),
+            ];
+            drk.wallet.exec_sql(&insert, row).await.unwrap();
+            drk.cache
+                .insert_merkle_trees(&[(KVDB_MERKLE_TREES_MONEY, &tree)])
+                .unwrap();
+
+            let payment = Payment {
+                recipient: PublicKey::from_secret(recipient),
+                amount,
+                token: *DARK_TOKEN_ID,
+                spend_hook: None,
+                user_data: None,
+                blind: Blind::random(&mut OsRng),
+                memo: Vec::new(),
+            };
+            (own.nullifier(), build(&drk, payment).await.unwrap())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let transfer: MoneyTransferParamsV1 = deserialize(&tx.calls[0].data.data[1..]).unwrap();
+        assert_eq!(transfer.inputs.len(), 1);
+        assert_eq!(transfer.inputs[0].nullifier, expected_nf);
     }
 
     #[test]

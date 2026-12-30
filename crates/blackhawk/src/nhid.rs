@@ -39,8 +39,19 @@ pub const NHID_HRP: &str = "nhid";
 /// Payload version byte prepended to the 32-byte Ed25519 public key before Bech32m encoding.
 pub const NHID_PAYLOAD_VERSION: u8 = 0x01;
 
+/// Capability of a contact whose wallet reads clue keys and payment notices that
+/// arrive in the chat.
+pub const CAP_WALLET_FRAMES: &str = "omr4";
+
 /// Default capability tokens advertised on exported Nighthawk contact cards.
-pub const DEFAULT_CAPABILITIES: &[&str] = &["dm", "dr", "pq", "rtc-audio", "rtc-video"];
+pub const DEFAULT_CAPABILITIES: &[&str] = &[
+    "dm",
+    "dr",
+    "pq",
+    "rtc-audio",
+    "rtc-video",
+    CAP_WALLET_FRAMES,
+];
 
 const EXPECTED_MNEMONIC_WORDS: usize = 22;
 const NHID_ROOT_LEN: usize = 32;
@@ -902,7 +913,10 @@ mod tests {
             0,
             1,
             Some("  Alice  ".to_string()),
-            Vec::new(),
+            // Written out: the vector must not follow the defaults.
+            ["dm", "dr", "pq", "rtc-audio", "rtc-video"]
+                .map(str::to_string)
+                .to_vec(),
             1_700_000_000,
         )
         .expect("card");
@@ -1004,16 +1018,18 @@ mod tests {
 
         assert_eq!(
             card.capabilities,
-            vec!["dm", "dr", "pq", "rtc-audio", "rtc-video"]
+            vec!["dm", "dr", "pq", "rtc-audio", "rtc-video", "omr4"]
         );
         assert!(card.uri.starts_with("nighthawk://card?id=nhid1"));
-        assert!(card.uri.contains("cap=dm,dr,pq,rtc-audio,rtc-video"));
+        assert!(card.uri.contains("cap=dm,dr,pq,rtc-audio,rtc-video,omr4"));
         assert!(card.uri.contains(&format!("&q={}&", card.pq_public_b64)));
         assert_eq!(
             URL_SAFE_NO_PAD.decode(&card.pq_public_b64).unwrap().len(),
             blackhawk_pq::dm::PUBLIC_KEY_LEN
         );
         assert!(card.uri.contains("&n=Alice%20Smith"));
+        // A scanner still reads a QR code of this size.
+        assert!(card.uri.len() <= 2_000, "{} bytes", card.uri.len());
         assert!(!card.uri.contains("drk:"));
         assert!(!card.json.contains("drk:"));
 
@@ -1222,6 +1238,29 @@ mod tests {
         for g in groups {
             assert_eq!(g.len(), 5);
             assert!(g.chars().all(|ch| ch.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn unsigned_contact_imports_never_claim_omr4_or_pq() {
+        let key = bs58::encode([7u8; 32]).into_string();
+        for raw in [
+            format!("nighthawk://contact?k={key}&nick=Bob&dr=1&cap=omr4,pq"),
+            format!("!darkfi-dm-pubkey:{key}"),
+            key.clone(),
+            "drk:1234567890".to_string(),
+        ] {
+            let parsed = parse_contact_card(raw).expect("legacy import");
+            assert!(!parsed.signature_verified);
+            assert_eq!(parsed.nhid, None);
+            assert_eq!(parsed.pq_public_b64, None);
+            assert!(
+                !parsed
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == CAP_WALLET_FRAMES || cap == "pq"),
+                "{parsed:?}"
+            );
         }
     }
 }

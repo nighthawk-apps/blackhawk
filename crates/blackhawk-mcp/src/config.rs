@@ -25,9 +25,9 @@ pub struct WalletConfig {
     pub cache_path: PathBuf,
     /// Scan birthday height (`0` = tip, `> 0` = restore height, `-1` = genesis).
     pub birthday_height: i64,
-    /// Experimental: use only UnifOMR + Batch PIR. `false` is the standard
-    /// method, local trial decryption.
-    pub strict_omr_only: bool,
+    /// Experimental: sync with UnifOMR v4. `false` is the standard method,
+    /// local trial decryption.
+    pub unifomr_v4_enabled: bool,
     /// DarkFi 22-word mnemonic (zeroized on drop; redacted in `Debug`).
     pub mnemonic: Zeroizing<Vec<String>>,
     /// Wallet passphrase (zeroized on drop; redacted in `Debug`).
@@ -41,7 +41,7 @@ impl std::fmt::Debug for WalletConfig {
             .field("wallet_db_path", &self.wallet_db_path)
             .field("cache_path", &self.cache_path)
             .field("birthday_height", &self.birthday_height)
-            .field("strict_omr_only", &self.strict_omr_only)
+            .field("unifomr_v4_enabled", &self.unifomr_v4_enabled)
             .field("mnemonic", &"[REDACTED]")
             .field("wallet_pass", &"[REDACTED]")
             .finish()
@@ -103,8 +103,8 @@ pub fn usage_text() -> &'static str {
        --tor-cache-dir <DIR>                  Tor storage dir in walletless mode (env: DARKFI_TOR_CACHE_DIR)\n\
        --wallet-dir <DIR>                     Enable wallet mode in <DIR> (env: DARKFI_WALLET_DIR)\n\
        --birthday-height <HEIGHT>             0=tip, >0=restore height, -1=genesis (env: DARKFI_BIRTHDAY_HEIGHT)\n\
-       --strict-omr-only                      Experimental: UnifOMR + Batch PIR instead of the\n\
-                                              standard trial decryption (env: DARKFI_STRICT_OMR_ONLY=1)\n\
+       --unifomr-v4                           Experimental, for busy chains: UnifOMR instead of the\n\
+                                              standard trial decryption (env: DARKFI_UNIFOMR_V4=1)\n\
        --allow-spend                          Enable darkfi_send_transfer / darkfi_dao_fund (env: DARKFI_MCP_ALLOW_SPEND=1)\n\
        --max-send-atomic <ATOMIC>             Max single tx amount in atomic units (env: DARKFI_MCP_MAX_SEND_ATOMIC)\n\
        --allow-token-spend                    Allow non-DRK token transfers (env: DARKFI_MCP_ALLOW_TOKEN_SPEND=1)\n\
@@ -319,11 +319,11 @@ where
                 .map_err(|_| format!("invalid DARKFI_BIRTHDAY_HEIGHT `{v}`"))?,
             None => 0,
         };
-    let mut strict_omr_only =
-        match env_get("DARKFI_STRICT_OMR_ONLY").filter(|s| !s.trim().is_empty()) {
-            Some(v) => parse_bool_env(&v, "DARKFI_STRICT_OMR_ONLY")?,
-            None => false,
-        };
+    let mut unifomr_v4_enabled = match env_get("DARKFI_UNIFOMR_V4").filter(|s| !s.trim().is_empty())
+    {
+        Some(v) => parse_bool_env(&v, "DARKFI_UNIFOMR_V4")?,
+        None => false,
+    };
 
     let mut spend_policy = SpendPolicy {
         allow_spend: match env_get("DARKFI_MCP_ALLOW_SPEND").filter(|s| !s.trim().is_empty()) {
@@ -410,7 +410,7 @@ where
                     .parse::<i64>()
                     .map_err(|_| format!("invalid --birthday-height `{v}`"))?;
             }
-            "--strict-omr-only" => strict_omr_only = true,
+            "--unifomr-v4" => unifomr_v4_enabled = true,
             "--allow-spend" => spend_policy.allow_spend = true,
             "--max-send-atomic" => {
                 let v = take_val("--max-send-atomic")?;
@@ -494,7 +494,7 @@ where
             wallet_db_path,
             cache_path,
             birthday_height,
-            strict_omr_only,
+            unifomr_v4_enabled,
             mnemonic: words,
             wallet_pass: pass,
         })
@@ -744,7 +744,7 @@ mod tests {
 
         assert!(cfg.wallet.is_some());
         assert!(
-            !cfg.wallet.as_ref().unwrap().strict_omr_only,
+            !cfg.wallet.as_ref().unwrap().unifomr_v4_enabled,
             "trial decryption is the default sync method"
         );
         assert!(cfg.spend_policy.allow_spend);

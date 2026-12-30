@@ -15,7 +15,7 @@ const KEY_BLOCK_ANCHORS: &[u8] = b"block_anchors";
 /// Bytes of one stored anchor: big-endian height, then the hash.
 const ANCHOR_BYTES: usize = 4 + 32;
 
-/// How far below the tip strict UnifOMR reads block hashes.
+/// How far below the tip UnifOMR reads block hashes.
 ///
 /// The range depends on the tip alone, so asking for it does not name the
 /// wallet's scan cursor.
@@ -61,18 +61,14 @@ pub(super) fn save_block_anchors(drk: &drk::Drk, anchors: &[BlockAnchor]) -> Res
 pub(super) fn accept_window(
     drk: &drk::Drk,
     engine: &SyncEngine,
-    window: &PreparedOmrWindow,
+    window: &PreparedWindow,
 ) -> Result<(), String> {
-    let in_window =
-        |height| crate::sync_pipeline::in_scan_window(height, window.scan_start, window.scan_end);
-    let blocks: Vec<_> = window
-        .blocks
-        .iter()
-        .filter(|block| in_window(block.height))
-        .cloned()
-        .collect();
-    record_window_accepted_block(engine, &blocks);
-    // Strict UnifOMR downloads few blocks. The tip hash is known anyway.
+    for (height, hash) in &window.anchors {
+        if crate::sync_pipeline::in_scan_window(*height, window.scan_start, window.scan_end) {
+            engine.record_accepted_block(*height, hash);
+        }
+    }
+    // UnifOMR downloads few blocks. The tip hash is known anyway.
     let tip = engine.snapshot();
     let newest = engine.last_accepted_block().map(|(height, _)| height);
     if tip.chain_tip == window.scan_end && newest.is_none_or(|height| height < window.scan_end) {
@@ -114,7 +110,7 @@ pub(super) fn chain_was_replaced(
         .any(|(height, hash)| named.get(height).is_some_and(|served| served != hash))
 }
 
-/// What strict UnifOMR may ask to check the chain below its cursor. None of
+/// What UnifOMR may ask to check the chain below its cursor. None of
 /// these requests names the cursor.
 pub(super) trait ChainProbe {
     async fn tip(&self) -> Result<crate::lightwallet_client::ChainTipNotice, String>;
@@ -139,12 +135,12 @@ impl ChainProbe for crate::lightwallet_client::LightwalletClient {
     }
 }
 
-/// Strict UnifOMR never downloads the blocks around its cursor, so its windows
-/// cannot show that the chain below was replaced. Ask separately.
+/// A UnifOMR window does not name the block before it, so it cannot show that
+/// the chain below was replaced. Ask separately.
 ///
 /// A wallet more than [`TIP_PROBE_BLOCKS`] behind is checked only at its last
 /// snapshot height: anything closer would tell the server where it stopped.
-pub(super) async fn strict_chain_was_replaced(
+pub(super) async fn unifomr_chain_was_replaced(
     probe: &impl ChainProbe,
     anchors: &[BlockAnchor],
     tip: u32,
@@ -182,7 +178,7 @@ pub(super) async fn strict_chain_was_replaced(
     }
 }
 
-/// After strict UnifOMR passed a snapshot height, keep that block's hash. It
+/// After UnifOMR passed a snapshot height, keep that block's hash. It
 /// is the only kind of height a wallet that fell far behind can check.
 pub(super) async fn anchor_passed_snapshot(
     drk: &DrkPtr,
@@ -284,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_chain_check_errors_when_anchor_height_is_omitted_and_handles_u32_max() {
+    fn unifomr_chain_check_errors_when_anchor_height_is_omitted_and_handles_u32_max() {
         smol::block_on(async {
             let probe = StubProbe {
                 tip_notice: crate::lightwallet_client::ChainTipNotice {
@@ -295,7 +291,7 @@ mod tests {
                 },
                 hashes_resp: vec![(100, vec![1u8; 32])],
             };
-            let err = strict_chain_was_replaced(&probe, &[(95, [2u8; 32])], 100)
+            let err = unifomr_chain_was_replaced(&probe, &[(95, [2u8; 32])], 100)
                 .await
                 .unwrap_err();
             assert!(err.contains("omitted anchor height 95"), "{err}");
@@ -309,11 +305,13 @@ mod tests {
                 },
                 hashes_resp: vec![(u32::MAX - 1, vec![2u8; 32])],
             };
-            assert!(
-                !strict_chain_was_replaced(&max_probe, &[(u32::MAX - 1, [2u8; 32])], u32::MAX)
-                    .await
-                    .unwrap()
-            );
+            assert!(!unifomr_chain_was_replaced(
+                &max_probe,
+                &[(u32::MAX - 1, [2u8; 32])],
+                u32::MAX
+            )
+            .await
+            .unwrap());
         });
     }
 }

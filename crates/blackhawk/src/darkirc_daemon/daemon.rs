@@ -582,6 +582,12 @@ pub(super) fn send_chat_message_inner(
         ));
     }
 
+    if blackhawk_chat_frames::frame_kind(&message).is_some() {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "a chat message cannot start like a wallet message".into(),
+        ));
+    }
+
     let ratchet = dm_contact_uses_ratchet(&channel);
     let delivery_id = match (super::delivery::wants_ack(&message, ratchet), resend_id) {
         (true, Some(id)) => Some(id),
@@ -1061,6 +1067,7 @@ pub(super) async fn run_darkirc_daemon(
     let (ack_tx, ack_rx) = ack_queue();
     install_ack_queue(&ack_tx);
     let ack_task = ex.spawn(run_ack_sender(ack_rx));
+    let wallet_task = ex.spawn(super::wallet_frames::run_wallet_frames(callback.clone()));
     let ev_sub = event_graph.event_pub.clone().subscribe().await;
     let cb_clone = callback.clone();
     let relayed_ids_clone = Arc::clone(&relayed_ids);
@@ -1380,6 +1387,7 @@ pub(super) async fn run_darkirc_daemon(
     abandon_after("relay.cancel", relay_task.cancel()).await;
     remove_ack_queue(&ack_tx);
     abandon_after("acks.cancel", ack_task.cancel()).await;
+    abandon_after("wallet_frames.cancel", wallet_task.cancel()).await;
 
     clear_session_if_owner(generation).await;
 

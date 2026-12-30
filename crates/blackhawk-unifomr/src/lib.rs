@@ -2,25 +2,31 @@
  *
  * Copyright (C) 2026 Nighthawk Apps
  * Licensed under the MIT License.
- *
- * UnifOMR v2 (ePrint 2026/910 Param2) — pure-Rust RLWE clue cryptography,
- * BFV partial-decryption detector, fixed-shape message PIR, and the clue-key
- * directory (recipient-signed entries, bucketed lookup).
  */
 
-pub mod batch_pir;
+//! UnifOMR v4: private detection and retrieval of DarkFi payments.
+//!
+//! - [`clue`]: RLWE clues that senders attach to outputs (ePrint 2026/910,
+//!   Param2).
+//! - [`window`]: which blocks are read with UnifOMR, from public counts.
+//! - [`detector`]: Round 1. The server evaluates a wallet's encrypted
+//!   detection key over a window, and the wallet learns which messages match.
+//! - [`slot_heights`]: which block each message of a window belongs to.
+//! - [`pbc`] and [`compact_pir`]: Round 2. The wallet fetches up to 20
+//!   matching messages with a request and response of fixed size.
+//! - [`directory`]: the recipient-signed clue-key directory.
+
 pub mod clue;
+pub mod compact_pir;
 pub mod detector;
 pub mod directory;
-pub mod ntt;
+mod ntt;
 pub mod params;
+pub mod pbc;
 pub mod pir_message;
+pub mod slot_heights;
+pub mod window;
 
-pub use batch_pir::{
-    assemble_payloads, bytes_to_limbs, decode_length_prefixed_limbs, derive_pir_seed, limb_column,
-    limbs_to_bytes, pir_payload_limb_count, sealpir_stripe_count, BatchPirClient, BatchPirServer,
-    MAX_PIR_LIMBS, MAX_PIR_PAYLOAD_BYTES, PIR_LIMB_BYTES, UNIFOMR_PIR_DOMAIN,
-};
 pub use clue::{
     build_omr_clue_from_pk, clue_keypair_for_address, clue_keypair_from_wallet, derive_clue_seed,
     derive_det_seed, deserialize_clue, deserialize_public_key, expand_a_from_seed,
@@ -28,25 +34,28 @@ pub use clue::{
     validate_unifomr_clue, RlweCiphertext, RlwePublicKey, RlweSecretKey, CLUE_PK_WIRE_LEN,
     CLUE_WIRE_LEN,
 };
+pub use compact_pir::{
+    CompactPirClient, CompactPirDatabase, CompactPirEvalKey, CompactPirQuery, CompactPirRequest,
+    PIR_EVAL_KEY_WIRE_LEN, PIR_QUERY_CIPHERTEXT_BYTES, PIR_RESPONSE_CIPHERTEXT_BYTES,
+};
 pub use detector::{
-    cap_messages_to_whole_heights, check_fresh_ciphertext, encode_messages_padded, evaluate_padded,
-    flatten_messages, flatten_messages_with, pack_slot_heights, parse_detection_key,
-    unpack_slot_heights, validate_slot_heights, ParsedDetectionKey, PreparedClueChunk,
-    PreparedClueWindow, UnifOmrClient, UnifOmrDetector,
+    flatten_messages, flatten_messages_with, parse_detection_key, ParsedDetectionKey,
+    PreparedClueChunk, PreparedClueWindow, UnifOmrClient, UnifOmrDetector, DETECTION_KEY_WIRE_LEN,
 };
 pub use directory::{
-    clue_key_bucket, clue_pk_ownership_message, clue_public_key_wire_len, CLUE_BUCKET_COUNT,
-    CLUE_KEY_VERSION, CLUE_PK_OWNERSHIP_DOMAIN, MAX_CLUE_BUCKET_ENTRIES,
+    check_directory_space, check_key_update, clue_pk_ownership_message, clue_public_key_wire_len,
+    directory_epoch_id, find_directory_entry, validate_directory_snapshot, DirectoryEntry,
+    DirectoryEpochId, DirectoryMode, KeyUpdate, KeyUpdateError, CLUE_KEY_VERSION,
+    CLUE_PK_OWNERSHIP_DOMAIN, MAX_DIRECTORY_ENTRIES, OWNERSHIP_PROOF_LEN,
 };
-pub use params::{
-    bfv_params, packing_degree, pir_bfv_params, ClueNote, OmrError, BFV_DEGREE,
-    BFV_SK_HAMMING_WEIGHT, CLUE_BUCKET_BITS, CLUE_ELL, CLUE_ERROR_BOUND, CLUE_ERROR_SIGMA, CLUE_H,
-    CLUE_N, CLUE_PLAINTEXT_BITS, CLUE_Q, CLUE_VERSION, DET_KEY_VERSION, DIGEST_FORMAT_VERSION,
-    MAX_OMR_MESSAGES, MAX_PIR_STRIPES, R_PRIME, SCHEME_UNIFOMR, UNIFOMR_CLUE_BUCKET_DOMAIN,
-    UNIFOMR_CLUE_DOMAIN, UNIFOMR_DET_DOMAIN, UNIFOMR_MAX_CLUE_SIZE, UNIFOMR_SCHEME_NAME,
-};
+pub use params::*;
+pub use pbc::{BucketLayout, Schedule};
 pub use pir_message::{
-    message_limb_columns, message_stripes, PirMessage, MAX_PIR_METADATA_BYTES, MAX_PIR_NOTE_BYTES,
-    MAX_PIR_OUTPUT_INDEX, MAX_PIR_RESPONSE_CIPHERTEXT_BYTES, PIR_MESSAGE_LIMBS,
-    PIR_MESSAGE_MAX_BYTES,
+    decode_fixed_slot, encode_fixed_slot, PirMessage, MAX_PIR_METADATA_BYTES, MAX_PIR_NOTE_BYTES,
+    MAX_PIR_OUTPUT_INDEX, PIR_MESSAGE_MAX_BYTES,
+};
+pub use slot_heights::SlotHeights;
+pub use window::{
+    closed_range_count, group_first_range, needs_block_counts, plan_sync, RangeCount, Retrieval,
+    Segment, MAX_WINDOW_BLOCKS, MIN_WINDOW_MESSAGES, RANGE_BLOCKS,
 };

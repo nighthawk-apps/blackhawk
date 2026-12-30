@@ -5,9 +5,12 @@ pub(super) struct RpcAttemptErr {
     pub(super) retryable: bool,
 }
 
+/// Hash of a sent transaction, and whether the server kept its clues.
+type SentTransaction = (Vec<u8>, bool);
+
 impl LightwalletClient {
-    /// OMR requests allowed per minute before client-side throttling.
-    pub const OMR_RATE_LIMIT_PER_MIN: u32 = 6;
+    /// Session uploads and digests allowed per minute, as on the server.
+    pub const OMR_RATE_LIMIT_PER_MIN: u32 = 30;
     /// Chain tip requests allowed per minute before client-side throttling.
     /// An idle wallet already makes about 8 a minute, and sending or voting
     /// adds a few more. Past the limit a request waits for its turn.
@@ -81,8 +84,7 @@ impl LightwalletClient {
             } else {
                 Duration::from_secs(10)
             },
-            // Generous ceiling for UnifOMR v2 detection-key upload (~30 MiB) and
-            // streaming Batch PIR over Tor/Nym mixnet circuits.
+            // Generous ceiling for checkpoint downloads over Tor/Nym circuits.
             request_timeout: Duration::from_secs(1800),
             tls_pins,
             socks5_proxy,
@@ -1085,180 +1087,47 @@ impl LightwalletClient {
         Ok(updates)
     }
 
-    /// Query the server's OMR capabilities.
-    pub async fn get_omr_capabilities(&self) -> Result<OmrServerCapabilities, String> {
-        let timeout = self.fast_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-
-            let mut client = lwd_client(channel);
-
-            let resp = match client
-                .get_omr_capabilities(self.timed_request(lightwallet_proto::Empty {}, timeout))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(status) => {
-                    return Err(self
-                        .handle_rpc_status("GetOmrCapabilities RPC", status)
-                        .await);
-                }
-            };
-
-            let caps = resp.into_inner();
-            Ok(OmrServerCapabilities {
-                enabled: caps.enabled,
-                scheme: caps.scheme,
-                false_positive_rate: caps.false_positive_rate,
-                max_range_per_request: caps.max_range_per_request,
-            })
-        })
-        .await
-    }
-
-    pub async fn register_omr_clue(
-        &self,
-        tx_hash: Vec<u8>,
-        omr_clue: Vec<u8>,
-    ) -> Result<(), String> {
-        if tx_hash.len() != 32 {
-            return Err(format!("tx_hash must be 32 bytes, got {}", tx_hash.len()));
-        }
-        if omr_clue.is_empty() {
-            return Err("omr_clue cannot be empty".to_string());
-        }
-
-        let timeout = self.fast_rpc_timeout();
-        async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel);
-            if let Err(status) = client
-                .register_omr_clue(self.timed_request(
-                    lightwallet_proto::OmrClueRegistration {
-                        tx_hash,
-                        omr_clue,
-                        omr_clue_output_index: 0, // payment output
-                        // No recipient-encrypted metadata on the standalone
-                        // registration path; SendTransaction carries it instead.
-                        omr_metadata_enc: Vec::new(),
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                return Err(self.handle_rpc_status("RegisterOmrClue RPC", status).await);
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    /// Broadcast a raw DarkFi transaction (optionally with OMR clue) via lightwalletd.
+    /// Broadcast a transaction with its UnifOMR clues, if it has any. Returns
+    /// the transaction hash.
     ///
-    /// Prefer this over darkfid broadcast + standalone `RegisterOmrClue` so the
-    /// clue is bound to the same peer/session as the send (S12).
+    /// The clues go with it because lightwalletd takes them only from whoever
+    /// sent the transaction first. A refused clue does not make the payment
+    /// fail: it is on its way, and trial decryption finds it.
     pub async fn send_transaction(
         &self,
-        tx_data: Vec<u8>,
-        omr_clue: Vec<u8>,
-        omr_metadata_enc: Vec<u8>,
+        tx: lightwallet_proto::RawTransaction,
     ) -> Result<Vec<u8>, String> {
-        self.send_transaction_inner(tx_data, omr_clue, 0, omr_metadata_enc, Vec::new())
-            .await
-    }
-
-    /// Broadcast `tx_data` and attach wallet clues on every output except the
-    /// payment output. `payment_index` is where the recipient clue and metadata
-    /// are stored. Change and fee outputs get their own clues.
-    pub async fn send_transaction_with_wallet_clues(
-        &self,
-        tx_data: Vec<u8>,
-        omr_clue: Vec<u8>,
-        omr_metadata_enc: Vec<u8>,
-        wallet_secret: &[u8],
-        network: u8,
-        payment_index: u32,
-    ) -> Result<Vec<u8>, String> {
-        let extra =
-            match self_change_omr_clues(&tx_data, wallet_secret, network, payment_index, &omr_clue)
-                .await
-            {
-                Ok(clues) => clues,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "lightwallet-client",
-                        "sender change clues not attached: {e}"
-                    );
-                    Vec::new()
-                }
-            };
-        self.send_transaction_inner(tx_data, omr_clue, payment_index, omr_metadata_enc, extra)
-            .await
-    }
-
-    /// Broadcast a wallet-built contract transaction (DAO, token) with a clue on
-    /// each of `own_outputs`, for the secret beside its index, and, when
-    /// resolved, the recipient's clue on its output. Strict-OMR wallets only see
-    /// outputs with a clue.
-    pub async fn send_transaction_with_output_clues(
-        &self,
-        tx_data: Vec<u8>,
-        own_outputs: &[(u32, zeroize::Zeroizing<[u8; 32]>)],
-        recipient_clue: Option<(u32, Vec<u8>)>,
-        network: u8,
-    ) -> Result<Vec<u8>, String> {
-        let mut extra = Vec::new();
-        for (index, secret) in own_outputs {
-            let (_sk, pk) = crate::unifomr::clue_keypair_from_wallet(&secret[..], network)?;
-            extra.extend(fresh_clues_for_indexes(&[*index], &pk));
+        let with_clue = !tx.omr_clue.is_empty() || !tx.extra_omr_clues.is_empty();
+        let (tx_hash, clue_accepted) = self.send_raw_transaction(tx).await?;
+        if with_clue && !clue_accepted {
+            tracing::warn!(
+                target: "lightwallet-client",
+                "lightwalletd did not keep the UnifOMR clues of a transaction it sent"
+            );
         }
-        let (clue, clue_index) = match recipient_clue {
-            Some((index, clue)) => {
-                extra.retain(|c| c.output_index != index);
-                (clue, index)
-            }
-            None => (Vec::new(), 0),
-        };
-        self.send_transaction_inner(tx_data, clue, clue_index, Vec::new(), extra)
-            .await
+        Ok(tx_hash)
     }
 
-    pub(super) async fn send_transaction_inner(
+    /// Hash of the transaction, and whether the server kept its clues.
+    async fn send_raw_transaction(
         &self,
-        tx_data: Vec<u8>,
-        omr_clue: Vec<u8>,
-        omr_clue_output_index: u32,
-        omr_metadata_enc: Vec<u8>,
-        extra_omr_clues: Vec<lightwallet_proto::OutputOmrClue>,
-    ) -> Result<Vec<u8>, String> {
+        tx: lightwallet_proto::RawTransaction,
+    ) -> Result<SentTransaction, String> {
         let start = Instant::now();
-        if tx_data.is_empty() {
+        if tx.data.is_empty() {
             return Err("transaction data cannot be empty".into());
         }
         let timeout = Duration::from_secs(60);
         const MAX_TRIES: u32 = 3;
-        let mut result: Result<Vec<u8>, String> = Err("SendTransaction failed".into());
+        let mut result: Result<SentTransaction, String> = Err("SendTransaction failed".into());
         for attempt in 0..MAX_TRIES {
-            let tx_data_try = tx_data.clone();
-            let omr_clue_try = omr_clue.clone();
-            let omr_metadata_try = omr_metadata_enc.clone();
-            let extra_try = extra_omr_clues.clone();
-            let attempt_res: Result<Result<Vec<u8>, String>, (bool, String)> =
+            let tx = tx.clone();
+            let attempt_res: Result<Result<SentTransaction, String>, (bool, String)> =
                 async_compat::Compat::new(async move {
                     let channel = self.connect_channel().await.map_err(|e| (false, e))?;
                     let mut client = lwd_client(channel);
-                    let had_clue = !omr_clue_try.is_empty();
                     let resp = match client
-                        .send_transaction(self.timed_request(
-                            lightwallet_proto::RawTransaction {
-                                data: tx_data_try,
-                                omr_clue: omr_clue_try,
-                                omr_clue_output_index,
-                                omr_metadata_enc: omr_metadata_try,
-                                extra_omr_clues: extra_try,
-                            },
-                            timeout,
-                        ))
+                        .send_transaction(self.timed_request(tx, timeout))
                         .await
                     {
                         Ok(resp) => resp,
@@ -1282,13 +1151,6 @@ impl LightwalletClient {
                     if !inner.error.is_empty() {
                         return Ok(Err(format!("Server rejected transaction: {}", inner.error)));
                     }
-                    // Fail closed if a UnifOMR clue was supplied but not accepted.
-                    if had_clue && !inner.clue_accepted {
-                        return Ok(Err(format!(
-                            "{} clue_accepted=false — UnifOMR hint not stored",
-                            crate::transactions::SENT_BUT
-                        )));
-                    }
                     // Finding 5.5: validate tx_hash encoding consistency.
                     // DarkFi returns raw 32-byte hash; reject if server sends
                     // hex-encoded (64 bytes) or empty response.
@@ -1299,7 +1161,7 @@ impl LightwalletClient {
                             inner.tx_hash.len()
                         )));
                     }
-                    Ok(Ok(inner.tx_hash))
+                    Ok(Ok((inner.tx_hash, inner.clue_accepted)))
                 })
                 .await;
 
@@ -1379,156 +1241,6 @@ impl LightwalletClient {
             Ok(found.is_some())
         })
         .await
-    }
-
-    /// Upload one detection key. The returned handle is not logged.
-    pub async fn register_detection_key(
-        &self,
-        detection_key: Vec<u8>,
-    ) -> Result<(Vec<u8>, u64), String> {
-        if detection_key.is_empty() {
-            return Err("empty detection key not allowed".into());
-        }
-        self.omr_limiter.acquire().await?;
-        let result = self
-            .retry_unavailable("RegisterDetectionKey", || {
-                let key = detection_key.clone();
-                async move {
-                    async_compat::Compat::new(async {
-                        let channel =
-                            self.connect_channel()
-                                .await
-                                .map_err(|message| RpcAttemptErr {
-                                    message,
-                                    retryable: false,
-                                })?;
-                        let mut client =
-                            lwd_client(channel).max_encoding_message_size(MAX_GRPC_ENCODING_BYTES);
-                        let chunk_size = 1024 * 1024;
-                        let stream = async_stream::stream! {
-                            yield lightwallet_proto::DetectionKeyChunk {
-                                num_keys: 1,
-                                data: vec![],
-                                key_done: false,
-                            };
-                            let mut offset = 0;
-                            while offset < key.len() {
-                                let end_offset = (offset + chunk_size).min(key.len());
-                                let chunk_data = key[offset..end_offset].to_vec();
-                                offset = end_offset;
-                                yield lightwallet_proto::DetectionKeyChunk {
-                                    num_keys: 0,
-                                    data: chunk_data,
-                                    key_done: offset == key.len(),
-                                };
-                            }
-                        };
-                        let resp = match client
-                            .register_detection_key(
-                                self.timed_request(stream, self.request_timeout),
-                            )
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(status) => {
-                                return Err(self
-                                    .handle_rpc_attempt_status("RegisterDetectionKey RPC", status)
-                                    .await);
-                            }
-                        };
-                        let inner = resp.into_inner();
-                        if inner.handle.len() != 32 {
-                            return Err(RpcAttemptErr {
-                                message: format!(
-                                    "RegisterDetectionKey handle is {} bytes (expected 32)",
-                                    inner.handle.len()
-                                ),
-                                retryable: false,
-                            });
-                        }
-                        Ok((inner.handle, inner.expires_unix))
-                    })
-                    .await
-                }
-            })
-            .await;
-        self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
-    /// Digest for a previously registered detection key. The handle is not logged.
-    pub async fn get_unif_omr_digest_from_pool(
-        &self,
-        handle: &[u8],
-        start_height: u32,
-        end_height: u32,
-    ) -> Result<OmrDigest, String> {
-        validate_block_range(start_height, end_height)?;
-        if handle.len() != 32 {
-            return Err(format!(
-                "detection handle is {} bytes (expected 32)",
-                handle.len()
-            ));
-        }
-        self.omr_limiter.acquire().await?;
-        let handle = handle.to_vec();
-        let result = self
-            .retry_unavailable("GetUnifOmrDigestFromPool", || {
-                let handle_try = handle.clone();
-                async move {
-                    async_compat::Compat::new(async {
-                        let channel =
-                            self.connect_channel()
-                                .await
-                                .map_err(|message| RpcAttemptErr {
-                                    message,
-                                    retryable: false,
-                                })?;
-                        let mut client = lwd_client(channel);
-                        let resp = match client
-                            .get_unif_omr_digest_from_pool(self.timed_request(
-                                lightwallet_proto::PoolDigestRequest {
-                                    handle: handle_try,
-                                    start_height,
-                                    end_height,
-                                },
-                                self.request_timeout,
-                            ))
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(status) => {
-                                return Err(self
-                                    .handle_rpc_attempt_status(
-                                        "GetUnifOmrDigestFromPool RPC",
-                                        status,
-                                    )
-                                    .await);
-                            }
-                        };
-                        let inner = resp.into_inner();
-                        let window_end_hash =
-                            optional_block_hash(&inner.window_end_hash).map_err(|e| {
-                                RpcAttemptErr {
-                                    message: format!(
-                                        "GetUnifOmrDigestFromPool window_end_hash: {e}"
-                                    ),
-                                    retryable: false,
-                                }
-                            })?;
-                        Ok(OmrDigest {
-                            encrypted_digest: inner.encrypted_digest,
-                            slot_heights: inner.slot_heights,
-                            complete: inner.complete,
-                            window_end_hash,
-                        })
-                    })
-                    .await
-                }
-            })
-            .await;
-        self.metrics.omr_requests.fetch_add(1, Ordering::Relaxed);
-        result
     }
 
     /// Compact output bodies for a padded window. Callers fall back to
@@ -1855,86 +1567,6 @@ impl LightwalletClient {
         .await
     }
 
-    pub async fn register_clue_public_key(
-        &self,
-        payment_pubkey: Vec<u8>,
-        clue_public_key: Vec<u8>,
-        ownership_proof: Vec<u8>,
-        key_version: u64,
-    ) -> Result<(), String> {
-        let timeout = self.fast_rpc_timeout();
-        let result = async_compat::Compat::new(async {
-            // One connection is one Tor circuit. Addresses registered over the
-            // same one could be linked to each other.
-            let channel = if self.has_socks5_proxy() {
-                self.dial_fresh_channel().await?
-            } else {
-                self.connect_channel().await?
-            };
-            let mut client = lwd_client(channel);
-            if let Err(status) = client
-                .register_clue_public_key(self.timed_request(
-                    lightwallet_proto::CluePublicKeyRegistration {
-                        payment_pubkey,
-                        clue_public_key,
-                        ownership_proof,
-                        key_version,
-                    },
-                    timeout,
-                ))
-                .await
-            {
-                return Err(self
-                    .handle_rpc_status("RegisterCluePublicKey RPC", status)
-                    .await);
-            }
-            Ok(())
-        })
-        .await;
-        result
-    }
-
-    /// Every clue-key registration in one directory bucket, checked with
-    /// [`validate_clue_key_bucket`]. A response that fails any check is
-    /// refused whole.
-    pub async fn get_clue_key_bucket(
-        &self,
-        bucket: u32,
-    ) -> Result<Vec<lightwallet_proto::ClueKeyEntry>, String> {
-        if bucket >= blackhawk_unifomr::CLUE_BUCKET_COUNT {
-            return Err(format!("clue key bucket {bucket} is out of range"));
-        }
-        let timeout = self.fast_rpc_timeout();
-        let entries = async_compat::Compat::new(async {
-            let channel = self.connect_channel().await?;
-            let mut client = lwd_client(channel).max_decoding_message_size(MAX_CLUE_BUCKET_BYTES);
-            match client
-                .get_clue_key_bucket(
-                    self.timed_request(lightwallet_proto::ClueKeyBucketRequest { bucket }, timeout),
-                )
-                .await
-            {
-                Ok(resp) => Ok(resp.into_inner().entries),
-                Err(status) => Err(self.handle_rpc_status("GetClueKeyBucket RPC", status).await),
-            }
-        })
-        .await?;
-        validate_clue_key_bucket(bucket, &entries)?;
-        Ok(entries)
-    }
-
-    /// A recipient's clue-key registration, fetched privately by directory
-    /// bucket: the server learns only the bucket. `None` when unregistered.
-    /// The caller verifies the entry's ownership proof against the payment key.
-    pub async fn lookup_clue_key(
-        &self,
-        payment_pubkey: &[u8; 32],
-    ) -> Result<Option<lightwallet_proto::ClueKeyEntry>, String> {
-        let bucket = blackhawk_unifomr::clue_key_bucket(payment_pubkey);
-        let entries = self.get_clue_key_bucket(bucket).await?;
-        Ok(find_clue_key_entry(entries, payment_pubkey))
-    }
-
     /// Allowlisted BLE `NH_LWD_CTRL` relay. The gateway uses this process's
     /// TLS-pinned client; UnifOMR / compact-block methods are refused.
     pub async fn relay_mesh_ctrl(&self, method: &str, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -1961,28 +1593,20 @@ impl LightwalletClient {
                 .encode_to_vec())
             }
             "GetOmrCapabilities" => {
-                let c = self.get_omr_capabilities().await?;
+                let c = self
+                    .get_omr_capabilities()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(lightwallet_proto::OmrCapabilities {
                     enabled: c.enabled,
                     scheme: c.scheme,
-                    false_positive_rate: c.false_positive_rate,
-                    max_range_per_request: c.max_range_per_request,
                 }
                 .encode_to_vec())
             }
             "SendTransaction" => {
                 let tx = lightwallet_proto::RawTransaction::decode(body)
                     .map_err(|e| format!("SendTransaction decode: {e}"))?;
-                let clue_accepted = !tx.omr_clue.is_empty();
-                let hash = self
-                    .send_transaction_inner(
-                        tx.data,
-                        tx.omr_clue,
-                        tx.omr_clue_output_index,
-                        tx.omr_metadata_enc,
-                        tx.extra_omr_clues,
-                    )
-                    .await?;
+                let (hash, clue_accepted) = self.send_raw_transaction(tx).await?;
                 Ok(lightwallet_proto::SendResponse {
                     tx_hash: hash,
                     error: String::new(),
@@ -1992,117 +1616,6 @@ impl LightwalletClient {
             }
             _ => Err("not allowlisted".into()),
         }
-    }
-
-    /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
-    /// Returns every limb's stripe responses (`[limb][stripe]`), always
-    /// `PIR_MESSAGE_LIMBS` of them, in order, with one bounded ciphertext per
-    /// query stripe. `expected_end_hash` is the Round-1 `window_end_hash`:
-    /// lightwalletd answers ABORTED if the window's chain changed since.
-    pub async fn fetch_pir_messages(
-        &self,
-        query_ciphertexts: Vec<Vec<u8>>,
-        start_height: u32,
-        end_height: u32,
-        expected_end_hash: Option<[u8; 32]>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
-        validate_block_range(start_height, end_height)?;
-        let stripes = query_ciphertexts.len();
-        if stripes == 0 || stripes > blackhawk_unifomr::MAX_PIR_STRIPES {
-            return Err(format!(
-                "FetchPirMessages needs 1..={} stripe queries, got {stripes}",
-                blackhawk_unifomr::MAX_PIR_STRIPES
-            ));
-        }
-        let timeout = self.stream_rpc_timeout().max(Duration::from_secs(120));
-        let limbs = blackhawk_unifomr::PIR_MESSAGE_LIMBS;
-        let expected_end_hash = expected_end_hash.map(|h| h.to_vec()).unwrap_or_default();
-        let result = self
-            .retry_unavailable("FetchPirMessages", || {
-                let queries = query_ciphertexts.clone();
-                let expected_end_hash = expected_end_hash.clone();
-                async move {
-                    async_compat::Compat::new(async {
-                        let channel =
-                            self.connect_channel()
-                                .await
-                                .map_err(|message| RpcAttemptErr {
-                                    message,
-                                    retryable: false,
-                                })?;
-                        let mut client = lwd_client(channel)
-                            .max_decoding_message_size(pir_chunk_max_bytes(stripes));
-                        let mut stream = match client
-                            .fetch_pir_messages(self.timed_request(
-                                lightwallet_proto::PirMessagesRequest {
-                                    start_height,
-                                    end_height,
-                                    query_ciphertexts: queries,
-                                    expected_end_hash,
-                                },
-                                timeout,
-                            ))
-                            .await
-                        {
-                            Ok(resp) => resp.into_inner(),
-                            Err(status) => {
-                                return Err(self
-                                    .handle_rpc_attempt_status("FetchPirMessages RPC", status)
-                                    .await);
-                            }
-                        };
-                        let mut budget = StreamBudget::new(
-                            "FetchPirMessages",
-                            limbs,
-                            limbs.saturating_mul(pir_chunk_max_bytes(stripes)),
-                        );
-                        let mut out = Vec::with_capacity(limbs);
-                        loop {
-                            match stream.message().await {
-                                Ok(Some(chunk)) => {
-                                    use prost::Message;
-                                    budget.record(chunk.encoded_len()).map_err(|message| {
-                                        RpcAttemptErr {
-                                            message,
-                                            retryable: false,
-                                        }
-                                    })?;
-                                    validate_pir_chunk(&chunk, out.len(), stripes).map_err(
-                                        |message| RpcAttemptErr {
-                                            message,
-                                            retryable: false,
-                                        },
-                                    )?;
-                                    out.push(chunk.payload_ciphertexts);
-                                }
-                                Ok(None) if out.len() == limbs => break,
-                                Ok(None) => {
-                                    return Err(RpcAttemptErr {
-                                        message: format!(
-                                            "FetchPirMessages ended after {} of {limbs} limbs",
-                                            out.len()
-                                        ),
-                                        retryable: false,
-                                    });
-                                }
-                                Err(status) => {
-                                    return Err(self
-                                        .handle_rpc_attempt_status(
-                                            "FetchPirMessages stream",
-                                            status,
-                                        )
-                                        .await);
-                                }
-                            }
-                        }
-                        Ok(out)
-                    })
-                    .await
-                }
-            })
-            .await;
-        self.metrics.pir_requests.fetch_add(1, Ordering::Relaxed);
-        result
     }
 
     /// Retrieve Merkle tree state at historical or tip height and verify

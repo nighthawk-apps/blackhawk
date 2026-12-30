@@ -21,6 +21,7 @@ mod dm_crypto;
 #[cfg(test)]
 mod tests;
 mod transport;
+pub(crate) mod wallet_frames;
 
 pub use daemon::*;
 pub use delivery::dm_retry_delay_secs;
@@ -77,19 +78,25 @@ pub(super) fn dispatch_darkirc_message(
 /// Route one decrypted event: acknowledgements become `on_delivered`, texts go
 /// to `on_message` (as `nhmsg:<id>` when enveloped) and incoming enveloped
 /// texts are acknowledged. Every copy is acknowledged, because a resend means
-/// the sender never saw the earlier acknowledgement.
+/// the sender never saw the earlier acknowledgement. Wallet frames take their
+/// own way ([`wallet_frames`]).
 fn handle_presented(
     cb: &dyn DarkircEventCallback,
     event_id: String,
     shown: PresentedPrivmsg,
     timestamp: u64,
 ) {
-    if let Some(id) = shown.ack_for {
+    if let Some(id) = shown.ack_for.clone() {
         if !shown.is_outgoing {
+            wallet_frames::on_ack(&shown, &id);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cb.on_delivered(shown.channel, id);
             }));
         }
+        return;
+    }
+    if let Some(kind) = blackhawk_chat_frames::frame_kind(&shown.msg) {
+        wallet_frames::on_frame(cb, shown, kind, timestamp);
         return;
     }
     let event_id = match &shown.message_id {

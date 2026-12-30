@@ -279,22 +279,6 @@ pub struct OutputOmrClue {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct OmrClueRegistration {
-    /// 32-byte blake3 transaction hash
-    #[prost(bytes = "vec", tag = "1")]
-    pub tx_hash: ::prost::alloc::vec::Vec<u8>,
-    /// FHE / UnifOMR clue bytes
-    #[prost(bytes = "vec", tag = "2")]
-    pub omr_clue: ::prost::alloc::vec::Vec<u8>,
-    /// Output index (default 0 = payment output).
-    #[prost(uint32, tag = "3")]
-    pub omr_clue_output_index: u32,
-    /// Recipient-encrypted OMR metadata.
-    #[prost(bytes = "vec", tag = "4")]
-    pub omr_metadata_enc: ::prost::alloc::vec::Vec<u8>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SendResponse {
     /// Transaction hash if successful
     #[prost(bytes = "vec", tag = "1")]
@@ -365,24 +349,70 @@ pub struct LightInfo {
     #[prost(uint64, tag = "11")]
     pub tip_fetched_unix: u64,
 }
-/// Server-chosen handle for a pooled detection key.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct DetectionKeyHandle {
-    /// 32 bytes, chosen by the server. Not derived from the key.
+pub struct OmrCapabilities {
+    /// Whether UnifOMR is enabled on this server
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    /// "unifomr-v4" when enabled, else empty
+    #[prost(string, tag = "2")]
+    pub scheme: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OmrRangeCountsRequest {
+    /// Range r covers the heights 1024 * r to 1024 * r + 1023.
+    #[prost(uint32, tag = "1")]
+    pub first_range: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OmrRangeCounts {
+    /// Tip the counts belong to. A range is closed when its last height is at or
+    /// below the tip.
+    #[prost(uint32, tag = "1")]
+    pub tip_height: u32,
+    /// Consecutive closed ranges from first_range on, at most 512. If there are
+    /// more, ask again with a higher first_range. Empty when first_range is not
+    /// closed.
+    #[prost(message, repeated, tag = "2")]
+    pub ranges: ::prost::alloc::vec::Vec<OmrRangeCount>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OmrRangeCount {
+    /// Messages (outputs with a UnifOMR slot) in the range
+    #[prost(uint32, tag = "1")]
+    pub total: u32,
+    /// Messages per block, 1,024 values. Present exactly when total is above
+    /// 32,768, because such a range is split at block boundaries.
+    #[prost(uint32, repeated, tag = "2")]
+    pub blocks: ::prost::alloc::vec::Vec<u32>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OmrSessionKeyChunk {
+    /// Next bytes of detection_key || evaluation_key
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OmrSessionHandle {
+    /// 32 random bytes, chosen by the server. Not derived from the keys.
     #[prost(bytes = "vec", tag = "1")]
     pub handle: ::prost::alloc::vec::Vec<u8>,
-    /// Unix seconds when the server drops this handle.
+    /// Unix seconds when the server drops the session
     #[prost(uint64, tag = "2")]
     pub expires_unix: u64,
 }
-/// Digest window for a pooled detection key: the inclusive height range
-/// \[start_height, end_height\].
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PoolDigestRequest {
+pub struct OmrDigestRequest {
     #[prost(bytes = "vec", tag = "1")]
     pub handle: ::prost::alloc::vec::Vec<u8>,
+    /// Inclusive height range of one published window
     #[prost(uint32, tag = "2")]
     pub start_height: u32,
     #[prost(uint32, tag = "3")]
@@ -391,148 +421,96 @@ pub struct PoolDigestRequest {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OmrDigestResponse {
-    /// FHE encrypted digest containing the matching block heights.
-    /// Paper-faithful per-message packing: window clues are flattened in canonical
-    /// order (height asc, then output order) and packed one clue per SIMD slot.
-    /// For multi-key requests: length-prefixed frames, one digest per key
-    /// (\[u32 LE len\]\[digest\]…), decrypted client-side with the matching key.
-    /// The client decrypts this locally.
+    /// BFV digest with one SIMD slot per message, decrypted by the wallet
     #[prost(bytes = "vec", tag = "1")]
     pub encrypted_digest: ::prost::alloc::vec::Vec<u8>,
-    /// Whether the digest covers the full requested range. false ⇒ the server
-    /// truncated at a whole-height boundary (> MAX_OMR_MESSAGES clues); the client
-    /// must clamp its persisted scan height to the covered range (max slot_heights).
-    #[prost(bool, tag = "2")]
-    pub complete: bool,
-    /// Packed little-endian u32 slot → block-height map (length = message count).
-    /// slot_heights\[i\] is the block height of the clue packed into SIMD slot i;
-    /// slots beyond this length are padding. Identical for every key in a
-    /// multi-key response.
-    #[prost(bytes = "vec", tag = "3")]
+    /// start_height u32 LE, then one u16 LE message count per block of the window
+    #[prost(bytes = "vec", tag = "2")]
     pub slot_heights: ::prost::alloc::vec::Vec<u8>,
-    /// 32-byte hash of the block at the request's end_height: the chain the
-    /// digest was computed over. The client echoes it as
-    /// PirMessagesRequest.expected_end_hash so Round 2 reads the same chain.
-    #[prost(bytes = "vec", tag = "4")]
+    /// 32-byte hash of the block at end_height, sent back in Round 2
+    #[prost(bytes = "vec", tag = "3")]
     pub window_end_hash: ::prost::alloc::vec::Vec<u8>,
 }
-/// Client-streaming message for RegisterDetectionKey. The first chunk carries
-/// num_keys. Every chunk carries raw detection key bytes. Multiple keys are
-/// sent sequentially: finish key 0's bytes, then key 1's bytes, etc. Each key
-/// boundary is indicated by `key_done = true` on the last chunk of that key.
-/// The digest range is chosen later, per PoolDigestRequest.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct DetectionKeyChunk {
-    /// Expected number of detection keys that will follow (cap 16). Only read
-    /// from the first chunk.
+pub struct CompactPirRequest {
+    /// Handle, start_height and end_height of the Round-1 request
+    #[prost(bytes = "vec", tag = "1")]
+    pub handle: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub start_height: u32,
     #[prost(uint32, tag = "3")]
-    pub num_keys: u32,
-    /// Raw detection key bytes (partial or complete).
-    /// Recommended chunk size: 1 MiB (1_048_576 bytes).
+    pub end_height: u32,
+    /// OmrDigestResponse.window_end_hash. Required.
     #[prost(bytes = "vec", tag = "4")]
-    pub data: ::prost::alloc::vec::Vec<u8>,
-    /// Set to true on the last chunk of each individual key.  The server
-    /// uses this to delimit multi-key uploads (key_done count must equal
-    /// num_keys before processing begins).
-    #[prost(bool, tag = "5")]
-    pub key_done: bool,
+    pub expected_end_hash: ::prost::alloc::vec::Vec<u8>,
+    /// 1 to 24 ciphertexts of 36,915 bytes. The number depends only on the
+    /// window's message count and end hash.
+    #[prost(bytes = "vec", repeated, tag = "5")]
+    pub query_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OmrCapabilities {
-    /// Whether OMR is currently enabled and operational
-    #[prost(bool, tag = "1")]
-    pub enabled: bool,
-    /// Supported OMR scheme name ("unifomr-v2" when enabled)
-    #[prost(string, tag = "2")]
-    pub scheme: ::prost::alloc::string::String,
-    /// Server-side false positive rate (informational)
-    #[prost(double, tag = "3")]
-    pub false_positive_rate: f64,
-    /// Maximum block range per digest request
-    #[prost(uint32, tag = "4")]
-    pub max_range_per_request: u32,
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactPirResponse {
+    /// Always 24 ciphertexts of 36,896 bytes, one per bucket
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub bucket_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CluePublicKeyRegistration {
     #[prost(bytes = "vec", tag = "1")]
     pub payment_pubkey: ::prost::alloc::vec::Vec<u8>,
-    /// Serialized UnifOMR RLWE public key (see unifomr::serialize_public_key)
+    /// Serialized UnifOMR clue public key (2,596 bytes)
     #[prost(bytes = "vec", tag = "2")]
     pub clue_public_key: ::prost::alloc::vec::Vec<u8>,
-    /// Schnorr signature (darkfi-serial) over:
-    /// b"DarkFi-UnifOMR-CluePK" || network_byte || key_version (u64 LE)
+    /// 64-byte Schnorr signature by the payment SecretKey over
+    /// b"DarkFi-UnifOMR-v4-CluePK" || network_byte || key_version (u64 LE)
     /// \|| payment_pubkey || clue_public_key
-    /// under the payment SecretKey. Required — proves ownership of payment_pubkey,
-    /// binds the network (no cross-network replay) and a monotonic key_version
-    /// (no stale-registration replay / clue-key pinning).
+    /// It proves ownership of payment_pubkey and binds the network and version.
     #[prost(bytes = "vec", tag = "3")]
     pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
-    /// Monotonic version. Wallets send the constant 1. The server rejects 0,
-    /// rejects a lower version, replaces on a higher version, and accepts an
-    /// equal version only when the clue public key is unchanged.
+    /// Starts at 1 and never goes down. A version never changes its key.
     #[prost(uint64, tag = "4")]
     pub key_version: u64,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ClueKeyBucketRequest {
-    /// Bucket index in \[0, 2^CLUE_BUCKET_BITS).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClueDirectoryInfo {
+    /// How to look up a key. 1: download GetClueDirectorySnapshot. Wallets reject
+    /// every other value, including 0.
     #[prost(uint32, tag = "1")]
-    pub bucket: u32,
+    pub mode: u32,
+    /// 32-byte hash of the directory's content. Wallets recompute it.
+    #[prost(bytes = "vec", tag = "2")]
+    pub epoch_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub entry_count: u32,
+    /// Most entries the directory holds
+    #[prost(uint32, tag = "4")]
+    pub max_entries: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClueDirectorySnapshot {
+    #[prost(bytes = "vec", tag = "1")]
+    pub epoch_id: ::prost::alloc::vec::Vec<u8>,
+    /// In strictly ascending order of payment_pubkey
+    #[prost(message, repeated, tag = "2")]
+    pub entries: ::prost::alloc::vec::Vec<ClueKeyEntry>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ClueKeyEntry {
     #[prost(bytes = "vec", tag = "1")]
     pub payment_pubkey: ::prost::alloc::vec::Vec<u8>,
-    /// Serialized UnifOMR RLWE public key (unifomr::serialize_public_key).
     #[prost(bytes = "vec", tag = "2")]
     pub clue_public_key: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "3")]
     pub key_version: u64,
-    /// The recipient's registration signature (darkfi-serial Schnorr) by the
-    /// payment key, over the CluePublicKeyRegistration message.
+    /// The recipient's own signature from CluePublicKeyRegistration
     #[prost(bytes = "vec", tag = "4")]
     pub ownership_proof: ::prost::alloc::vec::Vec<u8>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ClueKeyBucket {
-    #[prost(message, repeated, tag = "1")]
-    pub entries: ::prost::alloc::vec::Vec<ClueKeyEntry>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PirMessagesRequest {
-    /// The padded window of the digest this retrieval follows.
-    #[prost(uint32, tag = "1")]
-    pub start_height: u32,
-    #[prost(uint32, tag = "2")]
-    pub end_height: u32,
-    /// One BFV selection ciphertext per stripe of BFV_DEGREE messages,
-    /// covering the window's message count (slot_heights length).
-    #[prost(bytes = "vec", repeated, tag = "3")]
-    pub query_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// OmrDigestResponse.window_end_hash from Round 1. When set (32 bytes), the
-    /// server answers ABORTED if its block at end_height now has another hash
-    /// (a reorg between the rounds) instead of serving another chain's
-    /// messages; the client then starts the window again from Round 1. Any
-    /// other non-empty length is INVALID_ARGUMENT. Empty skips the check.
-    #[prost(bytes = "vec", tag = "4")]
-    pub expected_end_hash: ::prost::alloc::vec::Vec<u8>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PirMessagesChunk {
-    /// 0-based limb index; limb 0 is each entry's byte length.
-    #[prost(uint32, tag = "1")]
-    pub limb_index: u32,
-    /// One BFV ciphertext per stripe.
-    #[prost(bytes = "vec", repeated, tag = "2")]
-    pub payload_ciphertexts: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// Generated client implementations.
 pub mod dark_fi_light_wallet_client {
@@ -660,8 +638,9 @@ pub mod dark_fi_light_wallet_client {
             self.inner.server_streaming(req, path, codec).await
         }
         /// One message per Money output in a padded block range (no nullifiers,
-        /// fees, or value commitments). Same padding rule as GetNoteCommitments.
-        /// Otherwise INVALID_ARGUMENT.
+        /// fees, or value commitments). Same padding rule as GetNoteCommitments, or
+        /// a run of blocks that the published range counts leave to a full download
+        /// (see GetOmrRangeCounts). Otherwise INVALID_ARGUMENT.
         /// Nullifiers stay on GetNullifiers.
         pub async fn get_compact_output_bodies(
             &mut self,
@@ -693,7 +672,7 @@ pub mod dark_fi_light_wallet_client {
             self.inner.server_streaming(req, path, codec).await
         }
         /// Money outputs whose func_code matches. Used for token mints, which carry
-        /// no UnifOMR clue and are otherwise invisible to a strict scan.
+        /// no UnifOMR clue and are otherwise invisible to a UnifOMR scan.
         pub async fn get_compact_outputs_by_func(
             &mut self,
             request: impl tonic::IntoRequest<super::FuncBlockRange>,
@@ -897,105 +876,9 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Phase 1: UnifOMR detection (linear partial decryption).
-        /// Upload detection key(s) once, streamed in ~1 MiB DetectionKeyChunks, and
-        /// receive a server-chosen handle. The handle expires 24h after
-        /// registration. NOT_FOUND from GetUnifOmrDigestFromPool means register again.
-        pub async fn register_detection_key(
-            &mut self,
-            request: impl tonic::IntoStreamingRequest<Message = super::DetectionKeyChunk>,
-        ) -> std::result::Result<
-            tonic::Response<super::DetectionKeyHandle>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/RegisterDetectionKey",
-            );
-            let mut req = request.into_streaming_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "RegisterDetectionKey",
-                    ),
-                );
-            self.inner.client_streaming(req, path, codec).await
-        }
-        /// Digest for a previously registered detection key over a padded window.
-        /// NOT_FOUND if the handle is missing or expired.
-        pub async fn get_unif_omr_digest_from_pool(
-            &mut self,
-            request: impl tonic::IntoRequest<super::PoolDigestRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::OmrDigestResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetUnifOmrDigestFromPool",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetUnifOmrDigestFromPool",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        /// Phase 2: fixed-shape PIR over the digest window's messages (one entry
-        /// per clue-carrying output, in digest slot order). Every response streams
-        /// exactly PIR_MESSAGE_LIMBS limbs, whatever the client selected, so the
-        /// server cannot tell whether, or how much, a wallet matched. Clients send
-        /// an all-zero selection when nothing matched.
-        pub async fn fetch_pir_messages(
-            &mut self,
-            request: impl tonic::IntoRequest<super::PirMessagesRequest>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::PirMessagesChunk>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirMessages",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "FetchPirMessages",
-                    ),
-                );
-            self.inner.server_streaming(req, path, codec).await
-        }
         /// Submit a signed transaction to the network via the backing darkfid node.
+        /// UnifOMR clues travel with it. lightwalletd merges them into
+        /// CompactOutput.omr_clue when the transaction confirms.
         pub async fn send_transaction(
             &mut self,
             request: impl tonic::IntoRequest<super::RawTransaction>,
@@ -1018,34 +901,6 @@ pub mod dark_fi_light_wallet_client {
                     GrpcMethod::new(
                         "darkfi.lightwallet.DarkFiLightWallet",
                         "SendTransaction",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        /// Register an FHE OMR clue for a pending transaction (sender-side).
-        /// lightwalletd merges this into CompactOutput.omr_clue when the tx confirms.
-        pub async fn register_omr_clue(
-            &mut self,
-            request: impl tonic::IntoRequest<super::OmrClueRegistration>,
-        ) -> std::result::Result<tonic::Response<super::Empty>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/RegisterOmrClue",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "darkfi.lightwallet.DarkFiLightWallet",
-                        "RegisterOmrClue",
                     ),
                 );
             self.inner.unary(req, path, codec).await
@@ -1209,7 +1064,7 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Get server OMR capabilities (scheme is always "unifomr-v2" when enabled).
+        /// Whether UnifOMR is enabled, and which scheme ("unifomr-v4").
         pub async fn get_omr_capabilities(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -1239,8 +1094,142 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Publish a payment address's UnifOMR RLWE clue public key, signed by
-        /// that address's payment key.
+        /// Published message counts of closed ranges of 1,024 blocks. A wallet derives
+        /// from them which windows it reads with UnifOMR and which blocks it downloads
+        /// in full. FAILED_PRECONDITION when blocks of a range were pruned.
+        /// UNAVAILABLE while the server still counts older ranges: retry.
+        pub async fn get_omr_range_counts(
+            &mut self,
+            request: impl tonic::IntoRequest<super::OmrRangeCountsRequest>,
+        ) -> std::result::Result<tonic::Response<super::OmrRangeCounts>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetOmrRangeCounts",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetOmrRangeCounts",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Upload the session keys and get a handle for GetOmrDigest and
+        /// FetchCompactPir. The stream carries the detection key followed by the
+        /// evaluation key, 32,606,986 bytes in total, in chunks of any size up to
+        /// 4 MiB (1 MiB is recommended).
+        pub async fn register_omr_session(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<
+                Message = super::OmrSessionKeyChunk,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<super::OmrSessionHandle>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/RegisterOmrSession",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "RegisterOmrSession",
+                    ),
+                );
+            self.inner.client_streaming(req, path, codec).await
+        }
+        /// Round 1: the encrypted digest of one window. NOT_FOUND when the handle is
+        /// unknown or expired: register again. FAILED_PRECONDITION when the range is
+        /// not a window of the published counts: read the counts again.
+        pub async fn get_omr_digest(
+            &mut self,
+            request: impl tonic::IntoRequest<super::OmrDigestRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::OmrDigestResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetOmrDigest",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetOmrDigest",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Round 2: up to 20 messages of the same window. A wallet sends exactly one
+        /// request per window, also when nothing or too much matched. ABORTED when the
+        /// window's last block has changed since Round 1: start the window again.
+        /// Other errors as in GetOmrDigest.
+        pub async fn fetch_compact_pir(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CompactPirRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompactPirResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/FetchCompactPir",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "FetchCompactPir",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Publish the clue public key of a payment address, signed by that address's
+        /// payment key. The directory holds at most 512 keys. This limit is temporary.
+        /// FAILED_PRECONDITION: the directory is full (updates of listed addresses
+        /// still work). ALREADY_EXISTS: the address has a newer key version, or
+        /// another key at this version. RESOURCE_EXHAUSTED: too many requests or too
+        /// many new addresses from this source.
         pub async fn register_clue_public_key(
             &mut self,
             request: impl tonic::IntoRequest<super::CluePublicKeyRegistration>,
@@ -1267,15 +1256,15 @@ pub mod dark_fi_light_wallet_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Every registration in one directory bucket (blackhawk-unifomr
-        /// clue_key_bucket of the payment pubkey). The sender picks its recipient
-        /// locally and verifies the recipient's own ownership proof, so the server
-        /// learns only the bucket and cannot substitute a key. An unregistered
-        /// recipient is absent: send without a clue (trial decryption finds it).
-        pub async fn get_clue_key_bucket(
+        /// How to read the clue-key directory, and which content is current. A sender
+        /// that already holds the snapshot with this epoch_id needs no download.
+        pub async fn get_clue_directory_info(
             &mut self,
-            request: impl tonic::IntoRequest<super::ClueKeyBucketRequest>,
-        ) -> std::result::Result<tonic::Response<super::ClueKeyBucket>, tonic::Status> {
+            request: impl tonic::IntoRequest<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::ClueDirectoryInfo>,
+            tonic::Status,
+        > {
             self.inner
                 .ready()
                 .await
@@ -1286,14 +1275,46 @@ pub mod dark_fi_light_wallet_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/GetClueKeyBucket",
+                "/darkfi.lightwallet.DarkFiLightWallet/GetClueDirectoryInfo",
             );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(
                     GrpcMethod::new(
                         "darkfi.lightwallet.DarkFiLightWallet",
-                        "GetClueKeyBucket",
+                        "GetClueDirectoryInfo",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// The whole directory. The sender looks its recipient up locally, so the
+        /// server does not learn who is looked up. An address that is not listed gets
+        /// a payment without a clue (trial decryption finds it).
+        pub async fn get_clue_directory_snapshot(
+            &mut self,
+            request: impl tonic::IntoRequest<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::ClueDirectorySnapshot>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetClueDirectorySnapshot",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "darkfi.lightwallet.DarkFiLightWallet",
+                        "GetClueDirectorySnapshot",
                     ),
                 );
             self.inner.unary(req, path, codec).await

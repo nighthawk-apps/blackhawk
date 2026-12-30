@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/blackhawk-chat-frames",
     "crates/blackhawk-pq",
     "crates/blackhawk-unifomr",
     "crates/blackhawk-scan",
@@ -16,6 +17,7 @@ resolver = "2"
 [workspace.dependencies]
 # This workspace
 blackhawk = { path = "crates/blackhawk" }
+blackhawk-chat-frames = { path = "crates/blackhawk-chat-frames" }
 blackhawk-pq = { path = "crates/blackhawk-pq" }
 blackhawk-rtc = { path = "crates/blackhawk-rtc" }
 blackhawk-scan = { path = "crates/blackhawk-scan" }
@@ -50,9 +52,10 @@ chacha20poly1305 = "0.10.1"
 crypto_box = "0.9.1"
 easy-parallel = "3.3.1"
 ed25519-dalek = "3.0.0"
-fhe = "0.1.1"
-fhe-math = "0.1.1"
-fhe-traits = "0.1.1"
+# UnifOMR v4 keys and ciphertexts are fhe 0.1.1 bytes: another version is a wire change.
+fhe = "=0.1.1"
+fhe-math = "=0.1.1"
+fhe-traits = "=0.1.1"
 futures = "0.3.34"
 hex = "0.4.3"
 hickory-proto = "0.26"
@@ -67,8 +70,10 @@ nym-smolmix = "2.0.0"
 opus-pure = "0.2.6"
 pasta_curves = "0.5.2"
 pbkdf2 = "0.13.0"
+proptest = "=1.12.0"
 prost = "0.14"
 rand = "0.8.5"
+rand_chacha = "=0.9.0"
 rayon = "1.12.0"
 rcgen = "0.14"
 regex-lite = "0.1"

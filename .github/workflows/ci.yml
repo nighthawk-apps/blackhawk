@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   workspace:
-    # Format, lint and test all seven workspace crates, then blackhawk again with
+    # Format, lint and test all eight workspace crates, then blackhawk again with
     # the chat and Nym features the apps ship with.
     runs-on: ubuntu-latest
     steps:
@@ -27,9 +27,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler libasound2-dev pkg-config
       - name: Check formatting
-        run: >-
-          cargo fmt -p blackhawk-pq -p blackhawk-unifomr -p blackhawk-scan
-          -p blackhawk-rtc -p blackhawk-rtc-ffi -p blackhawk -p blackhawk-mcp -- --check
+        run: |
+          cargo fmt -p blackhawk-chat-frames -p blackhawk-pq -p blackhawk-unifomr \
+            -p blackhawk-scan -p blackhawk-rtc -p blackhawk-rtc-ffi -p blackhawk \
+            -p blackhawk-mcp -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo fmt --manifest-path fuzz-crypto/Cargo.toml -- --check
       - name: Compile DarkFi zkas proofs
         # darkfi's event graph embeds the RLN circuits with include_bytes!, and
         # the .zk.bin files are build outputs, not committed.
@@ -75,6 +78,15 @@ jobs:
           fetch-depth: 2
           submodules: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Test blackhawk-unifomr and blackhawk-chat-frames with optimizations
+        # The slowest comparisons with fhe are skipped in debug builds.
+        run: |
+          cargo test --release --locked -p blackhawk-unifomr
+          cargo test --release --locked -p blackhawk-chat-frames
+      - name: Build pure crates with their minimum Rust version
+        run: |
+          rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 build --locked -p blackhawk-unifomr -p blackhawk-chat-frames
       - name: Package blackhawk-unifomr
         run: cargo package -p blackhawk-unifomr --allow-dirty
 
@@ -100,6 +112,37 @@ jobs:
             python3 scripts/check-changelog.py
           fi
 
+  fuzz-crypto:
+    # Replays the committed seeds and fuzzes each target for a short time.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Fuzz for 15 seconds per target
+        run: FUZZ_JOBS=2 scripts/fuzz.sh crypto 15
+
+  fuzz:
+    # Replays the committed seeds and smoke-fuzzes the DarkFi-linked targets.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libasound2-dev pkg-config
+      - name: Compile DarkFi zkas proofs
+        working-directory: third_party/darkfi
+        run: |
+          cargo build --release --locked -p zkas
+          for zk in src/event_graph/proof/*.zk; do
+            ./target/release/zkas "$zk" -o "$zk.bin"
+          done
+      - name: Fuzz for 15 seconds per target
+        run: FUZZ_JOBS=2 scripts/fuzz.sh main 15
+
   scan:
     # x86_64 runs portable Rust; the ARM64 runner also assembles and runs
     # Zakura's AArch64 field multiplication.
@@ -116,8 +159,8 @@ jobs:
         with:
           components: clippy
       - name: Clippy blackhawk-scan
-        run: cargo clippy -p blackhawk-scan --all-targets --no-deps -- -D warnings
+        run: cargo clippy --locked -p blackhawk-scan --all-targets --no-deps -- -D warnings
       - name: Test blackhawk-scan
-        run: cargo test -p blackhawk-scan
+        run: cargo test --locked -p blackhawk-scan
       - name: Test blackhawk-scan without assembly
-        run: cargo test -p blackhawk-scan --no-default-features
+        run: cargo test --locked -p blackhawk-scan --no-default-features
