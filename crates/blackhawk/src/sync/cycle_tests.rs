@@ -563,10 +563,10 @@ fn a_rescan_builds_the_money_tree_again() {
     });
 }
 
-/// A pre-0.3.27 lightwalletd reports proto 3.0.0 without advertising
+/// A pre-0.3.28 lightwalletd reports proto 3.0.0 without advertising
 /// `dao_vote_commitments`; sync must fail explicitly without advancing the cursor.
 #[test]
-fn pre_0_3_27_server_without_dao_vote_commitments_fails_without_advancing_cursor() {
+fn pre_0_3_28_server_without_dao_vote_commitments_fails_without_advancing_cursor() {
     tests::with_test_wallet("cycle-no-dao-vote-commits", async |drk, _| {
         drk.money_keygen(&mut Vec::new()).await.unwrap();
         let chain = Arc::new(Mutex::new(Chain {

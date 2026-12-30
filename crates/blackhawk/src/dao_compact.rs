@@ -171,7 +171,7 @@ pub async fn apply_dao_calls(drk: &Drk, calls: &[CompactDaoCall]) -> Result<(), 
     apply_dao_calls_with_state(drk, calls, &money_tree, &smt_snapshot, true).await
 }
 
-/// Require lightwalletd >= 0.3.27 advertising 4-part DAO vote payloads
+/// Require lightwalletd >= 0.3.28 advertising 4-part DAO vote payloads
 /// (including yes and weight commitments) before syncing or rebuilding DAO state.
 pub(crate) fn ensure_dao_vote_commitments_supported(
     info: &crate::lightwallet_client::LightServerInfo,
@@ -179,7 +179,7 @@ pub(crate) fn ensure_dao_vote_commitments_supported(
     if !info.dao_vote_commitments {
         return Err(
             "lightwalletd does not advertise DAO vote commitment support \
-             (requires darkfi-lightwalletd >= 0.3.27); update the server before syncing"
+             (requires darkfi-lightwalletd >= 0.3.28); update the server before syncing"
                 .into(),
         );
     }
@@ -188,7 +188,7 @@ pub(crate) fn ensure_dao_vote_commitments_supported(
 
 enum ApplyCallError {
     /// Wire/decode or storage failure (e.g. legacy 2-part vote payload from
-    /// pre-0.3.27 lightwalletd). Must abort the batch so the scan cursor does
+    /// pre-0.3.28 lightwalletd). Must abort the batch so the scan cursor does
     /// not advance past dropped votes.
     Fatal(String),
     /// Per-call validation rejection (e.g. forged commitment mismatch or bad
@@ -416,7 +416,7 @@ async fn apply_vote(
     };
     let (note, nullifiers, yes, all): VotePayload = deserialize(&call.payload).map_err(|e| {
         ApplyCallError::Fatal(format!(
-            "vote payload decode failed at height {} (server may be pre-0.3.27): {e}",
+            "vote payload decode failed at height {} (server may be pre-0.3.28): {e}",
             call.height
         ))
     })?;
@@ -662,11 +662,19 @@ async fn fetch_dao_calls_through(
 /// Returns `Ok(true)` when pre-0.4.13 votes were purged and sync was rewound.
 /// Subsequent calls see the persisted marker and return `Ok(false)` without
 /// touching verified 0.4.13+ votes.
+///
+/// Sync is rewound before the purge, and the marker is stored only after both
+/// succeed, so a crash at any point either retries the purge and rewind or
+/// already has the rewound cursor and refetches the votes.
 pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, String> {
     if crate::sync::dao_votes_verified_migrated(drk)? {
         return Ok(false);
     }
-    let rows = match drk
+    if !dao_votes_table_exists(drk).await? {
+        crate::sync::mark_dao_votes_verified_migrated(drk)?;
+        return Ok(false);
+    }
+    let rows = drk
         .wallet
         .query_multiple(
             &drk::dao::DAO_VOTES_TABLE,
@@ -674,11 +682,7 @@ pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, Stri
             vec![],
         )
         .await
-    {
-        Ok(rows) => rows,
-        Err(e) if e.to_string().contains("no such table") => return Ok(false),
-        Err(e) => return Err(format!("query stored DAO votes for migration: {e}")),
-    };
+        .map_err(|e| format!("query stored DAO votes for migration: {e}"))?;
     if rows.is_empty() {
         crate::sync::mark_dao_votes_verified_migrated(drk)?;
         return Ok(false);
@@ -691,13 +695,13 @@ pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, Stri
         })
         .min()
         .unwrap_or(0);
+    crate::sync::rescan_from(drk, min_height)?;
+    crate::sync::lower_dao_scan_floor(drk, min_height)?;
     let query = format!("DELETE FROM {};", *drk::dao::DAO_VOTES_TABLE);
     drk.wallet
         .exec_sql(&query, vec![])
         .await
         .map_err(|e| format!("purge pre-0.4.13 DAO votes: {e}"))?;
-    crate::sync::rescan_from(drk, min_height)?;
-    crate::sync::lower_dao_scan_floor(drk, min_height)?;
     crate::sync::mark_dao_votes_verified_migrated(drk)?;
     tracing::info!(
         target: "wallet-sync",
@@ -706,6 +710,29 @@ pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, Stri
         min_height
     );
     Ok(true)
+}
+
+/// True when the wallet already has the DAO votes table.
+///
+/// `WalletDb::query_multiple` reports a missing table as
+/// `WalletDbError::QueryPreparationFailed`, so this checks `sqlite_master`
+/// before any query against `dao_votes`.
+///
+/// `DAO_VOTES_TABLE` is `{DAO_CONTRACT_ID}_dao_votes` with the mixed-case
+/// contract id. Turso writes schema names ASCII-lowercased, and `name = ?1`
+/// uses BINARY collation, so the lookup compares with `COLLATE NOCASE`.
+async fn dao_votes_table_exists(drk: &Drk) -> Result<bool, String> {
+    let rows = drk
+        .wallet
+        .query_custom(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE;",
+            vec![drk::walletdb::Value::from(
+                drk::dao::DAO_VOTES_TABLE.as_str(),
+            )],
+        )
+        .await
+        .map_err(|e| format!("check DAO votes table: {e}"))?;
+    Ok(!rows.is_empty())
 }
 
 /// Replace both DAO trees with ones built from `calls` (every DAO call from
@@ -1831,7 +1858,7 @@ mod tests {
         });
     }
 
-    /// Pre-0.3.27 lightwalletd servers send 2-part DAO vote payloads (without
+    /// Pre-0.3.28 lightwalletd servers send 2-part DAO vote payloads (without
     /// yes/weight commitments) and omit the `dao_vote_commitments` capability.
     /// Decode errors must abort both `apply_dao_calls` and `install_dao_trees`
     /// instead of silently dropping votes, and the capability check must reject
@@ -1861,7 +1888,7 @@ mod tests {
             let err = install_dao_trees(&drk, &calls).await.unwrap_err();
             assert!(err.contains("vote payload"), "unexpected error: {err}");
 
-            // Capability check rejects pre-0.3.27 LightInfo and accepts >= 0.3.27.
+            // Capability check rejects pre-0.3.28 LightInfo and accepts >= 0.3.28.
             let mut info = crate::lightwallet_client::LightServerInfo {
                 server_version: "0.3.26".into(),
                 chain_name: "darkfi-testnet".into(),
@@ -1965,6 +1992,85 @@ mod tests {
             assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
             assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
             assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+        });
+    }
+
+    /// A crash after the scan cursor is rewound, but before the migration
+    /// marker is stored, must still purge the unverified votes and leave sync
+    /// rewound so the verified copies are refetched.
+    #[test]
+    fn upgrade_migration_interrupted_after_rewind_still_refetches_votes() {
+        with_dao_wallet("dao-vote-migrate-crash", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let n1 = Nullifier::from(pallas::Base::from(1u64));
+            let (bulla, calls) = chain_calls(&dao, |_| vec![n1]);
+
+            apply_dao_calls(&drk, &calls[..2]).await.unwrap();
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+
+            let tampered = VoteRecord {
+                id: 0,
+                proposal: bulla,
+                vote_option: false,
+                yes_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                all_vote_value: 999_999,
+                all_vote_blind: darkfi_sdk::crypto::ScalarBlind::random(&mut OsRng),
+                block_height: 5,
+                tx_hash: TransactionHash([5; 32]),
+                call_index: 0,
+                nullifiers: vec![n1],
+            };
+            drk.put_dao_vote(&tampered).await.unwrap();
+
+            // Simulate a crash after rewind and before the purge is marked done.
+            crate::sync::rescan_from(&drk, 5).unwrap();
+            crate::sync::lower_dao_scan_floor(&drk, 5).unwrap();
+            assert!(!crate::sync::dao_votes_verified_migrated(&drk).unwrap());
+            assert_eq!(
+                drk.get_dao_proposal_votes(&bulla).await.unwrap()[0].all_vote_value,
+                999_999
+            );
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+
+            // The next run retries the purge and keeps the rewound cursor.
+            assert!(migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(4));
+            assert_eq!(crate::sync::first_payment_height(&drk, 50).await, Ok(5));
+            assert_eq!(crate::sync::resume_unifomr_scan(&drk), Ok((4, true)));
+
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
+            let stored = drk.get_dao_proposal_votes(&bulla).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].vote_option);
+            assert_eq!(stored[0].all_vote_value, 40);
+        });
+    }
+
+    /// A wallet whose DAO votes table has not been created yet has no
+    /// pre-0.4.13 unverified votes to purge. Migration records the marker
+    /// without querying the missing table or rewinding sync.
+    #[test]
+    fn upgrade_migration_marks_wallet_without_dao_votes_table() {
+        with_dao_wallet("dao-vote-migrate-no-table", async |drk| {
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            drk.wallet
+                .exec_sql(
+                    &format!("DROP TABLE {};", *drk::dao::DAO_VOTES_TABLE),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert!(!dao_votes_table_exists(&drk).await.unwrap());
+
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert!(crate::sync::dao_votes_verified_migrated(&drk).unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
         });
     }
 }

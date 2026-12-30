@@ -192,7 +192,7 @@ pub struct LightServerInfo {
     /// Unix seconds of the server's last successful darkfid tip poll. 0 if unknown.
     pub tip_fetched_unix: u64,
     /// True when the server includes yes and weight Pedersen commitments in
-    /// `CompactDaoCall` vote payloads (darkfi-lightwalletd >= 0.3.27).
+    /// `CompactDaoCall` vote payloads (darkfi-lightwalletd >= 0.3.28).
     pub dao_vote_commitments: bool,
 }
 

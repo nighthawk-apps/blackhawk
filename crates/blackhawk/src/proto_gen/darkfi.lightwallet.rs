@@ -349,8 +349,9 @@ pub struct LightInfo {
     #[prost(uint64, tag = "11")]
     pub tip_fetched_unix: u64,
     /// True when CompactDaoCall vote payloads include the yes and weight
-    /// Pedersen commitments (4-part VotePayload, darkfi-lightwalletd >= 0.3.27).
-    /// False from older servers that send 2-part vote payloads without commitments.
+    /// Pedersen commitments (4-part VotePayload, darkfi-lightwalletd >= 0.3.28).
+    /// False means the server does not advertise commitment support
+    /// (e.g. builds before 0.3.28).
     #[prost(bool, tag = "12")]
     pub dao_vote_commitments: bool,
 }

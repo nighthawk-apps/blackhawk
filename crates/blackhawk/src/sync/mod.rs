@@ -805,19 +805,21 @@ pub(super) async fn try_lightwallet_sync(
         });
     }
 
-    // One-time upgrade migration: purge pre-0.4.13 unverified DAO votes before
-    // sync so nullifier dedup cannot mask tampered or unverified rows.
-    {
-        let wallet = drk.write().await;
-        crate::dao_compact::migrate_unverified_dao_votes(&wallet).await?;
-    }
-
     // Step 2: Determine best sync type
     let sync_type = sync_engine.choose_sync_type();
     tracing::info!(
         target: "wallet-sync",
         "Selected sync path: {sync_type:?}"
     );
+
+    // One-time upgrade migration: purge pre-0.4.13 unverified DAO votes before
+    // a scan so nullifier dedup cannot mask tampered or unverified rows.
+    // Idle cycles never scan, so a halted UnifOMR wallet must not purge votes
+    // or mark the migration done until a later non-Idle cycle.
+    if sync_type != LightSyncType::Idle {
+        let wallet = drk.write().await;
+        crate::dao_compact::migrate_unverified_dao_votes(&wallet).await?;
+    }
 
     let sync_result = match sync_type {
         LightSyncType::Omr => match unifomr_v4::sync_unifomr_v4(drk, sync_engine, &client).await {
