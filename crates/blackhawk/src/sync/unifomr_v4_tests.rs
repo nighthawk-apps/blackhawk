@@ -450,6 +450,7 @@ impl Lwd {
             best_block_hash: hash(world.tip).to_vec(),
             omr_supported: world.offers_unifomr,
             proto_version: crate::lightwallet_client::CLIENT_PROTO_VERSION.into(),
+            dao_vote_commitments: true,
             ..Default::default()
         }
     }
