@@ -48,7 +48,10 @@ fuzz_target!(|data: &[u8]| {
         };
         let peer_tag = data.get(step % data.len().max(1)).copied().unwrap_or(0);
         let peer = [peer_tag; 32];
-        let dt_byte = data.get((step.wrapping_mul(3).wrapping_add(1)) % data.len().max(1)).copied().unwrap_or(0);
+        let dt_byte = data
+            .get((step.wrapping_mul(3).wrapping_add(1)) % data.len().max(1))
+            .copied()
+            .unwrap_or(0);
         let now = if step >= 12 && step % 16 == 15 && dt_byte & 1 == 1 {
             1_799_999_000
         } else {
