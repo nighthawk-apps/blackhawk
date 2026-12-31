@@ -829,7 +829,9 @@ fn min_encrypted_note_len_covers_ephem_key_and_tag() {
 #[test]
 fn max_encrypted_note_len_matches_grpc_decode_cap() {
     assert_eq!(MAX_ENCRYPTED_NOTE_LEN, MAX_GRPC_DECODING_BYTES);
-    assert!(MAX_ENCRYPTED_NOTE_LEN > 2_000_000);
+    const {
+        assert!(MAX_ENCRYPTED_NOTE_LEN > 2_000_000);
+    }
 }
 
 #[test]
