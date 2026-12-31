@@ -1309,7 +1309,10 @@ mod tests {
         let kp = crate::generate_dm_keypair();
         let parsed = parse_contact_card(kp.public_b58.clone()).expect("valid random DM key");
         assert_eq!(parsed.source_kind, "raw_dm_key");
-        assert_eq!(parsed.dm_public_b58.as_deref(), Some(kp.public_b58.as_str()));
+        assert_eq!(
+            parsed.dm_public_b58.as_deref(),
+            Some(kp.public_b58.as_str())
+        );
         let contact = parse_contact_card(format!("nighthawk://contact?k={}", kp.public_b58))
             .expect("valid random DM key in contact URI");
         assert_eq!(

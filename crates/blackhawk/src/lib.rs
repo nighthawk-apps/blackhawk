@@ -1941,7 +1941,11 @@ mod tests {
     }
 
     /// Seal `plaintext` with ChaChaBox the same way unfixed `chacha_encrypt_dm` did.
-    fn seal_dm_without_peer_check(my_secret: &[u8], their_public: &[u8], plaintext: &str) -> String {
+    fn seal_dm_without_peer_check(
+        my_secret: &[u8],
+        their_public: &[u8],
+        plaintext: &str,
+    ) -> String {
         let my_sk = crypto_box::SecretKey::from_slice(my_secret).expect("secret");
         let their_pk = crypto_box::PublicKey::from_slice(their_public).expect("public");
         let box_algo = crypto_box::ChaChaBox::new(&their_pk, &my_sk);
