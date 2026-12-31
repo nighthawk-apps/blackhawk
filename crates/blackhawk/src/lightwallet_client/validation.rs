@@ -45,6 +45,74 @@ pub(crate) fn proto_compact_to_light(pb: lightwallet_proto::CompactBlock) -> Lig
 /// = 48 bytes minimum. Actual notes are longer (contain ciphertext).
 pub(super) const MIN_ENCRYPTED_NOTE_LEN: usize = 48;
 
+/// Upper bound on a serialized `AeadEncryptedNote` in a compact output.
+///
+/// Compact-block notes carry the full AEAD encoding of a `MoneyNote`.
+/// `MoneyNote.memo` is arbitrary data, `Money::TransferV1` does not cap it,
+/// and DarkFi leaves transaction size uncapped. UnifOMR PIR only carries
+/// notes up to 544 bytes; larger notes stay on the compact-block trial-
+/// decrypt path. The client already refuses any gRPC message above the
+/// 16 MiB decode cap, so that ceiling is the largest note ingest can
+/// receive. Matching it keeps every chain-valid note while still rejecting
+/// a blob larger than one decoded message.
+pub(crate) const MAX_ENCRYPTED_NOTE_LEN: usize = 16 * 1024 * 1024;
+
+/// Upper bound on `value_commit` (a compressed Pallas point is 33 bytes).
+pub(crate) const MAX_VALUE_COMMIT_LEN: usize = 64;
+
+/// Upper bound on `token_commit` (a Pallas base encoding is 32 bytes).
+pub(crate) const MAX_TOKEN_COMMIT_LEN: usize = 64;
+
+/// Upper bound on an UnifOMR clue. Matches lightwalletd `MAX_OMR_CLUE_BYTES`.
+pub(crate) const MAX_OMR_CLUE_LEN: usize = 4096;
+
+/// Upper bound on encrypted OMR metadata. lightwalletd stores 448 bytes;
+/// 4 KiB leaves room for older rows.
+pub(crate) const MAX_OMR_METADATA_ENC_LEN: usize = 4096;
+
+/// Most compact transactions accepted in one block. Matches the lightwalletd
+/// block-processor cap so a valid chain block is never rejected here.
+pub(crate) const MAX_COMPACT_TXS_PER_BLOCK: usize = 100_000;
+
+/// Most Money outputs accepted on one compact transaction.
+///
+/// DarkFi allows 20 calls per transaction. 10_000 leaves generous room for
+/// many outputs per call.
+pub(crate) const MAX_COMPACT_OUTPUTS_PER_TX: usize = 10_000;
+
+/// Most nullifiers accepted on one compact transaction.
+pub(crate) const MAX_COMPACT_NULLIFIERS_PER_TX: usize = 10_000;
+
+/// Client-side cap on `GetCompactBlocksAtHeights`, matching the server.
+pub(crate) const MAX_SPARSE_COMPACT_HEIGHTS: usize = 512;
+
+/// Application cap on `GetTransaction` raw bytes.
+///
+/// lightwalletd's default send cap is 2_000_000. 4 MiB stays under the
+/// 16 MiB gRPC decode cap and still accepts any transaction the server stores.
+pub(crate) const MAX_RAW_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most `(namespace, bincode)` rows accepted from one `LookupZkas` response.
+pub(crate) const MAX_ZKAS_ENTRIES: usize = 256;
+
+/// Longest zkas namespace string accepted from `LookupZkas`.
+pub(crate) const MAX_ZKAS_NAMESPACE_BYTES: usize = 256;
+
+/// Longest single zkas bincode accepted from `LookupZkas`.
+/// Current DarkFi circuit binaries are under 2 KiB.
+pub(crate) const MAX_ZKAS_BINCODE_BYTES: usize = 1024 * 1024;
+
+/// Cumulative byte cap on one `LookupZkas` response body.
+pub(crate) const MAX_ZKAS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reject `got` when it is larger than `max`.
+fn reject_over_len(what: &str, got: usize, max: usize) -> Result<(), String> {
+    if got > max {
+        return Err(format!("{what} is {got} (maximum {max})"));
+    }
+    Ok(())
+}
+
 /// Validate a compact block's structural integrity (finding 5.1).
 ///
 /// Deserialize and validate blocks at ingest time instead of discovering
@@ -70,6 +138,13 @@ pub fn validate_compact_block(block: &LightCompactBlock) -> Result<(), String> {
             block.prev_hash.len()
         ));
     }
+    if block.txs.len() > MAX_COMPACT_TXS_PER_BLOCK {
+        return Err(format!(
+            "Block {}: {} transactions (maximum {MAX_COMPACT_TXS_PER_BLOCK})",
+            block.height,
+            block.txs.len()
+        ));
+    }
 
     for (tx_idx, tx) in block.txs.iter().enumerate() {
         if tx.tx_hash.len() != 32 {
@@ -78,6 +153,20 @@ pub fn validate_compact_block(block: &LightCompactBlock) -> Result<(), String> {
                 block.height,
                 tx_idx,
                 tx.tx_hash.len()
+            ));
+        }
+        if tx.outputs.len() > MAX_COMPACT_OUTPUTS_PER_TX {
+            return Err(format!(
+                "Block {} tx[{tx_idx}]: {} outputs (maximum {MAX_COMPACT_OUTPUTS_PER_TX})",
+                block.height,
+                tx.outputs.len()
+            ));
+        }
+        if tx.nullifiers.len() > MAX_COMPACT_NULLIFIERS_PER_TX {
+            return Err(format!(
+                "Block {} tx[{tx_idx}]: {} nullifiers (maximum {MAX_COMPACT_NULLIFIERS_PER_TX})",
+                block.height,
+                tx.nullifiers.len()
             ));
         }
         for (out_idx, output) in tx.outputs.iter().enumerate() {
@@ -102,6 +191,45 @@ pub fn validate_compact_block(block: &LightCompactBlock) -> Result<(), String> {
                     MIN_ENCRYPTED_NOTE_LEN,
                 ));
             }
+            if output.encrypted_note.len() > MAX_ENCRYPTED_NOTE_LEN {
+                return Err(format!(
+                    "Block {} tx[{tx_idx}] output[{out_idx}]: encrypted_note is {} bytes (maximum {MAX_ENCRYPTED_NOTE_LEN})",
+                    block.height,
+                    output.encrypted_note.len()
+                ));
+            }
+            reject_over_len(
+                &format!(
+                    "Block {} tx[{tx_idx}] output[{out_idx}]: value_commit",
+                    block.height
+                ),
+                output.value_commit.len(),
+                MAX_VALUE_COMMIT_LEN,
+            )?;
+            reject_over_len(
+                &format!(
+                    "Block {} tx[{tx_idx}] output[{out_idx}]: token_commit",
+                    block.height
+                ),
+                output.token_commit.len(),
+                MAX_TOKEN_COMMIT_LEN,
+            )?;
+            reject_over_len(
+                &format!(
+                    "Block {} tx[{tx_idx}] output[{out_idx}]: omr_clue",
+                    block.height
+                ),
+                output.omr_clue.len(),
+                MAX_OMR_CLUE_LEN,
+            )?;
+            reject_over_len(
+                &format!(
+                    "Block {} tx[{tx_idx}] output[{out_idx}]: omr_metadata_enc",
+                    block.height
+                ),
+                output.omr_metadata_enc.len(),
+                MAX_OMR_METADATA_ENC_LEN,
+            )?;
         }
         for (nf_idx, nf) in tx.nullifiers.iter().enumerate() {
             if nf.len() != 32 {
@@ -203,6 +331,52 @@ pub fn validate_block_range(start: u32, end: u32) -> Result<(), String> {
     }
     if start == 0 && end == 0 {
         return Err("Block range start and end are both 0".into());
+    }
+    Ok(())
+}
+
+/// Reject a sparse height list that exceeds the 512-height server cap.
+pub(crate) fn validate_sparse_heights(heights: &[u32]) -> Result<(), String> {
+    if heights.len() > MAX_SPARSE_COMPACT_HEIGHTS {
+        return Err(format!(
+            "GetCompactBlocksAtHeights accepts at most {MAX_SPARSE_COMPACT_HEIGHTS} heights, got {}",
+            heights.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a `GetTransaction` payload larger than [`MAX_RAW_TRANSACTION_BYTES`].
+/// Empty bytes stay valid: the caller maps them to "not found".
+pub(crate) fn validate_raw_transaction_bytes(data: &[u8]) -> Result<(), String> {
+    reject_over_len("GetTransaction data", data.len(), MAX_RAW_TRANSACTION_BYTES)
+}
+
+/// Reject a `LookupZkas` response whose row count or field sizes exceed the
+/// application caps.
+pub(crate) fn validate_zkas_lookup(entries: &[(String, Vec<u8>)]) -> Result<(), String> {
+    if entries.len() > MAX_ZKAS_ENTRIES {
+        return Err(format!(
+            "LookupZkas returned {} entries (maximum {MAX_ZKAS_ENTRIES})",
+            entries.len()
+        ));
+    }
+    let mut total = 0usize;
+    for (namespace, bincode) in entries {
+        reject_over_len(
+            "LookupZkas namespace",
+            namespace.len(),
+            MAX_ZKAS_NAMESPACE_BYTES,
+        )?;
+        reject_over_len("LookupZkas bincode", bincode.len(), MAX_ZKAS_BINCODE_BYTES)?;
+        total = total
+            .saturating_add(namespace.len())
+            .saturating_add(bincode.len());
+        if total > MAX_ZKAS_RESPONSE_BYTES {
+            return Err(format!(
+                "LookupZkas response is {total} bytes (maximum {MAX_ZKAS_RESPONSE_BYTES})"
+            ));
+        }
     }
     Ok(())
 }

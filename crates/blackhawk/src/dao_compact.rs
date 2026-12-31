@@ -403,7 +403,11 @@ async fn apply_vote(
     let proposal_bulla = proposal_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
     let proposal_row = match drk.get_dao_proposal_by_bulla(&proposal_bulla).await {
         Ok(row) => row,
-        Err(_) => return Ok(()),
+        Err(_) => {
+            return Err(ApplyCallError::Skipped(
+                "vote proposal is not stored".into(),
+            ));
+        }
     };
     let Some(dao) = daos
         .iter()
@@ -893,12 +897,8 @@ pub(crate) async fn rebuild_proposal_snapshot(
     let commitments = crate::sync::fetch_commitment_chunks(client, height).await?;
     let nullifiers = crate::sync::fetch_nullifier_chunks(client, height).await?;
     // Padded range: the server cannot tell which block holds the proposal.
-    let block = client
-        .get_compact_block_range(height, height, tip)
-        .await?
-        .into_iter()
-        .find(|block| block.height == height)
-        .ok_or_else(|| format!("lightwalletd returned no block at height {height}"))?;
+    let blocks = client.get_compact_block_range(height, height, tip).await?;
+    let block = snapshot_block_from_range(blocks, height)?;
     let inputs = snapshot_inputs(commitments, nullifiers, &block, propose_tx.inner())?;
 
     let own: std::collections::HashSet<Vec<u8>> = drk
@@ -925,6 +925,22 @@ struct SnapshotInputs {
     /// Coin commitments in tree order.
     coins: Vec<Vec<u8>>,
     nullifiers: Vec<Vec<u8>>,
+}
+
+/// Validate every compact block from a DAO snapshot `GetBlockRange` and
+/// return the block at `height`.
+fn snapshot_block_from_range(
+    blocks: Vec<crate::lightwallet_client::LightCompactBlock>,
+    height: u32,
+) -> Result<crate::lightwallet_client::LightCompactBlock, String> {
+    for block in &blocks {
+        crate::lightwallet_client::validate_compact_block(block)
+            .map_err(|e| format!("DAO snapshot compact block at height {}: {e}", block.height))?;
+    }
+    blocks
+        .into_iter()
+        .find(|block| block.height == height)
+        .ok_or_else(|| format!("lightwalletd returned no block at height {height}"))
 }
 
 /// Coins (in tree order) and nullifiers on chain when the propose call in
@@ -1188,6 +1204,41 @@ mod tests {
         );
 
         assert!(snapshot_inputs(vec![], vec![], &block, &[0x9; 32]).is_err());
+    }
+
+    /// A DAO snapshot range whose compact block fails ingest validation is
+    /// rejected before the Money tree is rebuilt.
+    #[test]
+    fn snapshot_range_rejects_malformed_compact_block() {
+        let mut good = crate::lightwallet_client::LightCompactBlock {
+            height: 5,
+            hash: vec![1u8; 32],
+            prev_hash: vec![2u8; 32],
+            timestamp: 0,
+            txs: vec![compact_tx(0x7, &[51], &[41])],
+        };
+        assert!(snapshot_block_from_range(vec![good.clone()], 5).is_ok());
+
+        good.hash = vec![1u8; 16];
+        let err = snapshot_block_from_range(vec![good], 5).unwrap_err();
+        assert!(err.contains("DAO snapshot"), "Got: {err}");
+        assert!(err.contains("hash is 16 bytes"), "Got: {err}");
+    }
+
+    /// Recording a vote whose proposal is not stored returns an explicit skip
+    /// instead of reporting success.
+    #[test]
+    fn vote_without_stored_proposal_is_not_silent_success() {
+        with_dao_wallet("dao-vote-missing-proposal", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (bulla, calls) = chain_calls(&dao, two_strangers);
+            let applied = apply_vote(&drk, std::slice::from_ref(&dao), &calls[2]).await;
+            assert!(
+                matches!(applied, Err(ApplyCallError::Skipped(_))),
+                "missing proposal must not report success"
+            );
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+        });
     }
 
     #[test]

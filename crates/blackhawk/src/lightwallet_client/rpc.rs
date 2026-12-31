@@ -849,6 +849,7 @@ impl LightwalletClient {
         if heights.is_empty() {
             return Ok(Vec::new());
         }
+        validate_sparse_heights(heights)?;
 
         let mut unique: Vec<u32> = heights.to_vec();
         unique.sort_unstable();
@@ -1226,6 +1227,7 @@ impl LightwalletClient {
             {
                 Ok(resp) => {
                     let data = resp.into_inner().data;
+                    validate_raw_transaction_bytes(&data)?;
                     if data.is_empty() {
                         Ok(None)
                     } else {
@@ -1777,11 +1779,12 @@ impl LightwalletClient {
                 }
             };
             let zkas = resp.into_inner();
-            let bincodes = zkas
+            let bincodes: Vec<(String, Vec<u8>)> = zkas
                 .bincodes
                 .into_iter()
                 .map(|b| (b.namespace, b.bincode))
                 .collect();
+            validate_zkas_lookup(&bincodes)?;
             Ok(bincodes)
         })
         .await;

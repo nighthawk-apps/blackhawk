@@ -566,6 +566,169 @@ fn validate_block_bad_nullifier_length() {
     assert!(err.contains("nullifier[0]: is 16 bytes"), "Got: {err}");
 }
 
+/// A compact output whose note, clue, and commitments sit at the documented
+/// field sizes still passes ingest validation.
+#[test]
+fn validate_block_accepts_generous_field_sizes() {
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].encrypted_note = vec![4u8; MAX_ENCRYPTED_NOTE_LEN];
+    block.txs[0].outputs[0].value_commit = vec![5u8; 33];
+    block.txs[0].outputs[0].token_commit = vec![6u8; 32];
+    block.txs[0].outputs[0].omr_clue = vec![7u8; MAX_OMR_CLUE_LEN];
+    block.txs[0].outputs[0].omr_metadata_enc = vec![8u8; MAX_OMR_METADATA_ENC_LEN];
+    assert!(validate_compact_block(&block).is_ok());
+}
+
+/// A protocol-valid `MoneyNote` with a 20_000-byte memo serializes above
+/// 8 KiB. Compact-block ingest must accept that note so sync does not abort
+/// on a chain-valid payment that UnifOMR PIR cannot carry.
+#[test]
+fn validate_block_accepts_encrypted_note_with_large_memo() {
+    use darkfi_money_contract::{client::MoneyNote, model::DARK_TOKEN_ID};
+    use darkfi_sdk::{
+        crypto::{note::AeadEncryptedNote, BaseBlind, FuncId, Keypair, ScalarBlind},
+        pasta::pallas,
+    };
+    use darkfi_serial::serialize;
+    use rand::rngs::OsRng;
+
+    let kp = Keypair::random(&mut OsRng);
+    let note = MoneyNote {
+        value: 500,
+        token_id: *DARK_TOKEN_ID,
+        spend_hook: FuncId::none(),
+        user_data: pallas::Base::from(0u64),
+        coin_blind: BaseBlind::random(&mut OsRng),
+        value_blind: ScalarBlind::random(&mut OsRng),
+        token_blind: BaseBlind::random(&mut OsRng),
+        memo: vec![0xA5; 20_000],
+    };
+    let enc_note = AeadEncryptedNote::encrypt(&note, &kp.public, &mut OsRng).unwrap();
+    let serialized = serialize(&enc_note);
+    assert!(
+        serialized.len() > 8 * 1024,
+        "20_000-byte memo must serialize above the former 8 KiB cap, got {}",
+        serialized.len()
+    );
+    assert!(
+        serialized.len() < 2_000_000,
+        "serialized note must stay under lightwalletd's default tx cap, got {}",
+        serialized.len()
+    );
+    let opened: MoneyNote = enc_note.decrypt(&kp.secret).unwrap();
+    assert_eq!(opened.memo, note.memo);
+
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].encrypted_note = serialized;
+    assert!(
+        validate_compact_block(&block).is_ok(),
+        "protocol-valid note with a 20_000-byte memo must pass ingest"
+    );
+}
+
+/// An encrypted note longer than [`MAX_ENCRYPTED_NOTE_LEN`] is rejected
+/// before trial decryption.
+#[test]
+fn validate_block_rejects_oversized_encrypted_note() {
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].encrypted_note = vec![4u8; MAX_ENCRYPTED_NOTE_LEN + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("encrypted_note"), "Got: {err}");
+    assert!(err.contains("maximum"), "Got: {err}");
+}
+
+/// Commitment and OMR fields longer than their caps are rejected.
+#[test]
+fn validate_block_rejects_oversized_output_fields() {
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].value_commit = vec![5u8; MAX_VALUE_COMMIT_LEN + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("value_commit"), "Got: {err}");
+
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].token_commit = vec![6u8; MAX_TOKEN_COMMIT_LEN + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("token_commit"), "Got: {err}");
+
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].omr_clue = vec![7u8; MAX_OMR_CLUE_LEN + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("omr_clue"), "Got: {err}");
+
+    let mut block = make_valid_block();
+    block.txs[0].outputs[0].omr_metadata_enc = vec![8u8; MAX_OMR_METADATA_ENC_LEN + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("omr_metadata_enc"), "Got: {err}");
+}
+
+/// A compact block with more transactions than [`MAX_COMPACT_TXS_PER_BLOCK`]
+/// is rejected before per-tx processing.
+#[test]
+fn validate_block_rejects_too_many_transactions() {
+    let mut block = make_valid_block();
+    block.txs = vec![block.txs[0].clone(); MAX_COMPACT_TXS_PER_BLOCK + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("transactions"), "Got: {err}");
+}
+
+/// A compact transaction with more outputs or nullifiers than the per-tx
+/// caps is rejected.
+#[test]
+fn validate_block_rejects_too_many_outputs_or_nullifiers() {
+    let mut block = make_valid_block();
+    let output = block.txs[0].outputs[0].clone();
+    block.txs[0].outputs = vec![output; MAX_COMPACT_OUTPUTS_PER_TX + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("outputs"), "Got: {err}");
+
+    let mut block = make_valid_block();
+    block.txs[0].nullifiers = vec![vec![7u8; 32]; MAX_COMPACT_NULLIFIERS_PER_TX + 1];
+    let err = validate_compact_block(&block).unwrap_err();
+    assert!(err.contains("nullifiers"), "Got: {err}");
+}
+
+/// Sparse height lists longer than the 512-height server cap are rejected
+/// on the client before the RPC is sent.
+#[test]
+fn sparse_heights_reject_more_than_512() {
+    let ok: Vec<u32> = (0..MAX_SPARSE_COMPACT_HEIGHTS as u32).collect();
+    assert!(validate_sparse_heights(&ok).is_ok());
+    let too_many: Vec<u32> = (0..=MAX_SPARSE_COMPACT_HEIGHTS as u32).collect();
+    let err = validate_sparse_heights(&too_many).unwrap_err();
+    assert!(err.contains("512"), "Got: {err}");
+}
+
+/// `GetTransaction` payloads larger than [`MAX_RAW_TRANSACTION_BYTES`] fail
+/// the application cap. Empty bytes stay valid.
+#[test]
+fn raw_transaction_bytes_reject_over_cap() {
+    assert!(validate_raw_transaction_bytes(&[]).is_ok());
+    assert!(validate_raw_transaction_bytes(&vec![1u8; MAX_RAW_TRANSACTION_BYTES]).is_ok());
+    let err =
+        validate_raw_transaction_bytes(&vec![1u8; MAX_RAW_TRANSACTION_BYTES + 1]).unwrap_err();
+    assert!(err.contains("GetTransaction"), "Got: {err}");
+}
+
+/// `LookupZkas` rows that exceed the entry, namespace, bincode, or cumulative
+/// caps are rejected.
+#[test]
+fn zkas_lookup_rejects_oversized_response() {
+    let ok = vec![("fee_v1".into(), vec![1u8; 32])];
+    assert!(validate_zkas_lookup(&ok).is_ok());
+
+    let too_many = vec![("n".into(), vec![1u8; 1]); MAX_ZKAS_ENTRIES + 1];
+    let err = validate_zkas_lookup(&too_many).unwrap_err();
+    assert!(err.contains("entries"), "Got: {err}");
+
+    let long_ns = vec![("n".repeat(MAX_ZKAS_NAMESPACE_BYTES + 1), vec![1u8; 8])];
+    let err = validate_zkas_lookup(&long_ns).unwrap_err();
+    assert!(err.contains("namespace"), "Got: {err}");
+
+    let long_bc = vec![("fee_v1".into(), vec![1u8; MAX_ZKAS_BINCODE_BYTES + 1])];
+    let err = validate_zkas_lookup(&long_bc).unwrap_err();
+    assert!(err.contains("bincode"), "Got: {err}");
+}
+
 // =========================================================================
 // Range validation (finding 5.4)
 // =========================================================================
@@ -659,6 +822,14 @@ fn light_server_info_empty_optional_fields() {
 fn min_encrypted_note_len_covers_ephem_key_and_tag() {
     // 32 bytes ephemeral public key + 16 bytes Poly1305 tag = 48 minimum
     assert_eq!(MIN_ENCRYPTED_NOTE_LEN, 48);
+}
+
+/// Compact-note ingest accepts every note that can arrive under the gRPC
+/// decode cap, including memos larger than a UnifOMR PIR slot.
+#[test]
+fn max_encrypted_note_len_matches_grpc_decode_cap() {
+    assert_eq!(MAX_ENCRYPTED_NOTE_LEN, MAX_GRPC_DECODING_BYTES);
+    assert!(MAX_ENCRYPTED_NOTE_LEN > 2_000_000);
 }
 
 #[test]
@@ -822,8 +993,7 @@ async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channe
 #[tokio::test]
 async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
     use darkfi::tx::Transaction;
-    use darkfi::zk::halo2::Field;
-    use darkfi_money_contract::{
+        use darkfi_money_contract::{
         client::MoneyNote,
         model::{
             ClearInput, Coin, MoneyGenesisMintParamsV1, MoneyPoWRewardParamsV1, Output,
@@ -848,7 +1018,7 @@ async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
         value: 500,
         token_id: *DARK_TOKEN_ID,
         spend_hook: FuncId::none(),
-        user_data: pallas::Base::ZERO,
+        user_data: pallas::Base::from(0u64),
         coin_blind: BaseBlind::random(&mut OsRng),
         value_blind: ScalarBlind::random(&mut OsRng),
         token_blind: BaseBlind::random(&mut OsRng),
@@ -857,7 +1027,7 @@ async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
     let enc_note = AeadEncryptedNote::encrypt(&note, &kp.public, &mut OsRng).unwrap();
     let output_public = Output {
         value_commit: pallas::Point::default(),
-        token_commit: pallas::Base::ZERO,
+        token_commit: pallas::Base::from(0u64),
         coin: Coin::from(pallas::Base::from(7u64)),
         note: enc_note.clone(),
         tx_local: false,
@@ -1008,6 +1178,8 @@ struct MockLwdGrpcService {
     tree_state: Arc<Option<lightwallet_proto::TreeState>>,
     single_block: Arc<Option<lightwallet_proto::CompactBlock>>,
     send_response: lightwallet_proto::SendResponse,
+    raw_transaction: Arc<Option<Vec<u8>>>,
+    zkas_response: Arc<Option<lightwallet_proto::ZkasResponse>>,
 }
 
 impl tonic::server::NamedService for MockLwdGrpcService {
@@ -1035,6 +1207,8 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
         let single_block = Arc::clone(&self.single_block);
         let light_info = Arc::clone(&self.light_info);
         let send_response = self.send_response.clone();
+        let raw_transaction = Arc::clone(&self.raw_transaction);
+        let zkas_response = Arc::clone(&self.zkas_response);
         Box::pin(async move {
             let resp = match path.as_str() {
                 "/darkfi.lightwallet.DarkFiLightWallet/SendTransaction" => {
@@ -1181,6 +1355,75 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for MockLw
                         }
                     }
                     grpc.unary(BlockSvc(single_block), req).await
+                }
+                "/darkfi.lightwallet.DarkFiLightWallet/GetTransaction" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .max_encoding_message_size(usize::MAX);
+                    struct TxSvc(Arc<Option<Vec<u8>>>);
+                    impl tonic::server::UnaryService<lightwallet_proto::TxHash> for TxSvc {
+                        type Response = lightwallet_proto::RawTransaction;
+                        type Future = std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = Result<
+                                            tonic::Response<lightwallet_proto::RawTransaction>,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::TxHash>,
+                        ) -> Self::Future {
+                            let val = (*self.0).clone();
+                            Box::pin(async move {
+                                match val {
+                                    Some(data) => Ok(tonic::Response::new(
+                                        lightwallet_proto::RawTransaction {
+                                            data,
+                                            ..Default::default()
+                                        },
+                                    )),
+                                    None => Err(tonic::Status::not_found("no tx")),
+                                }
+                            })
+                        }
+                    }
+                    grpc.unary(TxSvc(raw_transaction), req).await
+                }
+                "/darkfi.lightwallet.DarkFiLightWallet/LookupZkas" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .max_encoding_message_size(usize::MAX);
+                    struct ZkasSvc(Arc<Option<lightwallet_proto::ZkasResponse>>);
+                    impl tonic::server::UnaryService<lightwallet_proto::ContractId> for ZkasSvc {
+                        type Response = lightwallet_proto::ZkasResponse;
+                        type Future = std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = Result<
+                                            tonic::Response<lightwallet_proto::ZkasResponse>,
+                                            tonic::Status,
+                                        >,
+                                    > + Send,
+                            >,
+                        >;
+
+                        fn call(
+                            &mut self,
+                            _request: tonic::Request<lightwallet_proto::ContractId>,
+                        ) -> Self::Future {
+                            let val = (*self.0).clone();
+                            Box::pin(async move {
+                                match val {
+                                    Some(resp) => Ok(tonic::Response::new(resp)),
+                                    None => Err(tonic::Status::not_found("no zkas")),
+                                }
+                            })
+                        }
+                    }
+                    grpc.unary(ZkasSvc(zkas_response), req).await
                 }
                 _ => {
                     let mut resp = tonic::codegen::http::Response::new(tonic::body::Body::empty());
@@ -1395,6 +1638,60 @@ async fn lwd_client_rejects_unary_response_exceeding_16_mib_decode_cap() {
             || err.to_ascii_lowercase().contains("limit")
             || err.contains("OutOfRange"),
         "expected decode size limit rejection, got: {err}"
+    );
+    handle.abort();
+}
+
+/// `GetCompactBlocksAtHeights` refuses more than 512 heights before dialing.
+#[tokio::test]
+async fn get_compact_blocks_at_heights_enforces_512_cap_client_side() {
+    let client = LightwalletClient::new("http://127.0.0.1:1");
+    let heights: Vec<u32> = (0..=MAX_SPARSE_COMPACT_HEIGHTS as u32).collect();
+    let err = client
+        .get_compact_blocks_at_heights(&heights)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("512"),
+        "expected client-side 512-height cap, got: {err}"
+    );
+}
+
+/// `GetTransaction` rejects a raw payload above [`MAX_RAW_TRANSACTION_BYTES`].
+#[tokio::test]
+async fn get_transaction_rejects_oversized_response() {
+    let (endpoint, handle) = spawn_mock_lwd(MockLwdGrpcService {
+        raw_transaction: Arc::new(Some(vec![0xAB; MAX_RAW_TRANSACTION_BYTES + 1])),
+        ..Default::default()
+    })
+    .await;
+    let client = LightwalletClient::new(&endpoint);
+    let err = client.get_transaction(&[0x11; 32]).await.unwrap_err();
+    assert!(
+        err.contains("GetTransaction"),
+        "expected application size cap, got: {err}"
+    );
+    handle.abort();
+}
+
+/// `LookupZkas` rejects a bincode above [`MAX_ZKAS_BINCODE_BYTES`].
+#[tokio::test]
+async fn lookup_zkas_rejects_oversized_bincode() {
+    let (endpoint, handle) = spawn_mock_lwd(MockLwdGrpcService {
+        zkas_response: Arc::new(Some(lightwallet_proto::ZkasResponse {
+            bincodes: vec![lightwallet_proto::ZkasBincode {
+                namespace: "fee_v1".into(),
+                bincode: vec![0xCD; MAX_ZKAS_BINCODE_BYTES + 1],
+            }],
+        })),
+        ..Default::default()
+    })
+    .await;
+    let client = LightwalletClient::new(&endpoint);
+    let err = client.lookup_zkas("money").await.unwrap_err();
+    assert!(
+        err.contains("LookupZkas") || err.contains("bincode"),
+        "expected application size cap, got: {err}"
     );
     handle.abort();
 }

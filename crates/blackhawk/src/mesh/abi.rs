@@ -3,6 +3,7 @@
 
 use std::os::raw::{c_char, c_int, c_uchar};
 
+use super::types::{HEADER_LEN, MAX_PAYLOAD, SENDER_LEN};
 use super::{
     clear_bulk_tcp_override, mesh_ingest_link_bytes, mesh_last_gateway_peer, mesh_neighbor_down,
     mesh_neighbor_up, mesh_peer_id, mesh_pop_events_json, mesh_publish_dag, mesh_pump_gateway,
@@ -10,6 +11,26 @@ use super::{
     mesh_set_os_power_state, mesh_status, mesh_submit_bulk_join, mesh_submit_bulk_offer,
     mesh_submit_lwd_ctrl, mesh_wipe, set_bulk_tcp_override, start_mesh, stop_mesh,
 };
+
+/// Longest encoded mesh frame the C ABI will copy from a caller buffer.
+///
+/// A directed frame is `HEADER_LEN` plus an 8-byte recipient plus `MAX_PAYLOAD`.
+const MAX_MESH_ABI_INGEST_BYTES: usize = HEADER_LEN + SENDER_LEN + MAX_PAYLOAD;
+
+/// Borrow caller bytes only after `len` is non-negative and at most `max`.
+///
+/// The length check runs before `from_raw_parts`, so an oversized `len` cannot
+/// make the ABI read or allocate past the cap.
+fn abi_caller_bytes<'a>(ptr: *const c_uchar, len: c_int, max: usize) -> Result<&'a [u8], c_int> {
+    if ptr.is_null() || len < 0 {
+        return Err(-2);
+    }
+    let n = len as usize;
+    if n > max {
+        return Err(-2);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, n) })
+}
 
 fn copy_bytes(dst: *mut c_uchar, cap: c_int, src: &[u8]) -> c_int {
     if dst.is_null() {
@@ -73,10 +94,10 @@ pub extern "C" fn nh_mesh_set_os_power_state(
 #[no_mangle]
 pub extern "C" fn nh_mesh_ingest_link_bytes(ptr: *const c_uchar, len: c_int) -> c_int {
     abi_catch("nh_mesh_ingest_link_bytes", || {
-        if ptr.is_null() || len < 0 {
-            return -2;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        let bytes = match abi_caller_bytes(ptr, len, MAX_MESH_ABI_INGEST_BYTES) {
+            Ok(bytes) => bytes,
+            Err(code) => return code,
+        };
         match mesh_ingest_link_bytes(bytes.to_vec()) {
             Ok(()) => 0,
             Err(_) => -1,
@@ -445,6 +466,35 @@ mod tests {
         assert_eq!(
             nh_mesh_pop_inbound_event(id_out.as_mut_ptr(), std::ptr::null_mut(), 64),
             -2
+        );
+    }
+
+    /// An ingest length above the encoded-frame cap is rejected before the
+    /// ABI copies or allocates from the caller buffer.
+    #[test]
+    fn ingest_link_bytes_rejects_len_above_frame_cap_before_copy() {
+        let byte = 0u8;
+        let too_long = (MAX_MESH_ABI_INGEST_BYTES as c_int).saturating_add(1);
+        assert_eq!(
+            nh_mesh_ingest_link_bytes(&byte, too_long),
+            -2,
+            "oversized len must fail before from_raw_parts"
+        );
+        assert_eq!(nh_mesh_ingest_link_bytes(&byte, -1), -2);
+        assert_eq!(nh_mesh_ingest_link_bytes(std::ptr::null(), 1), -2);
+    }
+
+    /// A length equal to the encoded-frame cap is accepted for the copy; the
+    /// decoder may still reject the bytes as a malformed frame.
+    #[test]
+    fn ingest_link_bytes_allows_len_at_frame_cap() {
+        let _g = crate::mesh::tests::global_mesh_guard();
+        let _ = start_mesh();
+        let buf = vec![0u8; MAX_MESH_ABI_INGEST_BYTES];
+        let rc = nh_mesh_ingest_link_bytes(buf.as_ptr(), buf.len() as c_int);
+        assert_ne!(
+            rc, -2,
+            "cap-length buffer must not be rejected as oversized"
         );
     }
 }
