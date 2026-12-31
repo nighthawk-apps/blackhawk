@@ -993,7 +993,7 @@ async fn retry_unavailable_handles_capacity_backoff_without_evicting_warm_channe
 #[tokio::test]
 async fn visible_money_outputs_handles_genesis_pow_and_rejects_short_fee_v1() {
     use darkfi::tx::Transaction;
-        use darkfi_money_contract::{
+    use darkfi_money_contract::{
         client::MoneyNote,
         model::{
             ClearInput, Coin, MoneyGenesisMintParamsV1, MoneyPoWRewardParamsV1, Output,
