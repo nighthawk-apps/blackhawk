@@ -82,8 +82,12 @@ pub async fn open_local_drk(
         .await
         .map_err(|e| format!("initialize_money: {e}"))?;
 
-    let _ = drk.initialize_dao().await;
-    let _ = drk.initialize_deployooor().await;
+    drk.initialize_dao()
+        .await
+        .map_err(|e| format!("initialize_dao: {e}"))?;
+    drk.initialize_deployooor()
+        .await
+        .map_err(|e| format!("initialize_deployooor: {e}"))?;
 
     ensure_default_money_key(&drk, &config.mnemonic, &mut output).await?;
 
@@ -244,7 +248,7 @@ async fn ensure_default_money_key(
 ) -> Result<(), String> {
     let derivation_seed = zeroize::Zeroizing::new(derivation_seed_from_mnemonic(mnemonic));
     persist_hd_seed(drk, &derivation_seed).await?;
-    if drk.default_address().await.is_ok() {
+    if has_readable_default_address(drk).await? {
         restore_hd_extra_keys(drk, mnemonic, output).await?;
         return Ok(());
     }
@@ -266,6 +270,37 @@ async fn ensure_default_money_key(
 
     restore_hd_extra_keys(drk, mnemonic, output).await?;
     Ok(())
+}
+
+/// Whether the wallet already has a readable default money address.
+///
+/// `Ok(false)` is only the empty-wallet case: no default-address row yet.
+/// Storage, decrypt, and parse failures are returned so bootstrap does not
+/// import a mnemonic key over an unreadable database.
+async fn has_readable_default_address(drk: &Drk) -> Result<bool, String> {
+    let row = match drk
+        .wallet
+        .query_single(
+            &drk::money::MONEY_KEYS_TABLE,
+            &[drk::money::MONEY_KEYS_COL_PUBLIC],
+            vec![(
+                format!(":{}", drk::money::MONEY_KEYS_COL_IS_DEFAULT),
+                drk::walletdb::Value::from(1),
+            )],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(drk::error::WalletDbError::RowNotFound) => return Ok(false),
+        Err(e) => return Err(format!("default_address: {e}")),
+    };
+    let Some(drk::walletdb::Value::Blob(key_bytes)) = row.into_iter().next() else {
+        return Err("default_address: public key is not a blob".into());
+    };
+    let _: darkfi_sdk::crypto::PublicKey = darkfi_serial::deserialize_async(&key_bytes)
+        .await
+        .map_err(|e| format!("default_address: {e}"))?;
+    Ok(true)
 }
 
 const HD_META_TABLE: &str = "nighthawk_hd_meta";
@@ -302,30 +337,41 @@ pub(crate) async fn persist_hd_seed(drk: &Drk, seed: &[u8; 32]) -> Result<(), St
         .exec_sql(&query, hd_sql_params(HD_KEY_SEED, seed.to_vec()))
         .await
         .map_err(|e| format!("persist hd seed: {e}"))?;
-    if load_hd_next_index(drk).await.unwrap_or(0) == 0 {
+    if load_hd_next_index(drk).await? == 0 {
         persist_hd_next_index(drk, 1).await?;
     }
     Ok(())
 }
 
+/// Read one HD metadata blob. `Ok(None)` only when that row is absent.
+///
+/// `WalletDbError::RowNotFound` is the missing-row case. Any other database
+/// error is returned so a failed read is not treated as empty HD state.
+async fn load_hd_blob(drk: &Drk, key: &str) -> Result<Option<Vec<u8>>, String> {
+    ensure_hd_meta_table(drk).await?;
+    match drk
+        .wallet
+        .query_single(HD_META_TABLE, &["v"], hd_lookup_params(key))
+        .await
+    {
+        Ok(row) => match row.into_iter().next() {
+            Some(drk::walletdb::Value::Blob(bytes)) => Ok(Some(bytes)),
+            _ => Err(format!("hd meta {key}: stored value is not a blob")),
+        },
+        Err(drk::error::WalletDbError::RowNotFound) => Ok(None),
+        Err(e) => Err(format!("hd meta {key}: {e}")),
+    }
+}
+
 async fn load_hd_seed(drk: &Drk) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
     use zeroize::Zeroize;
 
-    ensure_hd_meta_table(drk).await?;
-    let row = drk
-        .wallet
-        .query_single(HD_META_TABLE, &["v"], hd_lookup_params(HD_KEY_SEED))
-        .await
-        .ok();
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let Some(drk::walletdb::Value::Blob(mut bytes)) = row.into_iter().next() else {
+    let Some(mut bytes) = load_hd_blob(drk, HD_KEY_SEED).await? else {
         return Ok(None);
     };
     if bytes.len() != 32 {
         bytes.zeroize();
-        return Ok(None);
+        return Err("hd seed: stored value is not 32 bytes".into());
     }
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&bytes);
@@ -346,22 +392,13 @@ async fn persist_hd_next_index(drk: &Drk, next: u32) -> Result<(), String> {
 }
 
 async fn load_hd_next_index(drk: &Drk) -> Result<u32, String> {
-    ensure_hd_meta_table(drk).await?;
-    let row = drk
-        .wallet
-        .query_single(HD_META_TABLE, &["v"], hd_lookup_params(HD_KEY_NEXT))
-        .await
-        .ok();
-    let Some(row) = row else {
+    let Some(bytes) = load_hd_blob(drk, HD_KEY_NEXT).await? else {
         return Ok(1);
     };
-    let Some(drk::walletdb::Value::Blob(bytes)) = row.into_iter().next() else {
-        return Ok(1);
+    let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice()) else {
+        return Err("hd next_index: stored value is not 4 bytes".into());
     };
-    if bytes.len() != 4 {
-        return Ok(1);
-    }
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    Ok(u32::from_le_bytes(raw))
 }
 
 async fn restore_hd_extra_keys(
@@ -371,7 +408,7 @@ async fn restore_hd_extra_keys(
 ) -> Result<(), String> {
     let seed = zeroize::Zeroizing::new(derivation_seed_from_mnemonic(mnemonic));
     persist_hd_seed(drk, &seed).await?;
-    let next = load_hd_next_index(drk).await.unwrap_or(1);
+    let next = load_hd_next_index(drk).await?;
     if next <= 1 {
         return Ok(());
     }
@@ -437,7 +474,7 @@ pub async fn generate_hd_address(drk: &Drk) -> Result<String, String> {
         let address: Address = StandardAddress::from_public(drk.network, pubkey).into();
         return Ok(address.to_string());
     };
-    let index = load_hd_next_index(drk).await.unwrap_or(1);
+    let index = load_hd_next_index(drk).await?;
     let secret = secret_key_from_seed_index(&seed, index)?;
     let mut output = Vec::new();
     drk.import_money_secrets(vec![secret], &mut output)
@@ -505,4 +542,209 @@ async fn backfill_money_tree_to_birthday(
         "Birthday backfill complete: Money tree now includes 0..={end}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::tests::with_test_wallet;
+
+    /// Dummy 22-word phrase; money-key derivation hashes the words as given.
+    fn test_mnemonic() -> Vec<String> {
+        (1..=22).map(|i| format!("word{i:04}")).collect()
+    }
+
+    /// Count money-key rows without decoding public or secret blobs.
+    async fn money_key_count(drk: &Drk) -> usize {
+        drk.wallet
+            .query_multiple(
+                &drk::money::MONEY_KEYS_TABLE,
+                &[drk::money::MONEY_KEYS_COL_KEY_ID],
+                vec![],
+            )
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// Temporary wallet paths and a bootstrap config that opens them.
+    fn test_bootstrap_config(dir: &std::path::Path) -> DrkBootstrapConfig {
+        DrkBootstrapConfig {
+            network: "testnet".into(),
+            mnemonic: test_mnemonic(),
+            wallet_db_path: dir.join("wallet.db").to_string_lossy().into_owned(),
+            cache_path: dir.join("cache").to_string_lossy().into_owned(),
+            wallet_pass: "test-pass".into(),
+            lightwallet_server_url: "tcp://127.0.0.1:9067".into(),
+            birthday_height: -1,
+            lightwallet_tls_pin_sha256: None,
+            use_tor: false,
+            tor_socks_port: 9050,
+            use_nym: false,
+            nym_socks_port: 1080,
+            darkfid_rpc_url: None,
+            unifomr_v4_enabled: false,
+        }
+    }
+
+    /// Occupy `name` with an index so a later `CREATE TABLE` of that name fails.
+    ///
+    /// The index is unquoted so identifier folding matches the wallet schema SQL.
+    async fn collide_schema_name(drk: &Drk, name: &str) {
+        drk.wallet
+            .exec_batch_sql(&format!(
+                "CREATE TABLE IF NOT EXISTS bh_schema_block (x INTEGER);\
+                 CREATE INDEX {name} ON bh_schema_block(x);"
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// Open `config` far enough to plant a schema-name collision, then drop it.
+    async fn plant_schema_collision(config: &DrkBootstrapConfig, table: &str, init_dao: bool) {
+        let ex = crate::try_shared_executor().unwrap();
+        let drk = Drk::new(
+            parse_network(&config.network),
+            config.cache_path.clone(),
+            config.wallet_db_path.clone(),
+            config.wallet_pass.clone(),
+            None,
+            &ex,
+            false,
+        )
+        .await
+        .unwrap();
+        drk.initialize_wallet().await.unwrap();
+        drk.initialize_money(&mut Vec::new()).await.unwrap();
+        if init_dao {
+            drk.initialize_dao().await.unwrap();
+        }
+        collide_schema_name(&drk, table).await;
+    }
+
+    /// An empty wallet still imports the mnemonic money key.
+    #[test]
+    fn empty_wallet_imports_the_mnemonic_money_key() {
+        with_test_wallet("bh02-empty", async |drk, _| {
+            let mut output = Vec::new();
+            ensure_default_money_key(&drk, &test_mnemonic(), &mut output)
+                .await
+                .unwrap();
+            assert!(drk.default_address().await.is_ok());
+            assert_eq!(money_key_count(&drk).await, 1);
+        });
+    }
+
+    /// A default-address row that cannot be decoded must not import a new key.
+    #[test]
+    fn undecryptable_default_address_does_not_import_a_new_key() {
+        with_test_wallet("bh02-corrupt", async |drk, _| {
+            let mut output = Vec::new();
+            ensure_default_money_key(&drk, &test_mnemonic(), &mut output)
+                .await
+                .unwrap();
+            assert_eq!(money_key_count(&drk).await, 1);
+
+            let query = format!(
+                "UPDATE {} SET {} = ?1;",
+                *drk::money::MONEY_KEYS_TABLE,
+                drk::money::MONEY_KEYS_COL_PUBLIC
+            );
+            drk.wallet
+                .exec_sql(&query, vec![drk::walletdb::Value::from(vec![0u8, 1, 2])])
+                .await
+                .unwrap();
+
+            let err = ensure_default_money_key(&drk, &test_mnemonic(), &mut output)
+                .await
+                .unwrap_err();
+            assert!(err.contains("default_address"), "{err}");
+            assert_eq!(money_key_count(&drk).await, 1);
+        });
+    }
+
+    /// A missing money-keys table is a storage error, not an empty wallet.
+    #[test]
+    fn missing_money_keys_table_does_not_import_a_new_key() {
+        with_test_wallet("bh02-missing-table", async |drk, _| {
+            drk.wallet
+                .exec_batch_sql(&format!("DROP TABLE {};", *drk::money::MONEY_KEYS_TABLE))
+                .await
+                .unwrap();
+            let err = ensure_default_money_key(&drk, &test_mnemonic(), &mut Vec::new())
+                .await
+                .unwrap_err();
+            assert!(err.contains("default_address"), "{err}");
+            assert!(!err.contains("import_money_secrets"), "{err}");
+        });
+    }
+
+    /// Absent HD rows stay absent; they are not a database failure.
+    #[test]
+    fn missing_hd_rows_are_absent_not_errors() {
+        with_test_wallet("bh03-absent", async |drk, _| {
+            ensure_hd_meta_table(&drk).await.unwrap();
+            assert!(load_hd_seed(&drk).await.unwrap().is_none());
+            assert_eq!(load_hd_next_index(&drk).await.unwrap(), 1);
+        });
+    }
+
+    /// A broken HD metadata table must surface as an error, not empty state.
+    #[test]
+    fn hd_meta_read_errors_are_not_treated_as_empty() {
+        with_test_wallet("bh03-broken", async |drk, _| {
+            persist_hd_seed(&drk, &[7u8; 32]).await.unwrap();
+            persist_hd_next_index(&drk, 4).await.unwrap();
+            drk.wallet
+                .exec_batch_sql(&format!(
+                    "DROP TABLE {HD_META_TABLE};\
+                     CREATE TABLE {HD_META_TABLE} (k TEXT PRIMARY KEY);"
+                ))
+                .await
+                .unwrap();
+
+            let seed_err = load_hd_seed(&drk).await.unwrap_err();
+            assert!(seed_err.contains("hd meta"), "{seed_err}");
+            let next_err = load_hd_next_index(&drk).await.unwrap_err();
+            assert!(next_err.contains("hd meta"), "{next_err}");
+        });
+    }
+
+    /// DAO schema init failure must stop wallet open.
+    #[test]
+    fn dao_schema_init_error_fails_wallet_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nh-bh10-dao-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_bootstrap_config(&dir);
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            plant_schema_collision(&config, &drk::dao::DAO_DAOS_TABLE, false).await;
+            let err = open_local_drk(&config, &ex).await.unwrap_err();
+            assert!(err.contains("initialize_dao"), "{err}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deployooor schema init failure must stop wallet open.
+    #[test]
+    fn deployooor_schema_init_error_fails_wallet_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nh-bh10-deploy-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_bootstrap_config(&dir);
+        let ex = crate::try_shared_executor().unwrap();
+        smol::block_on(async {
+            plant_schema_collision(&config, &drk::deploy::DEPLOY_AUTH_TABLE, true).await;
+            let err = open_local_drk(&config, &ex).await.unwrap_err();
+            assert!(err.contains("initialize_deployooor"), "{err}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -393,7 +393,7 @@ fn outbox(drk: &drk::Drk) -> Result<Vec<Outgoing>, String> {
         .map_err(|e| format!("read chat outbox: {e}"))?;
     let mut waiting = Vec::new();
     for row in tree.iter() {
-        let (key, blob) = row.map_err(|e| format!("read chat outbox: {e}"))?;
+        let (_key, blob) = row.map_err(|e| format!("read chat outbox: {e}"))?;
         if payment_meta_key().is_none() {
             return Err("payment metadata encryption key unavailable".into());
         }
@@ -401,9 +401,12 @@ fn outbox(drk: &drk::Drk) -> Result<Vec<Outgoing>, String> {
         match read.and_then(|raw| Outgoing::from_bytes(&raw)) {
             Some(frame) => waiting.push(frame),
             None => {
-                tracing::warn!(target: "darkirc", "unreadable chat outbox entry dropped");
-                tree.remove(key.as_slice())
-                    .map_err(|e| format!("drop chat outbox entry: {e}"))?;
+                // Keep the row. A missing key or a transient decrypt failure
+                // must not destroy a queued wallet frame.
+                tracing::warn!(
+                    target: "darkirc",
+                    "unreadable chat outbox entry left in place"
+                );
             }
         }
     }
@@ -1022,6 +1025,36 @@ mod tests {
             assert!(!expired.is_outgoing);
             assert_eq!(expired.status, crate::PaymentNoticeStatus::Expired);
             assert_eq!(expired.verified_height, None);
+        });
+    }
+
+    /// Count raw outbox rows, including ones that cannot be decrypted.
+    fn outbox_tree_len(drk: &drk::Drk) -> usize {
+        drk.cache
+            .kvdb
+            .open_tree_default(OUTBOX_TREE)
+            .unwrap()
+            .len()
+            .unwrap()
+    }
+
+    /// An undecryptable outbox row stays on disk and does not hide readable frames.
+    #[test]
+    fn undecryptable_outbox_row_is_kept() {
+        with_test_wallet("frames-outbox-keep", async |drk, _| {
+            crate::sync::set_payment_meta_key(crate::sync::TEST_META_KEY);
+            let frame = Outgoing::new(&PEER, &[1], None, String::from("NHPAY1:keep"), NOW).unwrap();
+            frame.save(&drk).unwrap();
+
+            let tree = drk.cache.kvdb.open_tree_default(OUTBOX_TREE).unwrap();
+            tree.insert(&[0x11; 32], b"undecryptable-outbox-row")
+                .unwrap();
+            assert_eq!(outbox_tree_len(&drk), 2);
+
+            let waiting = outbox(&drk).unwrap();
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].id, frame.id);
+            assert_eq!(outbox_tree_len(&drk), 2);
         });
     }
 }
