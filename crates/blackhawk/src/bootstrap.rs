@@ -723,7 +723,10 @@ mod tests {
         let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
             plant_schema_collision(&config, &drk::dao::DAO_DAOS_TABLE, false).await;
-            let err = open_local_drk(&config, &ex).await.unwrap_err();
+            let err = open_local_drk(&config, &ex)
+                .await
+                .err()
+                .expect("expected open_local_drk to fail");
             assert!(err.contains("initialize_dao"), "{err}");
         });
         let _ = std::fs::remove_dir_all(&dir);
@@ -742,7 +745,10 @@ mod tests {
         let ex = crate::try_shared_executor().unwrap();
         smol::block_on(async {
             plant_schema_collision(&config, &drk::deploy::DEPLOY_AUTH_TABLE, true).await;
-            let err = open_local_drk(&config, &ex).await.unwrap_err();
+            let err = open_local_drk(&config, &ex)
+                .await
+                .err()
+                .expect("expected open_local_drk to fail");
             assert!(err.contains("initialize_deployooor"), "{err}");
         });
         let _ = std::fs::remove_dir_all(&dir);
