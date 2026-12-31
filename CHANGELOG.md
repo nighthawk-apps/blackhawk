@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.15 (2026-12-31)
+
+### Changed
+
+- Format fuzz-crypto/fuzz_targets/chat_frames.rs to satisfy workspace rustfmt checks in CI.
+
 ## 0.4.14 (2026-12-30)
 
 ### Added

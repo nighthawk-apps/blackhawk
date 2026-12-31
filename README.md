@@ -2,9 +2,9 @@
 
 **Nighthawk's FFI and cryptography core for DarkFi** — standalone Rust workspace providing UniFFI bindings (Kotlin / Swift), C ABI, and pure-Rust UnifOMR v4 shared across Nighthawk Android, iOS, Desktop, Moonshine, and `darkfi-lightwalletd`.
 
-**v0.4.14** · Light-wallet proto `4.0.0` · UnifOMR v4 · DarkFi pin `5d4ee050f` (`nighthawk24/darkfi` `nighthawk-testnet` = upstream `master` + Nighthawk patches) · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
+**v0.4.15** · Light-wallet proto `4.0.0` · UnifOMR v4 · DarkFi pin `5d4ee050f` (`nighthawk24/darkfi` `nighthawk-testnet` = upstream `master` + Nighthawk patches) · Default feature: `wallet` (opt-in: `darkirc`, `nym`, `nym-android`).
 
-**Current status (2026-12-30):** `0.4.14` is the library for the Nighthawk `3.5.0` train (Android, iOS, desktop, Moonshine) with light-wallet proto `4.0.0`, UnifOMR v4, and lightwalletd `0.3.28`. Moonshine uses `blackhawk-scan`, `blackhawk-pq` and `blackhawk-chat-frames`, and gets `blackhawk-unifomr` through lightwalletd; lightwalletd uses `blackhawk-unifomr`. DarkFi is still testnet.
+**Current status (2026-12-30):** `0.4.15` is the library for the Nighthawk `3.5.1` train (Android, iOS, desktop, Moonshine) with light-wallet proto `4.0.0`, UnifOMR v4, and lightwalletd `0.3.29`. Moonshine uses `blackhawk-scan`, `blackhawk-pq` and `blackhawk-chat-frames`, and gets `blackhawk-unifomr` through lightwalletd; lightwalletd uses `blackhawk-unifomr`. DarkFi is still testnet.
 
 **Security review (2026-12-29):** a local review checked git-history secrets, `cargo deny` advisories, and the wallet/MCP surfaces against OWASP MASVS-style storage, crypto, network, and platform controls. `blackhawk-mcp` is the LLM/agent surface; it can be reviewed locally against the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) and [LLMSVS](https://github.com/OWASP/www-project-llm-verification-standard). This is not an OWASP certification.
 
