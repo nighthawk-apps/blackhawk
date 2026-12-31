@@ -1741,6 +1741,67 @@ pub fn generate_dm_keypair() -> DmKeypair {
     }
 }
 
+/// Domain separator for the ChaChaBox probe that detects a non-contributory DM DH.
+const DM_X25519_CONTRIBUTORY_PROBE: &[u8] = b"NH-DM-X25519-DH-v1";
+
+/// Fixed non-zero X25519 secret used only to classify peer DM public keys.
+const X25519_ORDER_PROBE_SECRET: [u8; 32] = [0x24; 32];
+
+/// Returns `false` when X25519(`my_sk`, `their_pk`) is the all-zero shared secret.
+fn chacha_dm_dh_is_contributory(
+    my_sk: &crypto_box::SecretKey,
+    their_pk: &crypto_box::PublicKey,
+) -> bool {
+    let zero_pk = crypto_box::PublicKey::from_bytes([0u8; 32]);
+    let nonce_bytes = [0u8; 24];
+    let Ok(zero_sealed) = crypto_box::ChaChaBox::new(&zero_pk, my_sk)
+        .encrypt(&nonce_bytes.into(), DM_X25519_CONTRIBUTORY_PROBE)
+    else {
+        return false;
+    };
+    let Ok(sealed) = crypto_box::ChaChaBox::new(their_pk, my_sk)
+        .encrypt(&nonce_bytes.into(), DM_X25519_CONTRIBUTORY_PROBE)
+    else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (a, b) in sealed.iter().zip(zero_sealed.iter()) {
+        diff |= a ^ b;
+    }
+    diff != 0
+}
+
+/// True when `pk` is all-zero or another Curve25519 small-order point.
+///
+/// X25519 decoding ignores the high bit of the last byte, so that bit is
+/// masked before the all-zero check. Remaining encodings are classified by
+/// whether a probe DH yields a contributory shared secret.
+pub(crate) fn x25519_public_key_is_small_order(pk: &[u8; 32]) -> bool {
+    let mut masked = *pk;
+    masked[31] &= 0x7f;
+    if masked == [0u8; 32] {
+        return true;
+    }
+    let probe_sk = crypto_box::SecretKey::from_bytes(X25519_ORDER_PROBE_SECRET);
+    let peer_pk = crypto_box::PublicKey::from_bytes(*pk);
+    !chacha_dm_dh_is_contributory(&probe_sk, &peer_pk)
+}
+
+/// Reject a DM peer public key that yields a non-contributory X25519 shared secret.
+fn reject_weak_dm_peer_key(
+    my_sk: &crypto_box::SecretKey,
+    their_pk: &crypto_box::PublicKey,
+) -> ResultWallet<()> {
+    if x25519_public_key_is_small_order(their_pk.as_bytes())
+        || !chacha_dm_dh_is_contributory(my_sk, their_pk)
+    {
+        return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
+            "low-order X25519 public key".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn chacha_encrypt_dm(
     my_secret: Vec<u8>,
     their_public: Vec<u8>,
@@ -1751,6 +1812,7 @@ pub fn chacha_encrypt_dm(
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid secret".into()))?;
     let their_pk = crypto_box::PublicKey::from_slice(&their_public)
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid public".into()))?;
+    reject_weak_dm_peer_key(&my_sk, &their_pk)?;
 
     let box_algo = crypto_box::ChaChaBox::new(&their_pk, &my_sk);
     let mut nonce_bytes = [0u8; 24];
@@ -1775,6 +1837,7 @@ pub fn chacha_decrypt_dm(
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid secret".into()))?;
     let their_pk = crypto_box::PublicKey::from_slice(&their_public)
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid public".into()))?;
+    reject_weak_dm_peer_key(&my_sk, &their_pk)?;
 
     let cipher_bytes = bs58::decode(&ciphertext_b58)
         .into_vec()
@@ -1864,6 +1927,79 @@ mod tests {
         let dbg = format!("{kp:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(&kp.secret_b58));
+    }
+
+    /// Decode a generated DM keypair into raw 32-byte secret and public keys.
+    fn dm_keypair_bytes(kp: &DmKeypair) -> (Vec<u8>, Vec<u8>) {
+        let secret = bs58::decode(&kp.secret_b58)
+            .into_vec()
+            .expect("generated DM secret is base58");
+        let public = bs58::decode(&kp.public_b58)
+            .into_vec()
+            .expect("generated DM public is base58");
+        (secret, public)
+    }
+
+    /// Seal `plaintext` with ChaChaBox the same way unfixed `chacha_encrypt_dm` did.
+    fn seal_dm_without_peer_check(my_secret: &[u8], their_public: &[u8], plaintext: &str) -> String {
+        let my_sk = crypto_box::SecretKey::from_slice(my_secret).expect("secret");
+        let their_pk = crypto_box::PublicKey::from_slice(their_public).expect("public");
+        let box_algo = crypto_box::ChaChaBox::new(&their_pk, &my_sk);
+        let nonce_bytes = [0x11u8; 24];
+        let ciphertext = box_algo
+            .encrypt(&nonce_bytes.into(), plaintext.as_bytes())
+            .expect("unfixed ChaChaBox accepts a low-order peer key");
+        let mut concat = nonce_bytes.to_vec();
+        concat.extend(ciphertext);
+        bs58::encode(concat).into_string()
+    }
+
+    /// All-zero and identity X25519 peer keys must not encrypt DMs.
+    #[test]
+    fn chacha_encrypt_dm_rejects_small_order_peer_keys() {
+        let me = generate_dm_keypair();
+        let (my_secret, _) = dm_keypair_bytes(&me);
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        for weak in [[0u8; 32], identity] {
+            let err = chacha_encrypt_dm(my_secret.clone(), weak.to_vec(), "hello".into())
+                .expect_err("small-order peer key must be rejected");
+            assert!(
+                err.to_string().contains("low-order X25519 public key"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Ciphertext sealed under a zero DH secret must not decrypt.
+    #[test]
+    fn chacha_decrypt_dm_rejects_small_order_peer_keys() {
+        let me = generate_dm_keypair();
+        let (my_secret, _) = dm_keypair_bytes(&me);
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        for weak in [[0u8; 32], identity] {
+            let ciphertext = seal_dm_without_peer_check(&my_secret, &weak, "hello");
+            let err = chacha_decrypt_dm(my_secret.clone(), weak.to_vec(), ciphertext)
+                .expect_err("small-order peer key must be rejected");
+            assert!(
+                err.to_string().contains("low-order X25519 public key"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Valid random DM keypairs still round-trip through ChaChaBox.
+    #[test]
+    fn chacha_dm_accepts_valid_random_keys() {
+        let alice = generate_dm_keypair();
+        let bob = generate_dm_keypair();
+        let (alice_sk, alice_pk) = dm_keypair_bytes(&alice);
+        let (bob_sk, bob_pk) = dm_keypair_bytes(&bob);
+        let ciphertext =
+            chacha_encrypt_dm(alice_sk, bob_pk, "hello random dm".into()).expect("encrypt");
+        let plaintext = chacha_decrypt_dm(bob_sk, alice_pk, ciphertext).expect("decrypt");
+        assert_eq!(plaintext, "hello random dm");
     }
 
     #[test]

@@ -389,6 +389,7 @@ fn percent_encode_unreserved(input: &str) -> String {
     out
 }
 
+/// Decode a 32-byte bs58 value. Length and alphabet only.
 fn decode_bs58_32(candidate: &str) -> Option<[u8; 32]> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
@@ -400,6 +401,15 @@ fn decode_bs58_32(candidate: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+/// Decode a contact-card DM public key and reject all-zero / small-order X25519 points.
+fn decode_bs58_dm_public(candidate: &str) -> Option<[u8; 32]> {
+    let out = decode_bs58_32(candidate)?;
+    if crate::x25519_public_key_is_small_order(&out) {
+        return None;
+    }
     Some(out)
 }
 
@@ -493,9 +503,9 @@ fn verify_and_build_signed_card(
     let pk_bytes = decode_nhid(&nhid)?;
     let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
         .map_err(|_| DarkfiWalletNativeError::CryptoError("invalid ed25519 public key".into()))?;
-    if decode_bs58_32(&dm_public_b58).is_none() {
+    if decode_bs58_dm_public(&dm_public_b58).is_none() {
         return Err(DarkfiWalletNativeError::CryptoError(
-            "invalid bs58 DM public key".into(),
+            "invalid or low-order DM public key".into(),
         ));
     }
     let pq_valid = URL_SAFE_NO_PAD
@@ -665,7 +675,7 @@ fn parse_legacy_contact_uri(raw_uri: &str) -> Result<ParsedContactCard, DarkfiWa
         }
         match lower_k.as_str() {
             "dm" | "k" | "pubkey" | "key" | "dm_pubkey" | "dmpublickey" => {
-                if decode_bs58_32(trimmed_v).is_some() {
+                if decode_bs58_dm_public(trimmed_v).is_some() {
                     dm_public_b58 = Some(trimmed_v.to_string());
                 }
             }
@@ -719,7 +729,7 @@ fn parse_legacy_share_line(
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric())
         .collect();
-    if decode_bs58_32(&token).is_none() {
+    if decode_bs58_dm_public(&token).is_none() {
         return Some(Err(DarkfiWalletNativeError::CryptoError(
             "invalid base58 key after !darkfi-dm-pubkey:".into(),
         )));
@@ -770,7 +780,7 @@ fn parse_wallet_only(trimmed: &str) -> Option<Result<ParsedContactCard, DarkfiWa
 fn parse_raw_dm_key(trimmed: &str) -> Option<ParsedContactCard> {
     for raw_tok in trimmed.split_whitespace() {
         let candidate = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if (32..=44).contains(&candidate.len()) && decode_bs58_32(candidate).is_some() {
+        if (32..=44).contains(&candidate.len()) && decode_bs58_dm_public(candidate).is_some() {
             return Some(ParsedContactCard {
                 source_kind: "raw_dm_key".to_string(),
                 nhid: None,
@@ -1262,5 +1272,49 @@ mod tests {
                 "{parsed:?}"
             );
         }
+    }
+
+    /// Base58 encodings of all-zero and identity X25519 public keys.
+    fn small_order_dm_public_b58() -> [String; 2] {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        [
+            bs58::encode([0u8; 32]).into_string(),
+            bs58::encode(identity).into_string(),
+        ]
+    }
+
+    /// Contact-card parsing rejects all-zero and small-order DM public keys.
+    #[test]
+    fn contact_card_parser_rejects_small_order_dm_keys() {
+        for weak in small_order_dm_public_b58() {
+            assert!(
+                parse_contact_card(weak.clone()).is_err(),
+                "raw small-order key must be rejected"
+            );
+            assert!(
+                parse_contact_card(format!("nighthawk://contact?k={weak}&name=Bob")).is_err(),
+                "legacy contact URI with a small-order key must be rejected"
+            );
+            assert!(
+                parse_contact_card(format!("!darkfi-dm-pubkey:{weak}")).is_err(),
+                "legacy share line with a small-order key must be rejected"
+            );
+        }
+    }
+
+    /// Contact-card parsing still accepts a valid random 32-byte DM public key.
+    #[test]
+    fn contact_card_parser_accepts_valid_random_dm_key() {
+        let kp = crate::generate_dm_keypair();
+        let parsed = parse_contact_card(kp.public_b58.clone()).expect("valid random DM key");
+        assert_eq!(parsed.source_kind, "raw_dm_key");
+        assert_eq!(parsed.dm_public_b58.as_deref(), Some(kp.public_b58.as_str()));
+        let contact = parse_contact_card(format!("nighthawk://contact?k={}", kp.public_b58))
+            .expect("valid random DM key in contact URI");
+        assert_eq!(
+            contact.dm_public_b58.as_deref(),
+            Some(kp.public_b58.as_str())
+        );
     }
 }
