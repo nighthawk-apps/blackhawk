@@ -693,22 +693,12 @@ pub enum HsOutcome {
 /// Symmetric X25519-based shared-secret extractor using `ChaChaBox` (`HChaCha20(sk * pk, 0)`),
 /// rejecting all small-order public keys (whose clamped scalar product equals the zero point).
 fn dh_shared(our_sk: &[u8; 32], their_pk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, SessionError> {
-    let sk = SecretKey::from_slice(our_sk).map_err(|_| SessionError::Key)?;
-    let pk = PublicKey::from_slice(their_pk).map_err(|_| SessionError::Key)?;
-    let zero_pk = PublicKey::from_bytes([0u8; 32]);
-
-    let zero_out = prf_from_box(&ChaChaBox::new(&zero_pk, &sk))?;
-    let shared_out = prf_from_box(&ChaChaBox::new(&pk, &sk))?;
-
-    // Constant-time check that `their_pk` is not a small-order X25519 point.
-    let mut diff = 0u8;
-    for (a, b) in shared_out.iter().zip(zero_out.iter()) {
-        diff |= a ^ b;
-    }
-    if diff == 0 {
+    if crate::x25519_public_key_is_small_order(their_pk) {
         return Err(SessionError::Key);
     }
-    Ok(shared_out)
+    let sk = SecretKey::from_slice(our_sk).map_err(|_| SessionError::Key)?;
+    let pk = PublicKey::from_slice(their_pk).map_err(|_| SessionError::Key)?;
+    prf_from_box(&ChaChaBox::new(&pk, &sk))
 }
 
 fn prf_from_box(b: &ChaChaBox) -> Result<Zeroizing<[u8; 32]>, SessionError> {
@@ -1208,5 +1198,23 @@ mod tests {
             assert!(table.is_ready(id));
         }
         assert_eq!(table.handshake_count(), 1);
+    }
+
+    #[test]
+    fn mesh_dh_shared_rejects_all_small_order_encodings() {
+        for _ in 0..32 {
+            let mut sk = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sk);
+            for base in crate::X25519_SMALL_ORDER_ENCODINGS {
+                let mut hi = base;
+                hi[31] |= 0x80;
+                for weak in [base, hi] {
+                    assert!(
+                        matches!(dh_shared(&sk, &weak), Err(SessionError::Key)),
+                        "mesh::session::dh_shared must reject small-order key {weak:02x?}"
+                    );
+                }
+            }
+        }
     }
 }

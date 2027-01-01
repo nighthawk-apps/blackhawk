@@ -138,24 +138,16 @@ pub(crate) fn dh_shared(
     my_sk_bytes: &[u8; 32],
     their_pk_bytes: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, String> {
+    if crate::x25519_public_key_is_small_order(their_pk_bytes) {
+        return Err("rejected small-order X25519 DH public key".to_string());
+    }
     let sk = SecretKey::from(*my_sk_bytes);
     let pk =
         PublicKey::from_slice(their_pk_bytes).map_err(|_| "invalid DH public key".to_string())?;
-    let zero_pk = PublicKey::from_bytes([0u8; 32]);
     let zero_nonce = XNonce::from([0u8; 24]);
-    let zero_sealed = ChaChaBox::new(&zero_pk, &sk)
-        .encrypt(&zero_nonce, b"NH-DR-X25519-DH-v1".as_ref())
-        .map_err(|_| "DH derive failed".to_string())?;
     let sealed = ChaChaBox::new(&pk, &sk)
         .encrypt(&zero_nonce, b"NH-DR-X25519-DH-v1".as_ref())
         .map_err(|_| "DH derive failed".to_string())?;
-    let mut diff = 0u8;
-    for (a, b) in sealed.iter().zip(zero_sealed.iter()) {
-        diff |= a ^ b;
-    }
-    if diff == 0 {
-        return Err("rejected small-order X25519 DH public key".to_string());
-    }
     let mut h = blake3::Hasher::new();
     h.update(b"NH-DR-DH-Extract-v1");
     h.update(&sealed);
@@ -1397,5 +1389,22 @@ mod tests {
         let r0 = bob2.encrypt(b"reply").unwrap();
         assert_eq!(alice2.decrypt(&r0).unwrap().as_slice(), b"reply");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dh_shared_rejects_all_small_order_encodings() {
+        for _ in 0..32 {
+            let mut sk = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sk);
+            for base in crate::X25519_SMALL_ORDER_ENCODINGS {
+                let mut hi = base;
+                hi[31] |= 0x80;
+                for weak in [base, hi] {
+                    let err = dh_shared(&sk, &weak)
+                        .expect_err("ratchet::dh_shared must reject small-order key");
+                    assert!(err.contains("small-order"), "{err}");
+                }
+            }
+        }
     }
 }

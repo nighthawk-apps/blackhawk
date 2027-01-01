@@ -1320,4 +1320,24 @@ mod tests {
             Some(kp.public_b58.as_str())
         );
     }
+
+    #[test]
+    fn decode_bs58_dm_public_rejects_all_small_order_encodings() {
+        for base in crate::X25519_SMALL_ORDER_ENCODINGS {
+            let mut hi = base;
+            hi[31] |= 0x80;
+            for weak in [base, hi] {
+                let encoded = bs58::encode(weak).into_string();
+                assert!(
+                    decode_bs58_dm_public(&encoded).is_none(),
+                    "nhid contact card DM key must reject small-order encoding {weak:02x?}"
+                );
+                let uri = format!("nighthawk://contact?dm={encoded}");
+                assert!(
+                    parse_contact_card(uri).is_err(),
+                    "parse_contact_card must reject small-order DM key {weak:02x?}"
+                );
+            }
+        }
+    }
 }
