@@ -1741,60 +1741,78 @@ pub fn generate_dm_keypair() -> DmKeypair {
     }
 }
 
-/// Domain separator for the ChaChaBox probe that detects a non-contributory DM DH.
-const DM_X25519_CONTRIBUTORY_PROBE: &[u8] = b"NH-DM-X25519-DH-v1";
-
-/// Fixed non-zero X25519 secret used only to classify peer DM public keys.
-const X25519_ORDER_PROBE_SECRET: [u8; 32] = [0x24; 32];
-
-/// Returns `false` when X25519(`my_sk`, `their_pk`) is the all-zero shared secret.
-fn chacha_dm_dh_is_contributory(
-    my_sk: &crypto_box::SecretKey,
-    their_pk: &crypto_box::PublicKey,
-) -> bool {
-    let zero_pk = crypto_box::PublicKey::from_bytes([0u8; 32]);
-    let nonce_bytes = [0u8; 24];
-    let Ok(zero_sealed) = crypto_box::ChaChaBox::new(&zero_pk, my_sk)
-        .encrypt(&nonce_bytes.into(), DM_X25519_CONTRIBUTORY_PROBE)
-    else {
-        return false;
-    };
-    let Ok(sealed) = crypto_box::ChaChaBox::new(their_pk, my_sk)
-        .encrypt(&nonce_bytes.into(), DM_X25519_CONTRIBUTORY_PROBE)
-    else {
-        return false;
-    };
-    let mut diff = 0u8;
-    for (a, b) in sealed.iter().zip(zero_sealed.iter()) {
-        diff |= a ^ b;
-    }
-    diff != 0
-}
-
-/// True when `pk` is all-zero or another Curve25519 small-order point.
+/// All canonical and non-canonical (< 2^255) Curve25519 X25519 u-coordinate
+/// encodings of small-order points (the 8 curve torsion points of order
+/// dividing 8 plus the 4 quadratic-twist torsion points of order dividing 4),
+/// with bit 255 masked off.
 ///
-/// X25519 decoding ignores the high bit of the last byte, so that bit is
-/// masked before the all-zero check. Remaining encodings are classified by
-/// whether a probe DH yields a contributory shared secret.
+/// Because X25519 ignores bit 255, masking `pk[31] &= 0x7f` reduces all 14
+/// small-order encodings (canonical and non-canonical, bit 255 clear or set)
+/// to these 7 entries. We compare against this explicit list instead of probing
+/// `crypto_box::ChaChaBox`, because `crypto_box 0.9.1` reduces the clamped
+/// scalar modulo the prime subgroup order before scalar multiplication, which
+/// causes order-8 points to yield non-zero shared secrets.
+pub(crate) const X25519_SMALL_ORDER_ENCODINGS: [[u8; 32]; 7] = [
+    // 0 (order 2 on curve / identity encoding)
+    [0x00; 32],
+    // 1 (order 4 on curve)
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    // 325606250916557431795983626356110631294008115727848805560023387167927233504 (order 8)
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    // 39382357235489614581723060781553021112529911719440698176882885853963445705823 (order 8)
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    // p - 1 = 2^255 - 20 (order 4 on quadratic twist)
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p = 2^255 - 19 (non-canonical encoding of 0)
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p + 1 = 2^255 - 18 (non-canonical encoding of 1)
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// True when `pk` encodes a Curve25519 small-order X25519 point (canonical or
+/// non-canonical, with bit 255 either clear or set).
 pub(crate) fn x25519_public_key_is_small_order(pk: &[u8; 32]) -> bool {
     let mut masked = *pk;
     masked[31] &= 0x7f;
-    if masked == [0u8; 32] {
-        return true;
+    let mut matched = 0u8;
+    for bad in &X25519_SMALL_ORDER_ENCODINGS {
+        let mut diff = 0u8;
+        for (a, b) in masked.iter().zip(bad.iter()) {
+            diff |= a ^ b;
+        }
+        let is_zero = (((diff as u16).wrapping_sub(1)) >> 8) as u8 & 1;
+        matched |= is_zero;
     }
-    let probe_sk = crypto_box::SecretKey::from_bytes(X25519_ORDER_PROBE_SECRET);
-    let peer_pk = crypto_box::PublicKey::from_bytes(*pk);
-    !chacha_dm_dh_is_contributory(&probe_sk, &peer_pk)
+    matched != 0
 }
 
-/// Reject a DM peer public key that yields a non-contributory X25519 shared secret.
-fn reject_weak_dm_peer_key(
-    my_sk: &crypto_box::SecretKey,
-    their_pk: &crypto_box::PublicKey,
-) -> ResultWallet<()> {
-    if x25519_public_key_is_small_order(their_pk.as_bytes())
-        || !chacha_dm_dh_is_contributory(my_sk, their_pk)
-    {
+/// Reject a DM peer public key that encodes a small-order X25519 point.
+fn reject_weak_dm_peer_key(their_pk: &crypto_box::PublicKey) -> ResultWallet<()> {
+    if x25519_public_key_is_small_order(their_pk.as_bytes()) {
         return Err(DarkfiWalletNativeError::NativeDrkUnavailable(
             "low-order X25519 public key".into(),
         ));
@@ -1812,7 +1830,7 @@ pub fn chacha_encrypt_dm(
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid secret".into()))?;
     let their_pk = crypto_box::PublicKey::from_slice(&their_public)
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid public".into()))?;
-    reject_weak_dm_peer_key(&my_sk, &their_pk)?;
+    reject_weak_dm_peer_key(&their_pk)?;
 
     let box_algo = crypto_box::ChaChaBox::new(&their_pk, &my_sk);
     let mut nonce_bytes = [0u8; 24];
@@ -1837,7 +1855,7 @@ pub fn chacha_decrypt_dm(
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid secret".into()))?;
     let their_pk = crypto_box::PublicKey::from_slice(&their_public)
         .map_err(|_| DarkfiWalletNativeError::NativeDrkUnavailable("Invalid public".into()))?;
-    reject_weak_dm_peer_key(&my_sk, &their_pk)?;
+    reject_weak_dm_peer_key(&their_pk)?;
 
     let cipher_bytes = bs58::decode(&ciphertext_b58)
         .into_vec()
@@ -1958,14 +1976,43 @@ mod tests {
         bs58::encode(concat).into_string()
     }
 
-    /// All-zero and identity X25519 peer keys must not encrypt DMs.
+    /// All 14 canonical and non-canonical X25519 small-order encodings (bit 255
+    /// both clear and set for each of the 7 masked encodings).
+    fn all_x25519_small_order_encodings() -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(X25519_SMALL_ORDER_ENCODINGS.len() * 2);
+        for base in X25519_SMALL_ORDER_ENCODINGS {
+            out.push(base);
+            let mut hi = base;
+            hi[31] |= 0x80;
+            out.push(hi);
+        }
+        out
+    }
+
+    /// Every canonical and non-canonical small-order X25519 encoding must be
+    /// classified as small-order regardless of bit 255.
+    #[test]
+    fn x25519_small_order_helper_rejects_all_encodings() {
+        let encodings = all_x25519_small_order_encodings();
+        assert_eq!(encodings.len(), 14);
+        for weak in encodings {
+            assert!(
+                x25519_public_key_is_small_order(&weak),
+                "expected small-order rejection for {weak:02x?}"
+            );
+        }
+        let kp = generate_dm_keypair();
+        let (_, valid_pk) = dm_keypair_bytes(&kp);
+        let valid_arr: [u8; 32] = valid_pk.try_into().expect("32-byte key");
+        assert!(!x25519_public_key_is_small_order(&valid_arr));
+    }
+
+    /// All canonical and non-canonical small-order X25519 peer keys must not encrypt DMs.
     #[test]
     fn chacha_encrypt_dm_rejects_small_order_peer_keys() {
         let me = generate_dm_keypair();
         let (my_secret, _) = dm_keypair_bytes(&me);
-        let mut identity = [0u8; 32];
-        identity[0] = 1;
-        for weak in [[0u8; 32], identity] {
+        for weak in all_x25519_small_order_encodings() {
             let err = chacha_encrypt_dm(my_secret.clone(), weak.to_vec(), "hello".into())
                 .expect_err("small-order peer key must be rejected");
             assert!(
@@ -1975,14 +2022,12 @@ mod tests {
         }
     }
 
-    /// Ciphertext sealed under a zero DH secret must not decrypt.
+    /// Ciphertext sealed under any small-order X25519 peer key must not decrypt.
     #[test]
     fn chacha_decrypt_dm_rejects_small_order_peer_keys() {
         let me = generate_dm_keypair();
         let (my_secret, _) = dm_keypair_bytes(&me);
-        let mut identity = [0u8; 32];
-        identity[0] = 1;
-        for weak in [[0u8; 32], identity] {
+        for weak in all_x25519_small_order_encodings() {
             let ciphertext = seal_dm_without_peer_check(&my_secret, &weak, "hello");
             let err = chacha_decrypt_dm(my_secret.clone(), weak.to_vec(), ciphertext)
                 .expect_err("small-order peer key must be rejected");
@@ -1990,6 +2035,34 @@ mod tests {
                 err.to_string().contains("low-order X25519 public key"),
                 "{err}"
             );
+        }
+    }
+
+    /// Property test across 64 random victim secret keys: every small-order
+    /// encoding must fail DM encrypt/decrypt and Double Ratchet DH regardless
+    /// of how the victim's secret key reduces modulo 8 or modulo L.
+    #[test]
+    fn x25519_small_order_rejected_for_random_victims() {
+        let encodings = all_x25519_small_order_encodings();
+        for _ in 0..64 {
+            let victim = generate_dm_keypair();
+            let (victim_sk, _) = dm_keypair_bytes(&victim);
+            let victim_sk_arr: [u8; 32] = victim_sk.clone().try_into().expect("32-byte secret");
+            for weak in &encodings {
+                assert!(
+                    chacha_encrypt_dm(victim_sk.clone(), weak.to_vec(), "dm".into()).is_err(),
+                    "encrypt accepted small-order key {weak:02x?}"
+                );
+                let ct = seal_dm_without_peer_check(&victim_sk, weak, "dm");
+                assert!(
+                    chacha_decrypt_dm(victim_sk.clone(), weak.to_vec(), ct).is_err(),
+                    "decrypt accepted small-order key {weak:02x?}"
+                );
+                assert!(
+                    crate::ratchet::dh_shared(&victim_sk_arr, weak).is_err(),
+                    "ratchet::dh_shared accepted small-order key {weak:02x?}"
+                );
+            }
         }
     }
 
