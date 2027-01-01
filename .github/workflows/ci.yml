@@ -25,7 +25,7 @@ jobs:
         # needed by drk's audio dependency (rodio -> cpal).
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler libasound2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libasound2-dev pkg-config hyperfine
       - name: Check formatting
         run: |
           cargo fmt -p blackhawk-chat-frames -p blackhawk-pq -p blackhawk-unifomr \
@@ -48,6 +48,8 @@ jobs:
         run: cargo clippy -p blackhawk --features darkirc,nym --all-targets --locked --no-deps -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Performance regression gate (hyperfine hot path)
+        run: ./scripts/bench-hotpath.sh
       - name: Test blackhawk (darkirc, nym)
         run: cargo test -p blackhawk --features darkirc,nym --locked
       # Not a workspace member, so the tests of its lost-packet fix run on their own.
