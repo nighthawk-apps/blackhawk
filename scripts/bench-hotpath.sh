@@ -23,7 +23,8 @@ for line in sys.stdin:
     except Exception:
         continue
     if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test") and msg.get("executable"):
-        bins.append(msg["executable"])
+        if msg.get("target", {}).get("name") == "frames":
+            bins.append(msg["executable"])
 print(bins[-1] if bins else "")
 ')"
 
@@ -31,6 +32,14 @@ if [ -z "$TEST_BIN" ] || [ ! -x "$TEST_BIN" ]; then
   echo "ERROR: could not locate release test binary for $CRATE" >&2
   exit 1
 fi
+
+
+PRE_OUT="$("$TEST_BIN" 2>&1)"
+echo "$PRE_OUT" | grep -Eq "[1-9][0-9]* passed" || {
+  echo "ERROR: expected >=1 test to pass in $TEST_BIN; output:" >&2
+  echo "$PRE_OUT" >&2
+  exit 1
+}
 
 OUT_JSON="$(mktemp -t bh-hyperfine-XXXXXX.json)"
 trap 'rm -f "$OUT_JSON"' EXIT
