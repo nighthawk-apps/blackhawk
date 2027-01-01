@@ -47,15 +47,11 @@ pub(super) const MIN_ENCRYPTED_NOTE_LEN: usize = 48;
 
 /// Upper bound on a serialized `AeadEncryptedNote` in a compact output.
 ///
-/// Compact-block notes carry the full AEAD encoding of a `MoneyNote`.
-/// `MoneyNote.memo` is arbitrary data, `Money::TransferV1` does not cap it,
-/// and DarkFi leaves transaction size uncapped. UnifOMR PIR only carries
-/// notes up to 544 bytes; larger notes stay on the compact-block trial-
-/// decrypt path. The client already refuses any gRPC message above the
-/// 16 MiB decode cap, so that ceiling is the largest note ingest can
-/// receive. Matching it keeps every chain-valid note while still rejecting
-/// a blob larger than one decoded message.
-pub(crate) const MAX_ENCRYPTED_NOTE_LEN: usize = 16 * 1024 * 1024;
+/// Fixed `MoneyNote` fields plus AEAD framing are ~248 bytes, and UnifOMR PIR
+/// carries notes up to 544 bytes. 64 KiB leaves generous headroom for
+/// compact-block trial-decrypted memos while enforcing a real per-note cap
+/// well below the 16 MiB gRPC message limit.
+pub(crate) const MAX_ENCRYPTED_NOTE_LEN: usize = 64 * 1024;
 
 /// Upper bound on `value_commit` (a compressed Pallas point is 33 bytes).
 pub(crate) const MAX_VALUE_COMMIT_LEN: usize = 64;

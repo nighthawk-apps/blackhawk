@@ -266,25 +266,61 @@ async fn apply_one(
     append_trees: bool,
 ) -> Result<(), ApplyCallError> {
     match call.kind {
-        DAO_KIND_MINT => apply_mint(drk, call, daos_tree, daos_tree_dirty, append_trees)
+        DAO_KIND_MINT => apply_mint(drk, call, daos_tree, daos_tree_dirty, append_trees).await,
+        DAO_KIND_PROPOSE => {
+            apply_propose(
+                drk,
+                daos,
+                call,
+                proposals_tree,
+                proposals_tree_dirty,
+                money_tree,
+                nullifiers_smt_snapshot,
+                append_trees,
+            )
             .await
-            .map_err(ApplyCallError::Skipped),
-        DAO_KIND_PROPOSE => apply_propose(
-            drk,
-            daos,
-            call,
-            proposals_tree,
-            proposals_tree_dirty,
-            money_tree,
-            nullifiers_smt_snapshot,
-            append_trees,
-        )
-        .await
-        .map_err(ApplyCallError::Skipped),
+        }
         DAO_KIND_VOTE => apply_vote(drk, daos, call).await,
-        DAO_KIND_EXEC => apply_exec(drk, call).await.map_err(ApplyCallError::Skipped),
+        DAO_KIND_EXEC => apply_exec(drk, call).await,
         _ => Ok(()),
     }
+}
+
+async fn dao_exists_by_bulla(drk: &Drk, bulla: &DaoBulla) -> Result<bool, ApplyCallError> {
+    let query = format!(
+        "SELECT 1 FROM {} WHERE {} = ?1 LIMIT 1;",
+        *drk::dao::DAO_DAOS_TABLE,
+        drk::dao::DAO_DAOS_COL_BULLA,
+    );
+    let rows = drk
+        .wallet
+        .query_custom(&query, vec![drk::walletdb::Value::from(serialize(bulla))])
+        .await
+        .map_err(|e| ApplyCallError::Fatal(format!("query DAO record: {e}")))?;
+    Ok(!rows.is_empty())
+}
+
+async fn lookup_dao_proposal_by_bulla(
+    drk: &Drk,
+    bulla: &DaoProposalBulla,
+) -> Result<Option<ProposalRecord>, ApplyCallError> {
+    let query = format!(
+        "SELECT 1 FROM {} WHERE {} = ?1 LIMIT 1;",
+        *drk::dao::DAO_PROPOSALS_TABLE,
+        drk::dao::DAO_PROPOSALS_COL_BULLA,
+    );
+    let rows = drk
+        .wallet
+        .query_custom(&query, vec![drk::walletdb::Value::from(serialize(bulla))])
+        .await
+        .map_err(|e| ApplyCallError::Fatal(format!("query DAO proposal: {e}")))?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    drk.get_dao_proposal_by_bulla(bulla)
+        .await
+        .map(Some)
+        .map_err(|e| ApplyCallError::Fatal(format!("load DAO proposal: {e}")))
 }
 
 async fn apply_mint(
@@ -293,31 +329,34 @@ async fn apply_mint(
     daos_tree: &mut MerkleTree,
     daos_tree_dirty: &mut bool,
     append_trees: bool,
-) -> Result<(), String> {
-    let bulla = dao_bulla(&call.bulla)?;
+) -> Result<(), ApplyCallError> {
+    let bulla = dao_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
     if append_trees {
         if !daos_tree.append(MerkleNode::from(bulla.inner())) {
-            return Err("DAO Merkle tree append failed (capacity reached)".into());
+            return Err(ApplyCallError::Fatal(
+                "DAO Merkle tree append failed (capacity reached)".into(),
+            ));
         }
         *daos_tree_dirty = true;
     }
-    let notes_public: PublicKey =
-        deserialize(&call.payload).map_err(|e| format!("mint notes key: {e}"))?;
-    let tx_hash = tx_hash(&call.tx_hash)?;
-    if drk.get_dao_by_bulla(&bulla).await.is_ok() {
+    let notes_public: PublicKey = deserialize(&call.payload)
+        .map_err(|e| ApplyCallError::Skipped(format!("mint notes key: {e}")))?;
+    let tx_hash = tx_hash(&call.tx_hash).map_err(ApplyCallError::Skipped)?;
+    if dao_exists_by_bulla(drk, &bulla).await? {
         let leaf = if append_trees {
             daos_tree
                 .mark()
-                .ok_or_else(|| "DAO Merkle tree mark failed".to_string())?
+                .ok_or_else(|| ApplyCallError::Fatal("DAO Merkle tree mark failed".to_string()))?
         } else {
-            crate::sync::placeholder_leaf_position()?
+            crate::sync::placeholder_leaf_position().map_err(ApplyCallError::Fatal)?
         };
         drk.confirm_dao(&bulla, &leaf, &tx_hash, &0, &call.height)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ApplyCallError::Fatal(e.to_string()))?;
         return Ok(());
     }
     remember_discovered_dao(drk, &bulla, &notes_public, call.height, &tx_hash)
+        .map_err(ApplyCallError::Fatal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,16 +369,18 @@ async fn apply_propose(
     money_tree: &MerkleTree,
     nullifiers_smt_snapshot: &HashMap<BigUint, pallas::Base>,
     append_trees: bool,
-) -> Result<(), String> {
-    let expected = proposal_bulla(&call.bulla)?;
+) -> Result<(), ApplyCallError> {
+    let expected = proposal_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
     if append_trees {
         if !proposals_tree.append(MerkleNode::from(expected.inner())) {
-            return Err("DAO proposals Merkle tree append failed (capacity reached)".into());
+            return Err(ApplyCallError::Fatal(
+                "DAO proposals Merkle tree append failed (capacity reached)".into(),
+            ));
         }
         *proposals_tree_dirty = true;
     }
-    let (token_commit, note): (pallas::Base, AeadEncryptedNote) =
-        deserialize(&call.payload).map_err(|e| format!("propose payload: {e}"))?;
+    let (token_commit, note): (pallas::Base, AeadEncryptedNote) = deserialize(&call.payload)
+        .map_err(|e| ApplyCallError::Skipped(format!("propose payload: {e}")))?;
     let _ = token_commit;
     for dao in daos {
         let Some(secret) = dao.params.proposals_secret_key else {
@@ -352,16 +393,14 @@ async fn apply_propose(
             continue;
         }
         let leaf_pos = if append_trees {
-            Some(
-                proposals_tree
-                    .mark()
-                    .ok_or_else(|| "DAO proposals Merkle tree mark failed".to_string())?,
-            )
+            Some(proposals_tree.mark().ok_or_else(|| {
+                ApplyCallError::Fatal("DAO proposals Merkle tree mark failed".to_string())
+            })?)
         } else {
             None
         };
-        let tx = tx_hash(&call.tx_hash)?;
-        if let Ok(mut existing) = drk.get_dao_proposal_by_bulla(&expected).await {
+        let tx = tx_hash(&call.tx_hash).map_err(ApplyCallError::Skipped)?;
+        if let Some(mut existing) = lookup_dao_proposal_by_bulla(drk, &expected).await? {
             if let Some(pos) = leaf_pos {
                 existing.leaf_position = Some(pos);
             }
@@ -372,7 +411,7 @@ async fn apply_propose(
             existing.call_index = Some(0);
             drk.put_dao_proposal(&existing)
                 .await
-                .map_err(|e| format!("confirm proposal: {e}"))?;
+                .map_err(|e| ApplyCallError::Fatal(format!("confirm proposal: {e}")))?;
             return Ok(());
         }
         let record = ProposalRecord {
@@ -389,7 +428,7 @@ async fn apply_propose(
         };
         drk.put_dao_proposal(&record)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ApplyCallError::Fatal(e.to_string()))?;
         return Ok(());
     }
     Ok(())
@@ -401,13 +440,10 @@ async fn apply_vote(
     call: &CompactDaoCall,
 ) -> Result<(), ApplyCallError> {
     let proposal_bulla = proposal_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
-    let proposal_row = match drk.get_dao_proposal_by_bulla(&proposal_bulla).await {
-        Ok(row) => row,
-        Err(_) => {
-            return Err(ApplyCallError::Skipped(
-                "vote proposal is not stored".into(),
-            ));
-        }
+    let Some(proposal_row) = lookup_dao_proposal_by_bulla(drk, &proposal_bulla).await? else {
+        return Err(ApplyCallError::Skipped(
+            "vote proposal is not stored".into(),
+        ));
     };
     let Some(dao) = daos
         .iter()
@@ -469,15 +505,16 @@ async fn store_vote(
         .map_err(|e| ApplyCallError::Fatal(e.to_string()))
 }
 
-async fn apply_exec(drk: &Drk, call: &CompactDaoCall) -> Result<(), String> {
-    let bulla = proposal_bulla(&call.bulla)?;
-    if drk.get_dao_proposal_by_bulla(&bulla).await.is_err() {
+async fn apply_exec(drk: &Drk, call: &CompactDaoCall) -> Result<(), ApplyCallError> {
+    let bulla = proposal_bulla(&call.bulla).map_err(ApplyCallError::Skipped)?;
+    if lookup_dao_proposal_by_bulla(drk, &bulla).await?.is_none() {
         return Ok(());
     }
-    let early: u8 = deserialize(&call.payload).map_err(|e| format!("exec payload: {e}"))?;
+    let early: u8 = deserialize(&call.payload)
+        .map_err(|e| ApplyCallError::Skipped(format!("exec payload: {e}")))?;
     let _ = early;
     let key = serialize(&bulla);
-    let tx = serialize(&tx_hash(&call.tx_hash)?);
+    let tx = serialize(&tx_hash(&call.tx_hash).map_err(ApplyCallError::Skipped)?);
     let query = format!(
         "UPDATE {} SET {} = ?1, {} = ?2 WHERE {} = ?3;",
         *drk::dao::DAO_PROPOSALS_TABLE,
@@ -495,7 +532,7 @@ async fn apply_exec(drk: &Drk, call: &CompactDaoCall) -> Result<(), String> {
             ],
         )
         .await
-        .map_err(|e| format!("exec update: {e}"))?;
+        .map_err(|e| ApplyCallError::Fatal(format!("exec update: {e}")))?;
     Ok(())
 }
 
@@ -674,22 +711,56 @@ pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, Stri
     if crate::sync::dao_votes_verified_migrated(drk)? {
         return Ok(false);
     }
-    if !dao_votes_table_exists(drk).await? {
-        crate::sync::mark_dao_votes_verified_migrated(drk)?;
-        return Ok(false);
-    }
-    let rows = drk
-        .wallet
-        .query_multiple(
-            &drk::dao::DAO_VOTES_TABLE,
-            &[drk::dao::DAO_VOTES_COL_BLOCK_HEIGHT],
-            vec![],
-        )
-        .await
-        .map_err(|e| format!("query stored DAO votes for migration: {e}"))?;
+    let has_votes_table = dao_votes_table_exists(drk).await?;
+    let rows = if has_votes_table {
+        drk.wallet
+            .query_multiple(
+                &drk::dao::DAO_VOTES_TABLE,
+                &[drk::dao::DAO_VOTES_COL_BLOCK_HEIGHT],
+                vec![],
+            )
+            .await
+            .map_err(|e| format!("query stored DAO votes for migration: {e}"))?
+    } else {
+        Vec::new()
+    };
     if rows.is_empty() {
+        let daos = if wallet_table_exists(drk, drk::dao::DAO_DAOS_TABLE.as_str()).await? {
+            drk.get_daos()
+                .await
+                .map_err(|e| format!("query stored DAOs for vote migration: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let proposals = if wallet_table_exists(drk, drk::dao::DAO_PROPOSALS_TABLE.as_str()).await? {
+            drk.get_proposals()
+                .await
+                .map_err(|e| format!("query stored DAO proposals for vote migration: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let has_confirmed_dao = daos.iter().any(|d| d.mint_height.is_some());
+        if proposals.is_empty() && !has_confirmed_dao {
+            crate::sync::mark_dao_votes_verified_migrated(drk)?;
+            return Ok(false);
+        }
+        let rewind_height = proposals
+            .iter()
+            .filter_map(|p| p.mint_height)
+            .chain(daos.iter().filter_map(|d| d.mint_height))
+            .min()
+            .unwrap_or(0);
+        crate::sync::rescan_from(drk, rewind_height)?;
+        crate::sync::lower_dao_scan_floor(drk, rewind_height)?;
         crate::sync::mark_dao_votes_verified_migrated(drk)?;
-        return Ok(false);
+        tracing::info!(
+            target: "wallet-sync",
+            "rewinding sync to height {} to refetch any DAO votes skipped before 0.4.14 ({} DAO(s), {} proposal(s), 0 stored votes)",
+            rewind_height,
+            daos.len(),
+            proposals.len(),
+        );
+        return Ok(true);
     }
     let min_height = rows
         .iter()
@@ -716,26 +787,28 @@ pub(crate) async fn migrate_unverified_dao_votes(drk: &Drk) -> Result<bool, Stri
     Ok(true)
 }
 
-/// True when the wallet already has the DAO votes table.
+/// True when `table` exists in the wallet SQLite schema.
 ///
 /// `WalletDb::query_multiple` reports a missing table as
 /// `WalletDbError::QueryPreparationFailed`, so this checks `sqlite_master`
-/// before any query against `dao_votes`.
+/// before querying optional DAO tables.
 ///
-/// `DAO_VOTES_TABLE` is `{DAO_CONTRACT_ID}_dao_votes` with the mixed-case
-/// contract id. Turso writes schema names ASCII-lowercased, and `name = ?1`
-/// uses BINARY collation, so the lookup compares with `COLLATE NOCASE`.
+/// DAO table names embed the mixed-case contract id. Turso writes schema names
+/// ASCII-lowercased, and `name = ?1` uses BINARY collation, so the lookup
+/// compares with `COLLATE NOCASE`.
 async fn dao_votes_table_exists(drk: &Drk) -> Result<bool, String> {
+    wallet_table_exists(drk, drk::dao::DAO_VOTES_TABLE.as_str()).await
+}
+
+async fn wallet_table_exists(drk: &Drk, table: &str) -> Result<bool, String> {
     let rows = drk
         .wallet
         .query_custom(
             "SELECT name FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE;",
-            vec![drk::walletdb::Value::from(
-                drk::dao::DAO_VOTES_TABLE.as_str(),
-            )],
+            vec![drk::walletdb::Value::from(table)],
         )
         .await
-        .map_err(|e| format!("check DAO votes table: {e}"))?;
+        .map_err(|e| format!("check wallet table {table}: {e}"))?;
     Ok(!rows.is_empty())
 }
 
@@ -806,7 +879,7 @@ pub(crate) async fn install_dao_trees(drk: &Drk, calls: &[CompactDaoCall]) -> Re
                 let recorded = if call.kind == DAO_KIND_VOTE {
                     apply_vote(drk, &daos, call).await
                 } else if proposal.exec_tx_hash.is_none() {
-                    apply_exec(drk, call).await.map_err(ApplyCallError::Skipped)
+                    apply_exec(drk, call).await
                 } else {
                     Ok(())
                 };
@@ -2026,23 +2099,67 @@ mod tests {
         });
     }
 
-    /// A fresh 0.4.13+ wallet with no stored votes records the migration marker
-    /// without rewinding sync, and preserves votes added afterward.
+    /// A wallet that already tracks a DAO but has an empty votes table must
+    /// still rewind once so votes skipped by 0.4.13 are refetched, then never
+    /// rewind again on subsequent runs.
     #[test]
-    fn upgrade_migration_marks_empty_wallet_without_rewinding() {
+    fn upgrade_migration_rewinds_dao_wallet_with_empty_votes_table() {
         with_dao_wallet("dao-vote-migrate-empty", async |drk| {
             let dao = drk.get_dao_by_name("alpha").await.unwrap();
             let (bulla, calls) = chain_calls(&dao, two_strangers);
+            // Mint + proposal synced under 0.4.13 while votes were skipped (dao_votes empty).
+            apply_dao_calls(&drk, &calls[..2]).await.unwrap();
+            assert!(drk.get_dao_proposal_votes(&bulla).await.unwrap().is_empty());
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+
+            assert!(migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(9));
+
+            apply_dao_calls(&drk, &calls[2..]).await.unwrap();
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+            crate::sync::persist_scanned_height(&drk, 90).unwrap();
+            crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
+            assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+        });
+    }
+
+    /// A wallet with no DAOs and no proposals marks the migration done without
+    /// rewinding sync.
+    #[test]
+    fn upgrade_migration_skips_rewind_when_no_dao_activity() {
+        with_dao_wallet("dao-vote-migrate-no-dao", async |drk| {
+            let drop_daos = format!("DELETE FROM {};", *drk::dao::DAO_DAOS_TABLE);
+            drk.wallet.exec_sql(&drop_daos, vec![]).await.unwrap();
             crate::sync::persist_scanned_height(&drk, 90).unwrap();
             crate::sync::set_trial_scan_height(&drk, 90).unwrap();
 
             assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
             assert_eq!(crate::sync::trial_scan_height(&drk), Some(90));
+        });
+    }
 
-            apply_dao_calls(&drk, &calls).await.unwrap();
-            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
-            assert!(!migrate_unverified_dao_votes(&drk).await.unwrap());
-            assert_eq!(drk.get_dao_proposal_votes(&bulla).await.unwrap().len(), 2);
+    /// An unreadable DAO proposals table must abort `apply_dao_calls` as a
+    /// fatal storage error instead of silently skipping votes.
+    #[test]
+    fn unreadable_proposals_table_is_fatal_not_skipped() {
+        with_dao_wallet("dao-unreadable-proposals", async |drk| {
+            let dao = drk.get_dao_by_name("alpha").await.unwrap();
+            let (_, calls) = chain_calls(&dao, two_strangers);
+            let drop_table = format!("DROP TABLE {};", *drk::dao::DAO_PROPOSALS_TABLE);
+            drk.wallet.exec_sql(&drop_table, vec![]).await.unwrap();
+
+            let vote_err = apply_dao_calls(&drk, &calls[2..])
+                .await
+                .expect_err("unreadable proposals table must fail vote application");
+            assert!(vote_err.contains("query DAO proposal"), "{vote_err}");
+
+            let propose_err = apply_dao_calls(&drk, &calls[..2])
+                .await
+                .expect_err("unreadable proposals table must fail proposal application");
+            assert!(propose_err.contains("query DAO proposal"), "{propose_err}");
         });
     }
 
@@ -2108,6 +2225,13 @@ mod tests {
         with_dao_wallet("dao-vote-migrate-no-table", async |drk| {
             crate::sync::persist_scanned_height(&drk, 90).unwrap();
             crate::sync::set_trial_scan_height(&drk, 90).unwrap();
+            drk.wallet
+                .exec_sql(
+                    &format!("DELETE FROM {};", *drk::dao::DAO_DAOS_TABLE),
+                    vec![],
+                )
+                .await
+                .unwrap();
             drk.wallet
                 .exec_sql(
                     &format!("DROP TABLE {};", *drk::dao::DAO_VOTES_TABLE),

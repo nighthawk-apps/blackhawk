@@ -1,0 +1,1 @@
+- Backfill 0.4.14 release notes: require lightwalletd >= 0.3.28 DAO vote commitment support before syncing, refetch pre-0.4.13 unverified DAO votes on upgrade, and refuse Nym proxy dials after a displaced proxy stops.

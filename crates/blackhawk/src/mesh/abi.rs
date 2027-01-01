@@ -17,6 +17,15 @@ use super::{
 /// A directed frame is `HEADER_LEN` plus an 8-byte recipient plus `MAX_PAYLOAD`.
 const MAX_MESH_ABI_INGEST_BYTES: usize = HEADER_LEN + SENDER_LEN + MAX_PAYLOAD;
 
+/// Longest lightwallet control body the C ABI will copy from a caller buffer.
+const MAX_MESH_ABI_LWD_CTRL_BYTES: usize = MAX_PAYLOAD;
+
+/// Longest bulk-transfer PSK the C ABI will copy from a caller buffer.
+const MAX_MESH_ABI_PSK_BYTES: usize = 256;
+
+/// Longest DAG event payload the C ABI will copy from a caller buffer.
+const MAX_MESH_ABI_DAG_BYTES: usize = MAX_PAYLOAD;
+
 /// Borrow caller bytes only after `len` is non-negative and at most `max`.
 ///
 /// The length check runs before `from_raw_parts`, so an oversized `len` cannot
@@ -164,13 +173,13 @@ pub extern "C" fn nh_mesh_submit_lwd_ctrl(
         let method = unsafe { std::ffi::CStr::from_ptr(method) }
             .to_str()
             .unwrap_or("");
-        if body_len < 0 || (body_len > 0 && body.is_null()) {
-            return -2;
-        }
         let body = if body_len == 0 {
             Vec::new()
         } else {
-            unsafe { std::slice::from_raw_parts(body, body_len as usize) }.to_vec()
+            match abi_caller_bytes(body, body_len, MAX_MESH_ABI_LWD_CTRL_BYTES) {
+                Ok(slice) => slice.to_vec(),
+                Err(rc) => return rc,
+            }
         };
         match mesh_submit_lwd_ctrl(dest_id, method, &body) {
             Ok(corr) => {
@@ -254,9 +263,6 @@ pub extern "C" fn nh_mesh_submit_bulk_offer(
         let ssid = unsafe { std::ffi::CStr::from_ptr(ssid) }
             .to_str()
             .unwrap_or("");
-        if psk_len < 0 || (psk_len > 0 && psk.is_null()) {
-            return -2;
-        }
         let Ok(port_u16) = u16::try_from(port) else {
             return -2;
         };
@@ -266,7 +272,10 @@ pub extern "C" fn nh_mesh_submit_bulk_offer(
         let psk = if psk_len == 0 {
             Vec::new()
         } else {
-            unsafe { std::slice::from_raw_parts(psk, psk_len as usize) }.to_vec()
+            match abi_caller_bytes(psk, psk_len, MAX_MESH_ABI_PSK_BYTES) {
+                Ok(slice) => slice.to_vec(),
+                Err(rc) => return rc,
+            }
         };
         let mut sid = [0u8; 16];
         if !session_id.is_null() {
@@ -316,10 +325,10 @@ pub extern "C" fn nh_mesh_record_bulk_bytes(n: u64) -> c_int {
 #[no_mangle]
 pub extern "C" fn nh_mesh_publish_dag(ptr: *const c_uchar, len: c_int) -> c_int {
     abi_catch("nh_mesh_publish_dag", || {
-        if ptr.is_null() || len < 0 {
-            return -2;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        let bytes = match abi_caller_bytes(ptr, len, MAX_MESH_ABI_DAG_BYTES) {
+            Ok(slice) => slice,
+            Err(rc) => return rc,
+        };
         match mesh_publish_dag(bytes.to_vec()) {
             Ok(()) => 0,
             Err(_) => -1,
@@ -496,5 +505,64 @@ mod tests {
             rc, -2,
             "cap-length buffer must not be rejected as oversized"
         );
+    }
+
+    #[test]
+    fn submit_and_publish_abi_reject_oversized_lengths_before_copy() {
+        let dest = [0u8; 8];
+        let byte = 0u8;
+        let method = std::ffi::CString::new("Ping").unwrap();
+        let too_long_ctrl = (MAX_MESH_ABI_LWD_CTRL_BYTES as c_int).saturating_add(1);
+        assert_eq!(
+            nh_mesh_submit_lwd_ctrl(
+                dest.as_ptr(),
+                method.as_ptr(),
+                &byte,
+                too_long_ctrl,
+                std::ptr::null_mut(),
+            ),
+            -2
+        );
+        assert_eq!(
+            nh_mesh_submit_lwd_ctrl(
+                dest.as_ptr(),
+                method.as_ptr(),
+                &byte,
+                -1,
+                std::ptr::null_mut(),
+            ),
+            -2
+        );
+
+        let ssid = std::ffi::CString::new("nh-mesh").unwrap();
+        let too_long_psk = (MAX_MESH_ABI_PSK_BYTES as c_int).saturating_add(1);
+        assert_eq!(
+            nh_mesh_submit_bulk_offer(
+                dest.as_ptr(),
+                1,
+                8080,
+                ssid.as_ptr(),
+                &byte,
+                too_long_psk,
+                std::ptr::null(),
+            ),
+            -2
+        );
+        assert_eq!(
+            nh_mesh_submit_bulk_offer(
+                dest.as_ptr(),
+                1,
+                8080,
+                ssid.as_ptr(),
+                &byte,
+                -1,
+                std::ptr::null(),
+            ),
+            -2
+        );
+
+        let too_long_dag = (MAX_MESH_ABI_DAG_BYTES as c_int).saturating_add(1);
+        assert_eq!(nh_mesh_publish_dag(&byte, too_long_dag), -2);
+        assert_eq!(nh_mesh_publish_dag(&byte, -1), -2);
     }
 }

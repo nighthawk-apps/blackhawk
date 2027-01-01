@@ -824,13 +824,13 @@ fn min_encrypted_note_len_covers_ephem_key_and_tag() {
     assert_eq!(MIN_ENCRYPTED_NOTE_LEN, 48);
 }
 
-/// Compact-note ingest accepts every note that can arrive under the gRPC
-/// decode cap, including memos larger than a UnifOMR PIR slot.
+/// Compact-note ingest enforces a real per-note cap well below the 16 MiB gRPC
+/// decode limit while still leaving generous headroom for large memos.
 #[test]
-fn max_encrypted_note_len_matches_grpc_decode_cap() {
-    assert_eq!(MAX_ENCRYPTED_NOTE_LEN, MAX_GRPC_DECODING_BYTES);
+fn max_encrypted_note_len_is_bounded_below_grpc_decode_cap() {
     const {
-        assert!(MAX_ENCRYPTED_NOTE_LEN > 2_000_000);
+        assert!(MAX_ENCRYPTED_NOTE_LEN >= 64 * 1024);
+        assert!(MAX_ENCRYPTED_NOTE_LEN < MAX_GRPC_DECODING_BYTES / 16);
     }
 }
 
