@@ -928,6 +928,9 @@ pub struct DarkfiWalletHandle {
     sync_engine: Arc<crate::lightwallet_sync::SyncEngine>,
     cache_path: String,
     cache_key: [u8; 32],
+    /// Generation returned by [`crate::sync::set_payment_meta_key`]. Drop
+    /// clears the wrap key only while this handle still owns that slot.
+    payment_meta_owner: u64,
 }
 
 impl std::fmt::Debug for DarkfiWalletHandle {
@@ -1119,8 +1122,8 @@ impl DarkfiWalletHandle {
         // Arti refuses to start until this directory exists. Set it before the proxy.
         crate::tor::set_arti_storage_dir(std::path::PathBuf::from(&config.cache_path));
         crate::block_times::set_store_directory(&config.cache_path);
-        let tls_pins =
-            crate::parse_tls_pins(config.lightwallet_tls_pin_sha256.as_deref()).unwrap_or_default();
+        let tls_pins = crate::parse_tls_pins(config.lightwallet_tls_pin_sha256.as_deref())
+            .map_err(|_| DarkfiWalletNativeError::InvalidBootstrapConfig)?;
         crate::lightwallet_client::remember_tls_pins(&config.lightwallet_server_url, &tls_pins);
 
         // Nym or Tor routing (fail-closed) for remote lightwalletd only. Loopback
@@ -1141,13 +1144,13 @@ impl DarkfiWalletHandle {
         // Seeding dials lightwalletd. Before the tunnel is up it would only time
         // out and leave a fresh wallet scanning from genesis, so the sync thread
         // runs it after its route wait instead.
-        let (drk, deferred_seed) = block_on(async {
-            let (drk, plan) = bootstrap::open_local_drk(config, &ex).await?;
+        let (drk, deferred_seed, payment_meta_owner) = block_on(async {
+            let (drk, plan, payment_meta_owner) = bootstrap::open_local_drk(config, &ex).await?;
             if route.ready() {
                 bootstrap::seed_from_lightwalletd(&drk, &plan).await;
-                Ok::<_, String>((drk.into_ptr(), None))
+                Ok::<_, String>((drk.into_ptr(), None, payment_meta_owner))
             } else {
-                Ok((drk.into_ptr(), Some(plan)))
+                Ok((drk.into_ptr(), Some(plan), payment_meta_owner))
             }
         })
         .map_err(DarkfiWalletNativeError::native)?;
@@ -1184,6 +1187,7 @@ impl DarkfiWalletHandle {
             sync_engine,
             cache_path,
             cache_key,
+            payment_meta_owner,
         })
     }
 
@@ -1622,7 +1626,9 @@ impl DarkfiWalletHandle {
         tracing::info!("DarkfiWalletHandle::close() called — stopping background sync");
         self.sync_engine.request_stop();
         crate::mesh::set_lwd_splice(None);
-        crate::sync::clear_payment_meta_key();
+        // Keep the wrap key until Drop joins the sync thread. The handle can
+        // still serve HD address calls after close(), and an in-flight scan
+        // still needs HD lookahead.
         crate::transactions::clear_sent_session_cache();
         Ok(())
     }
@@ -1643,7 +1649,9 @@ impl Drop for DarkfiWalletHandle {
         }
         #[cfg(feature = "darkirc")]
         darkirc_daemon::wallet_frames::unlink_wallet(&self.drk);
-        crate::sync::clear_payment_meta_key();
+        // A newer handle may already own the process-wide wrap key. Clearing
+        // unconditionally would make that wallet unable to unwrap its HD seed.
+        crate::sync::clear_payment_meta_key_if_owner(self.payment_meta_owner);
         crate::transactions::clear_sent_session_cache();
         self.cache_key.zeroize();
     }
@@ -2115,6 +2123,131 @@ mod tests {
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0], [0xAA; 32]);
         assert_eq!(pins[1], [0xBB; 32]);
+    }
+
+    /// `close()` must leave HD unwrap working while the handle is still usable
+    /// and the sync thread may still be running.
+    #[test]
+    fn close_keeps_hd_seed_unwrapable() {
+        let _meta_guard = crate::sync::lock_payment_meta_key_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "nh-bh05-close-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = sample_config();
+        cfg.wallet_db_path = dir.join("wallet.db").to_string_lossy().into_owned();
+        cfg.cache_path = dir.join("cache").to_string_lossy().into_owned();
+        cfg.wallet_pass = "close-pass".into();
+        cfg.birthday_height = -1;
+
+        let handle = DarkfiWalletHandle::new(cfg).expect("wallet opens");
+        let before = handle
+            .generate_new_address()
+            .expect("HD address before close");
+        handle.close().expect("close");
+        handle
+            .primary_deposit_address()
+            .expect("handle stays usable after close");
+        let after = handle
+            .generate_new_address()
+            .expect("HD address after close");
+        assert_ne!(before, after);
+
+        smol::block_on(async {
+            let drk = handle.drk.read().await;
+            let ahead = crate::bootstrap::hd_secrets_ahead(&drk)
+                .await
+                .expect("in-flight sync HD lookahead after close");
+            assert!(!ahead.is_empty());
+        });
+
+        drop(handle);
+        crate::sync::set_payment_meta_key(crate::sync::TEST_META_KEY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Open a wallet handle in `dir` with `pass`.
+    fn open_handle_in(dir: &std::path::Path, pass: &str) -> DarkfiWalletHandle {
+        let mut cfg = sample_config();
+        cfg.wallet_db_path = dir.join("wallet.db").to_string_lossy().into_owned();
+        cfg.cache_path = dir.join("cache").to_string_lossy().into_owned();
+        cfg.wallet_pass = pass.into();
+        cfg.birthday_height = -1;
+        DarkfiWalletHandle::new(cfg).expect("wallet opens")
+    }
+
+    /// Assert `handle` can still unwrap its HD seed after an older handle drops.
+    fn assert_live_wallet_keeps_wrap_key(handle: &DarkfiWalletHandle, pass: &str) {
+        assert_eq!(
+            crate::sync::payment_meta_key(),
+            Some(crate::bootstrap::cache_key(pass)),
+            "live wallet wrap key must survive drop of an older handle"
+        );
+        handle
+            .generate_new_address()
+            .expect("live wallet HD address after older handle drop");
+        smol::block_on(async {
+            let drk = handle.drk.read().await;
+            let ahead = crate::bootstrap::hd_secrets_ahead(&drk)
+                .await
+                .expect("live wallet HD lookahead after older handle drop");
+            assert!(!ahead.is_empty());
+        });
+    }
+
+    /// Dropping wallet A after wallet B is open must leave B's wrap key intact.
+    ///
+    /// UniFFI clients call `close()` and then drop the Rust object later, often
+    /// after the next wallet is already open. That drop must not clear B's key.
+    #[test]
+    fn drop_of_older_handle_keeps_newer_wrap_key() {
+        let _meta_guard = crate::sync::lock_payment_meta_key_for_test();
+        let dir_a = std::env::temp_dir().join(format!(
+            "nh-bh05-drop-a-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "nh-bh05-drop-b-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let handle_a = open_handle_in(&dir_a, "pass-a");
+        handle_a
+            .generate_new_address()
+            .expect("wallet A HD address");
+        let handle_b = open_handle_in(&dir_b, "pass-b");
+        drop(handle_a);
+        assert_live_wallet_keeps_wrap_key(&handle_b, "pass-b");
+        drop(handle_b);
+
+        let handle_a = open_handle_in(&dir_a, "pass-a");
+        handle_a.close().expect("close A");
+        let handle_b = open_handle_in(&dir_b, "pass-b");
+        drop(handle_a);
+        assert_live_wallet_keeps_wrap_key(&handle_b, "pass-b");
+        drop(handle_b);
+
+        crate::sync::set_payment_meta_key(crate::sync::TEST_META_KEY);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// A pin whose length is not a 32-byte multiple must fail bootstrap closed.
+    #[test]
+    fn bootstrap_rejects_malformed_tls_pin() {
+        let mut cfg = sample_config();
+        cfg.lightwallet_tls_pin_sha256 = Some(vec![0xABu8; 31]);
+        let err = DarkfiWalletHandle::new(cfg).expect_err("malformed pin must fail");
+        assert!(matches!(
+            err,
+            DarkfiWalletNativeError::InvalidBootstrapConfig
+        ));
     }
 
     #[test]

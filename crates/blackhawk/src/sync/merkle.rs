@@ -5,17 +5,57 @@ use super::*;
 pub(super) const PAYMENT_MEMOS_TREE: &str = "payment_memos";
 pub(super) const PAYMENT_RECIPIENTS_TREE: &str = "payment_recipients";
 
-pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<Option<[u8; 32]>>> =
-    LazyLock::new(|| RwLock::new(None));
+/// Process-wide wrap key plus the generation that currently owns it.
+pub(super) struct PaymentMetaKeySlot {
+    key: Option<[u8; 32]>,
+    owner: u64,
+}
+
+pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<PaymentMetaKeySlot>> = LazyLock::new(|| {
+    RwLock::new(PaymentMetaKeySlot {
+        key: None,
+        owner: 0,
+    })
+});
+
+/// Next owner token. Zero means no handle owns the slot.
+fn next_payment_meta_owner(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
 
 /// Install the XChaCha20-Poly1305 key used for payment memo/recipient blobs.
-pub(crate) fn set_payment_meta_key(key: [u8; 32]) {
+///
+/// Returns the owner token for this install. A later handle that calls this
+/// again takes ownership; dropping an older handle must not clear the newer
+/// key.
+pub(crate) fn set_payment_meta_key(key: [u8; 32]) -> u64 {
     use zeroize::Zeroize;
     if let Ok(mut slot) = PAYMENT_META_KEY.write() {
-        if let Some(ref mut prev) = *slot {
+        if let Some(ref mut prev) = slot.key {
             prev.zeroize();
         }
-        *slot = Some(key);
+        slot.key = Some(key);
+        slot.owner = next_payment_meta_owner(slot.owner);
+        slot.owner
+    } else {
+        0
+    }
+}
+
+/// Reinstall a wrap key and the owner that held it before a failed open.
+pub(crate) fn restore_payment_meta_key_slot(key: [u8; 32], owner: u64) {
+    use zeroize::Zeroize;
+    if let Ok(mut slot) = PAYMENT_META_KEY.write() {
+        if let Some(ref mut prev) = slot.key {
+            prev.zeroize();
+        }
+        slot.key = Some(key);
+        slot.owner = owner;
     }
 }
 
@@ -28,15 +68,42 @@ pub(crate) const TEST_META_KEY: [u8; 32] = [0x5a; 32];
 pub(crate) fn clear_payment_meta_key() {
     use zeroize::Zeroize;
     if let Ok(mut slot) = PAYMENT_META_KEY.write() {
-        if let Some(ref mut prev) = *slot {
+        if let Some(ref mut prev) = slot.key {
             prev.zeroize();
         }
-        *slot = None;
+        slot.key = None;
+        slot.owner = 0;
+    }
+}
+
+/// Clear the wrap key only when `owner` still holds the slot.
+///
+/// Dropping an older [`crate::DarkfiWalletHandle`] after a newer wallet has
+/// opened must leave that newer wrap key installed.
+pub(crate) fn clear_payment_meta_key_if_owner(owner: u64) {
+    if owner == 0 {
+        return;
+    }
+    use zeroize::Zeroize;
+    if let Ok(mut slot) = PAYMENT_META_KEY.write() {
+        if slot.owner != owner {
+            return;
+        }
+        if let Some(ref mut prev) = slot.key {
+            prev.zeroize();
+        }
+        slot.key = None;
+        slot.owner = 0;
     }
 }
 
 pub(crate) fn payment_meta_key() -> Option<[u8; 32]> {
-    PAYMENT_META_KEY.read().ok().and_then(|g| *g)
+    PAYMENT_META_KEY.read().ok().and_then(|g| g.key)
+}
+
+/// Owner token of the wrap key currently installed, or 0 when the slot is empty.
+pub(crate) fn payment_meta_key_owner() -> u64 {
+    PAYMENT_META_KEY.read().ok().map(|g| g.owner).unwrap_or(0)
 }
 
 pub(crate) fn wrap_payment_meta(plaintext: &[u8]) -> Result<Vec<u8>, String> {

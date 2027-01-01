@@ -1132,6 +1132,7 @@ fn the_notes_of_a_window_are_opened_once_inside_the_scan_range() {
 
 /// Runs `check` on a new empty wallet in its own directory.
 pub(crate) fn with_test_wallet(name: &str, check: impl AsyncFnOnce(drk::Drk, &std::path::Path)) {
+    let _meta_guard = crate::sync::lock_payment_meta_key_for_test();
     let dir = std::env::temp_dir().join(format!(
         "nh-{name}-{}-{}",
         std::process::id(),
@@ -1363,6 +1364,7 @@ fn a_restored_wallet_finds_payments_to_its_other_addresses() {
     with_test_wallet("restored-addresses", async |drk, _| {
         let phrase = darkfi_sdk::crypto::Keypair::random(&mut rand::rngs::OsRng);
         let seed = phrase.secret.inner().to_repr();
+        crate::sync::set_payment_meta_key(crate::sync::TEST_META_KEY);
         crate::bootstrap::persist_hd_seed(&drk, &seed)
             .await
             .unwrap();

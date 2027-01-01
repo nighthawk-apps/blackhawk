@@ -140,6 +140,7 @@ mod tests {
 
     #[test]
     fn outgoing_recipient_falls_back_to_disk_when_memory_cache_misses() {
+        let _meta_guard = crate::sync::lock_payment_meta_key_for_test();
         let dir = std::env::temp_dir().join(format!("nh-tx-inspect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -60,6 +60,13 @@ pub use merkle::*;
 pub(crate) use reservations::LOST_SEND;
 pub(crate) use trial::*;
 
+/// Serialize tests that install, clear, or read the process-wide wrap key.
+#[cfg(test)]
+pub(crate) fn lock_payment_meta_key_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Apply a full darkfid [`BlockInfo`] through official `Drk::scan_block`.
 ///
 /// UnifOMR and trial decryption cannot use this — they only have

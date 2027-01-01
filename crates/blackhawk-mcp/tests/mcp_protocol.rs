@@ -942,7 +942,10 @@ fn live_testnet_network_and_wallet_smoke() {
     assert_eq!(net_info["result"]["isError"], false, "net_info={net_info}");
     let info_sc = &net_info["result"]["structuredContent"];
     assert_eq!(info_sc["chain_name"], "darkfi-testnet");
-    assert!(info_sc["proto_version"].as_str().unwrap().starts_with("3."));
+    assert_eq!(
+        info_sc["proto_version"].as_str().unwrap(),
+        blackhawk::lightwallet_client::CLIENT_PROTO_VERSION
+    );
     let tip_h = info_sc["chain_tip_height"].as_u64().unwrap() as u32;
     assert!(tip_h > 0);
 
