@@ -6,15 +6,21 @@ pub(super) const PAYMENT_MEMOS_TREE: &str = "payment_memos";
 pub(super) const PAYMENT_RECIPIENTS_TREE: &str = "payment_recipients";
 
 /// Process-wide wrap key plus the generation that currently owns it.
+///
+/// `next_owner` is strictly monotonic across clears so dropping an older handle
+/// after the slot was cleared and re-acquired can never collide with the new
+/// handle's owner token.
 pub(super) struct PaymentMetaKeySlot {
     key: Option<[u8; 32]>,
     owner: u64,
+    next_owner: u64,
 }
 
 pub(super) static PAYMENT_META_KEY: LazyLock<RwLock<PaymentMetaKeySlot>> = LazyLock::new(|| {
     RwLock::new(PaymentMetaKeySlot {
         key: None,
         owner: 0,
+        next_owner: 0,
     })
 });
 
@@ -40,7 +46,8 @@ pub(crate) fn set_payment_meta_key(key: [u8; 32]) -> u64 {
             prev.zeroize();
         }
         slot.key = Some(key);
-        slot.owner = next_payment_meta_owner(slot.owner);
+        slot.next_owner = next_payment_meta_owner(slot.next_owner);
+        slot.owner = slot.next_owner;
         slot.owner
     } else {
         0
@@ -56,6 +63,9 @@ pub(crate) fn restore_payment_meta_key_slot(key: [u8; 32], owner: u64) {
         }
         slot.key = Some(key);
         slot.owner = owner;
+        if owner > slot.next_owner {
+            slot.next_owner = owner;
+        }
     }
 }
 

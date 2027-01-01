@@ -2238,6 +2238,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
+    /// Clearing the wrap key when B drops must not reset the owner counter so
+    /// that C reuses A's token: open A, open B, drop B, open C, drop A, then C
+    /// must still be able to generate a new HD address.
+    #[test]
+    fn drop_of_older_handle_after_clear_does_not_reuse_owner_token() {
+        let _meta_guard = crate::sync::lock_payment_meta_key_for_test();
+        let pid = std::process::id();
+        let nonce = rand::random::<u32>();
+        let dir_a = std::env::temp_dir().join(format!("nh-bh05-reuse-a-{pid}-{nonce}"));
+        let dir_b = std::env::temp_dir().join(format!("nh-bh05-reuse-b-{pid}-{nonce}"));
+        let dir_c = std::env::temp_dir().join(format!("nh-bh05-reuse-c-{pid}-{nonce}"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let handle_a = open_handle_in(&dir_a, "pass-a");
+        let handle_b = open_handle_in(&dir_b, "pass-b");
+        drop(handle_b);
+        let handle_c = open_handle_in(&dir_c, "pass-c");
+        assert_ne!(
+            handle_a.payment_meta_owner, handle_c.payment_meta_owner,
+            "owner tokens must be monotonic across clears"
+        );
+        drop(handle_a);
+        assert_live_wallet_keeps_wrap_key(&handle_c, "pass-c");
+        drop(handle_c);
+
+        crate::sync::set_payment_meta_key(crate::sync::TEST_META_KEY);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
     /// A pin whose length is not a 32-byte multiple must fail bootstrap closed.
     #[test]
     fn bootstrap_rejects_malformed_tls_pin() {
