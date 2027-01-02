@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn decode_tls_pins_hex_handles_rotation_and_rejects_bad_inputs() {
-        let p1 = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+        let p1 = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1";
         let p2 = "11".repeat(32);
 
         let single = decode_tls_pins_hex(&[p1.to_string()]).unwrap();
@@ -721,7 +721,7 @@ mod tests {
             pass_file.to_string_lossy().into_owned(),
         );
 
-        let pin = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+        let pin = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1";
         let CliAction::Run(cfg) = parse_cli_args_with_env(
             [
                 "blackhawk-mcp",

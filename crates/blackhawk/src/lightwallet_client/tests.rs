@@ -2003,3 +2003,49 @@ async fn each_address_is_registered_over_its_own_circuit() {
     assert_eq!(circuits.load(Ordering::SeqCst), 4);
     handle.abort();
 }
+
+#[test]
+fn pinned_verifier_accepts_dual_pins_and_rejects_wrong_pin() {
+    use rustls::client::danger::ServerCertVerifier;
+    use sha2::{Digest, Sha256};
+
+    let der = build_test_x509_der(
+        "testnet.lightwalletd.com",
+        Some(&["testnet.lightwalletd.com", "*.lightwalletd.com"]),
+        None,
+    );
+    let live_pin: [u8; 32] = Sha256::digest(&der).into();
+    let other_pin = [0x42u8; 32];
+    let wrong_pin = [0x99u8; 32];
+    let cert_der = rustls::pki_types::CertificateDer::from(der);
+    let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1_766_000_000));
+    let server = rustls::pki_types::ServerName::try_from("testnet.lightwalletd.com").unwrap();
+
+    // Primary pin matches
+    let v_primary = PinnedVerifier {
+        pinned_sha256: vec![live_pin, other_pin],
+    };
+    assert!(v_primary
+        .verify_server_cert(&cert_der, &[], &server, &[], now)
+        .is_ok());
+
+    // Backup (second) pin matches
+    let v_backup = PinnedVerifier {
+        pinned_sha256: vec![other_pin, live_pin],
+    };
+    assert!(v_backup
+        .verify_server_cert(&cert_der, &[], &server, &[], now)
+        .is_ok());
+
+    // Wrong pin fails closed with UnknownIssuer
+    let v_wrong = PinnedVerifier {
+        pinned_sha256: vec![wrong_pin],
+    };
+    let err = v_wrong
+        .verify_server_cert(&cert_der, &[], &server, &[], now)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+    );
+}

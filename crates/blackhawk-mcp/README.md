@@ -38,7 +38,7 @@ Add this to your MCP host (`~/.claude.json`, Cursor `.cursor/mcp.json`, Claude D
       "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
       "args": [
         "--network", "testnet",
-        "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+        "--tls-pin", "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1"
       ]
     }
   }
@@ -49,7 +49,7 @@ With Claude Code, one command does the same:
 
 ```bash
 claude mcp add darkfi -- /path/to/blackhawk/target/release/blackhawk-mcp --network testnet \
-  --tls-pin 929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2
+  --tls-pin 83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1
 ```
 
 For a local server, use `"--network", "localnet"` alone. It connects to `http://127.0.0.1:9067` and needs no pin.
@@ -80,7 +80,7 @@ mkdir -m 700 ~/agent-wallet && cd ~/agent-wallet
       "command": "/path/to/blackhawk/target/release/blackhawk-mcp",
       "args": [
         "--network", "testnet",
-        "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2",
+        "--tls-pin", "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1",
         "--wallet-dir", "/home/you/agent-wallet"
       ],
       "env": {

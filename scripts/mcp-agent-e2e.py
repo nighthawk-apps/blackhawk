@@ -30,7 +30,7 @@ import tempfile
 import threading
 
 URL = "https://testnet.lightwalletd.com:443"
-PIN = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+PIN = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1"
 BLOCK = 1024
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

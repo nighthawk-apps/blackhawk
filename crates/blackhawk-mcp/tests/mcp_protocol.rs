@@ -906,7 +906,7 @@ fn live_testnet_network_and_wallet_smoke() {
     use std::time::{Duration, Instant};
     use zeroize::Zeroizing;
 
-    let pin_hex = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+    let pin_hex = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1";
     let pins = decode_tls_pins_hex(&[pin_hex.to_string()]).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mnemonic = Zeroizing::new(blackhawk::generate_darkfi_mnemonic());

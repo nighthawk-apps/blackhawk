@@ -10,7 +10,7 @@ For MCP-capable agents (Claude, Cursor, Antigravity, or any stdio MCP host), pre
       "args": [
         "--network", "testnet",
         "--lightwallet-url", "https://testnet.lightwalletd.com:443",
-        "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+        "--tls-pin", "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1"
       ]
     }
   }
@@ -45,7 +45,7 @@ The rest of this guide gives a Rust-capable AI agent everything needed to open a
 
 - Current testnet pin (printed 2026-12-21):
   ```text
-  929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2
+  83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1
   ```
 - Before pinning, re-print the live leaf pin. From a `darkfi-lightwalletd` checkout: `scripts/print_tls_pin.sh --host testnet.lightwalletd.com:443`. From anywhere:
   ```bash
