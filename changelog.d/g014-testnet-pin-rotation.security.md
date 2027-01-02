@@ -1,1 +1,0 @@
-- Rotate the blackhawk-mcp testnet lightwalletd TLS pin to the renewed Cloudflare edge leaf `83d425ec…`, and test that the pinned verifier accepts the current or backup pin and fails closed on a wrong pin.

@@ -1,1 +1,0 @@
-- Added a hyperfine hot-path performance regression gate in CI for `blackhawk-chat-frames` (500 ms ceiling).

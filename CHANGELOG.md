@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.16 (2027-01-02)
+
+### Security
+
+- Reject small-order X25519 keys in DM FFI and contact-card parsing.
+- Fail closed on wallet DB and schema init errors and preserve undecryptable outbox rows.
+- Bound compact-block, RPC, and mesh inputs and validate DAO snapshot blocks.
+- Keep an existing HD seed on wallet open, wrap it at rest, and fail closed on a mismatched seed or a malformed TLS pin. A failed open, `close()`, or drop of an older wallet handle must not leave that wrapped seed unreadable while a live wallet is still in use.
+- Reject all canonical and non-canonical Curve25519 small-order X25519 public keys across DM FFI, contact cards, Double Ratchet, and mesh sessions.
+- Fail closed on DAO compact storage errors, rewind DAO wallets with empty vote tables during the 0.4.14 vote migration, and bound mesh C ABI buffers and encrypted note size to 64 KiB.
+- Rotate the blackhawk-mcp testnet lightwalletd TLS pin to the renewed Cloudflare edge leaf `83d425ec…`, and test that the pinned verifier accepts the current or backup pin and fails closed on a wrong pin.
+
+### Added
+
+- Added a hyperfine hot-path performance regression gate in CI for `blackhawk-chat-frames` (500 ms ceiling).
+
+### Fixed
+
+- Backfill 0.4.14 release notes: require lightwalletd >= 0.3.28 DAO vote commitment support before syncing, refetch pre-0.4.13 unverified DAO votes on upgrade, and refuse Nym proxy dials after a displaced proxy stops.
+
 ## Unreleased
 
 ## 0.4.15 (2026-12-31)
